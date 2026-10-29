@@ -1,10 +1,13 @@
-//! Matching a provisioning profile to a local signing identity.
+//! Signing a built bundle: pick a provisioning profile and the identity it
+//! authorises, then write a real Mach-O code signature into every binary the
+//! bundle contains.
 //!
-//! Mach-O code signing (`LC_CODE_SIGNATURE` SuperBlob + CMS blob) is **not**
-//! implemented here: [`sign_app`] returns [`crate::Error::Unsupported`] and the
-//! CLI tells the caller to pass a pre-signed bundle. Everything upstream of that
-//! — picking the profile, picking the certificate, deriving entitlements — is
-//! implemented, so signing can be added in one place.
+//! The Mach-O work itself lives in [`crate::macho`]; this module decides what
+//! each binary is signed *as*. The order inside [`sign_app`] is load-bearing: a
+//! signature hashes the bundle's contents, so nested code is signed first, the
+//! app's own executable next, and `embedded.mobileprovision` plus the
+//! `<Name>.entitlements` file last — they describe a signature that has to
+//! exist already.
 
 use std::path::Path;
 
@@ -13,7 +16,7 @@ use plist::{Dictionary, Value};
 use crate::model::{Certificate, Mobileprovision};
 use crate::paths;
 use crate::plistx::DictExt;
-use crate::{Error, Result};
+use crate::{macho, Error, Result};
 
 /// A local signing identity: the certificate plus its private key.
 pub struct Identity {
@@ -111,102 +114,154 @@ fn is_development(profile: &Mobileprovision) -> bool {
     !profile.provisioned_devices().is_empty()
 }
 
-/// Entitlements to sign with: the profile's grants, plus the debugger
-/// entitlement for debug builds.
-pub fn entitlements_for(profile: &Mobileprovision, debug: bool) -> Dictionary {
+/// The grants a binary is signed with: the profile's entitlements, retargeted
+/// at one bundle ID and adjusted for debugging.
+///
+/// iOS only accepts an `application-identifier` of `<team>.<bundle-id>`, so a
+/// profile that authorises wildcards has to be made concrete, and every nested
+/// bundle (an app extension, a watch app) is signed under *its own* ID.
+pub fn entitlements_for_bundle(
+    profile: &Mobileprovision,
+    bundle_id: &str,
+    team_id: &str,
+    debug: bool,
+) -> Dictionary {
     let mut entitlements = profile.entitlements();
     entitlements.insert(
-        "get-task-allow".to_owned(),
-        Value::from(debug),
+        "application-identifier".to_owned(),
+        Value::from(format!("{team_id}.{bundle_id}")),
     );
+    entitlements.insert("com.apple.developer.team-identifier".to_owned(), Value::from(team_id));
+    // Development signing has to let the debugger attach; distribution must not.
+    entitlements.insert("get-task-allow".to_owned(), Value::from(debug));
     entitlements
 }
 
-/// Sign a built `.app` bundle.
-///
-/// Not implemented: writing a Mach-O code signature requires building the
-/// `LC_CODE_SIGNATURE` SuperBlob, the Code Resources directory hash and a CMS
-/// detached signature, which is a subsystem of its own. Pass a bundle that is
-/// already signed, or add signing here.
-pub fn sign_app(_app_dir: &Path, _selection: &Selection, _debug: bool) -> Result<()> {
-    Err(Error::Unsupported(
-        "Mach-O code signing is not implemented; sign the .app with an external tool before installing",
-    ))
+/// Sign a built `.app` bundle in place: nested code, then the app's executable,
+/// then the profile and the entitlements file that describe the signature.
+pub fn sign_app(app_dir: &Path, selection: &Selection, debug: bool) -> Result<()> {
+    let recipe = Recipe {
+        team: &selection.identity.team_id,
+        der: selection.identity.certificate.der(),
+        key_pem: &selection.identity.key_pem,
+        profile: &selection.profile,
+        debug,
+    };
+    sign_bundle(app_dir, &recipe)?;
+
+    std::fs::write(app_dir.join("embedded.mobileprovision"), recipe.profile.der())
+        .map_err(|e| Error::msg(format!("cannot write embedded.mobileprovision: {e}")))?;
+    let name = executable_of(app_dir)?;
+    let xml = recipe.entitlements(&bundle_id_of(app_dir)?)?;
+    std::fs::write(app_dir.join(format!("{name}.entitlements")), xml)?;
+    Ok(())
+}
+
+/// Subdirectories that hold code, in the layout iOS expects.
+const CODE_DIRS: [&str; 6] =
+    ["PlugIns", "Extensions", "Watch", "XPCServices", "AppClips", "Frameworks"];
+/// Directory suffixes that are bundles with their own Info.plist.
+const BUNDLE_SUFFIXES: [&str; 4] = [".appex", ".app", ".appclip", ".xpc"];
+
+/// Everything one signing run needs, shared by all binaries in the tree.
+struct Recipe<'a> {
+    team: &'a str,
+    der: &'a [u8],
+    key_pem: &'a str,
+    profile: &'a Mobileprovision,
+    debug: bool,
+}
+
+impl Recipe<'_> {
+    fn entitlements(&self, bundle_id: &str) -> Result<Vec<u8>> {
+        let dict = entitlements_for_bundle(self.profile, bundle_id, self.team, self.debug);
+        crate::plistx::encode_xml(&Value::Dictionary(dict))
+    }
+
+    fn sign(&self, path: &Path, identifier: &str, entitlements: Option<&[u8]>) -> Result<()> {
+        let signing = macho::Signing {
+            identifier,
+            team_id: (!self.team.is_empty()).then_some(self.team),
+            entitlements,
+            identity: Some((self.der, self.key_pem)),
+            page_size: 0,
+        };
+        macho::sign_file(path, &signing)
+            .map_err(|e| Error::msg(format!("cannot sign {identifier} ({}): {e}", path.display())))
+    }
+}
+
+fn sign_bundle(dir: &Path, recipe: &Recipe) -> Result<()> {
+    let bundle_id = bundle_id_of(dir)?;
+    let xml = recipe.entitlements(&bundle_id)?;
+    sign_nested(dir, &bundle_id, recipe, Some(&xml))?;
+    let executable = executable_of(dir)?;
+    recipe.sign(&dir.join(&executable), &bundle_id, Some(&xml))
+}
+
+/// Sign the code a bundle contains before the bundle's own binary is hashed.
+fn sign_nested(dir: &Path, bundle_id: &str, recipe: &Recipe, entitlements: Option<&[u8]>) -> Result<()> {
+    for subdir in CODE_DIRS {
+        let Ok(entries) = std::fs::read_dir(dir.join(subdir)) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() && name.ends_with(".framework") {
+                sign_framework(&path, bundle_id, recipe, entitlements)?;
+            } else if path.is_dir() && BUNDLE_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+                sign_bundle(&path, recipe)?;
+            } else if path.is_file() {
+                sign_dylib(&path, bundle_id, recipe, entitlements)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A framework is a bundle: sign what it nests, then its own executable.
+fn sign_framework(dir: &Path, container: &str, recipe: &Recipe, entitlements: Option<&[u8]>) -> Result<()> {
+    let stem = dir.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+    sign_nested(dir, container, recipe, entitlements)?;
+    let identifier = framework_id(dir, container, &stem);
+    let executable = executable_of(dir).unwrap_or_else(|_| stem.clone());
+    recipe.sign(&dir.join(&executable), &identifier, entitlements)
+}
+
+/// A framework signs as its own bundle ID when it declares one. The dylibs
+/// SwiftPM emits do not, and Xcode signs those as a path inside the container.
+fn framework_id(dir: &Path, container: &str, stem: &str) -> String {
+    match bundle_id_of(dir) {
+        Ok(id) if !id.is_empty() && id != stem => id,
+        _ => format!("{container}/Frameworks/{stem}"),
+    }
+}
+
+/// A loose Mach-O in `Frameworks`: a dylib, a Swift runtime library. Xcode
+/// signs these as `<bundle-id>/Frameworks/<name>` with the container's
+/// entitlements, which is what a device expects.
+fn sign_dylib(path: &Path, container: &str, recipe: &Recipe, entitlements: Option<&[u8]>) -> Result<()> {
+    let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
+    if !macho::is_macho(&bytes) {
+        return Ok(()); // resources, plists, bundles of files
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    recipe.sign(path, &format!("{container}/Frameworks/{name}"), entitlements)
 }
 
 /// True if `app_dir`'s Mach-O already carries a code signature load command.
-///
-/// Reads `LC_CODE_SIGNATURE` (0x20) out of the load commands; no full Mach-O
-/// parser is needed for a yes/no answer.
 pub fn is_signed(app_dir: &Path, executable: &str) -> Result<bool> {
     let path = app_dir.join(executable);
     let bytes = std::fs::read(&path)
         .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
     check_signed(&bytes).ok_or_else(|| {
-        Error::msg(format!(
-            "{} is not a Mach-O binary (bad magic)",
-            path.display()
-        ))
+        Error::msg(format!("{} is not a Mach-O binary (bad magic)", path.display()))
     })
 }
 
-const LC_CODE_SIGNATURE: u32 = 0x20;
-
-/// Scan a Mach-O image for a code signature load command.
+/// Scan a Mach-O image for a code signature load command; `None` when the bytes
+/// are not a Mach-O at all.
 pub fn check_signed(bytes: &[u8]) -> Option<bool> {
-    let (is64, base) = MachBase::detect(bytes)?;
-    // `ncmds` is at offset 16 in both mach_header and mach_header_64.
-    let ncmds =
-        u32::from_le_bytes(bytes.get(base + 16..base + 20)?.try_into().ok()?) as usize;
-    let mut off = base + if is64 { 32 } else { 28 };
-    for _ in 0..ncmds {
-        let cmd = u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?);
-        let size = u32::from_le_bytes(bytes.get(off + 4..off + 8)?.try_into().ok()?) as usize;
-        if size < 8 {
-            return Some(false);
-        }
-        if cmd == LC_CODE_SIGNATURE {
-            return Some(true);
-        }
-        off += size;
-    }
-    Some(false)
-}
-
-/// Where a Mach-O header starts, and whether it is 64-bit.
-struct MachBase;
-
-impl MachBase {
-    /// `(is64, offset of the mach_header)`; fat images report their first slice.
-    fn detect(bytes: &[u8]) -> Option<(bool, usize)> {
-        let magic = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
-        match magic {
-            // MH_MAGIC_64 / MH_CIGAM_64
-            0xfeedfacf | 0xcffaedfe => Some((true, 0)),
-            // MH_MAGIC / MH_CIGAM
-            0xfeedface | 0xcefaedfe => Some((false, 0)),
-            // Fat binary: take the first architecture. `fat_arch` is 20 bytes
-            // for 32-bit offsets and 32 for the 64-bit (…bf) variant.
-            0xcafebabe | 0xbebafeca | 0xcafebabf | 0xbfebafec => {
-                let nfat = u32::from_be_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
-                let stride = if magic == 0xcafebabf || magic == 0xbfebafec {
-                    32
-                } else {
-                    20
-                };
-                let arch = 8 + nfat.checked_mul(stride)?;
-                let off =
-                    u32::from_be_bytes(bytes.get(arch + 4..arch + 8)?.try_into().ok()?) as usize;
-                let sub = u32::from_be_bytes(bytes.get(off..off + 4)?.try_into().ok()?).to_be();
-                match sub {
-                    0xfeedfacf => Some((true, off)),
-                    0xfeedface => Some((false, off)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
+    macho::check_signed(bytes)
 }
 
 /// Bundle ID from a built bundle's Info.plist.

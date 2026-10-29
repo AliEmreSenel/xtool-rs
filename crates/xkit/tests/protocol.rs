@@ -12,7 +12,9 @@ use xkit::mobdev::{
 use xkit::model::{Certificate, Keypair, Mobileprovision};
 use xkit::pack::{self, AppInfo};
 use xkit::plistx::{self, DictExt};
-use xkit::{lsp, sign, toolchain};
+use xkit::{lsp, macho, sign, toolchain};
+
+const UDID: &str = "00008120-0012345678901234";
 
 // ---------- plist helpers ---------------------------------------------------
 
@@ -368,13 +370,14 @@ fn header_of(token: &str) -> String {
 
 #[test]
 fn signed_binaries_are_detected() {
-    assert_eq!(sign::check_signed(&macho_with_cmd(0x20)), Some(true)); // LC_CODE_SIGNATURE
+    assert_eq!(sign::check_signed(&macho_with_cmd(0x1d)), Some(true)); // LC_CODE_SIGNATURE
     assert_eq!(sign::check_signed(&macho_with_cmd(0x32)), Some(false)); // LC_BUILD_VERSION
     assert_eq!(sign::check_signed(b"#!/bin/sh\necho hi\n"), None);
     assert_eq!(sign::check_signed(b"\xcf\xfa"), None);
 }
 
-/// A 64-bit little-endian Mach-O with one load command.
+/// A 64-bit little-endian Mach-O whose one load command is a
+/// `linkedit_data_command` pointing at the 16 bytes that end the file.
 fn macho_with_cmd(cmd: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&0xfeedfacfu32.to_le_bytes());
@@ -387,6 +390,10 @@ fn macho_with_cmd(cmd: u32) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // reserved
     out.extend_from_slice(&cmd.to_le_bytes()); // load command starts at +32
     out.extend_from_slice(&16u32.to_le_bytes()); // cmdsize
+    out.extend_from_slice(&48u32.to_le_bytes()); // dataoff
+    out.extend_from_slice(&16u32.to_le_bytes()); // datasize
+    out.extend_from_slice(&0xfade0cc0u32.to_be_bytes()); // a SuperBlob magic
+    out.resize(64, 0);
     out
 }
 
@@ -414,6 +421,11 @@ fn certificate_serials_match_in_every_spelling() {
 }
 
 fn self_signed_pem() -> String {
+    self_signed_identity().0
+}
+
+/// A self-signed certificate and its private key, in the form signing wants.
+fn self_signed_identity() -> (String, String) {
     use openssl::asn1::{Asn1Integer, Asn1Time};
     use openssl::bn::BigNum;
     use openssl::hash::MessageDigest;
@@ -444,7 +456,10 @@ fn self_signed_pem() -> String {
         .unwrap();
     builder.set_not_after(&Asn1Time::days_from_now(30).unwrap()).unwrap();
     builder.sign(&key, MessageDigest::sha256()).unwrap();
-    String::from_utf8(builder.build().to_pem().unwrap().to_vec()).unwrap()
+    (
+        String::from_utf8(builder.build().to_pem().unwrap().to_vec()).unwrap(),
+        String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+    )
 }
 
 #[test]
@@ -814,4 +829,397 @@ fn an_app_directory_installs_like_an_ipa() {
         names.contains(&"Payload/Hello.app/Info.plist".to_owned()),
         "{names:?}"
     );
+}
+
+// ---------- Mach-O code signatures ---------------------------------------
+
+fn sha256(bytes: &[u8]) -> Vec<u8> {
+    use openssl::hash::{hash, MessageDigest};
+    hash(MessageDigest::sha256(), bytes).unwrap().to_vec()
+}
+
+/// A 64-bit Mach-O with a page-zero segment, a `__TEXT` segment carrying one
+/// section, an empty `__LINKEDIT` covering the end of the file, and an empty
+/// `LC_SYMTAB` — everything a signature has to keep consistent.
+fn synthetic_binary(len: usize) -> Vec<u8> {
+    const SEGMENT: usize = 72;
+    const SECTION: usize = 80;
+    const SYMTAB: usize = 24;
+    let sizeofcmds = (2 * SEGMENT + SEGMENT + SECTION + SYMTAB) as u32;
+
+    fn put32(out: &mut [u8], at: usize, value: u32) {
+        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put64(out: &mut [u8], at: usize, value: u64) {
+        out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    fn name(out: &mut [u8], at: usize, text: &str) {
+        out[at..at + text.len()].copy_from_slice(text.as_bytes());
+    }
+
+    let mut out = vec![0u8; len];
+    put32(&mut out, 0, 0xfeed_facf); // MH_MAGIC_64
+    put32(&mut out, 4, 0x0100_000c); // arm64
+    put32(&mut out, 8, 0x0000_000c); // arm64e
+    put32(&mut out, 12, 2); // MH_EXECUTE
+    put32(&mut out, 16, 4); // ncmds
+    put32(&mut out, 20, sizeofcmds);
+
+    let mut at = 32;
+    // __PAGEZERO: no file content.
+    put32(&mut out, at, 0x19); // LC_SEGMENT_64
+    put32(&mut out, at + 4, SEGMENT as u32);
+    name(&mut out, at + 8, "__PAGEZERO");
+    put64(&mut out, at + 32, 0x1_0000_0000); // vmsize
+    at += SEGMENT;
+
+    // __TEXT covers the whole file, with one section pointing at real bytes.
+    put32(&mut out, at, 0x19);
+    put32(&mut out, at + 4, (SEGMENT + SECTION) as u32);
+    name(&mut out, at + 8, "__TEXT");
+    put64(&mut out, at + 24, 0x1_0000_0000); // vmaddr
+    put64(&mut out, at + 32, 0x4000); // vmsize
+    put64(&mut out, at + 40, 0); // fileoff
+    put64(&mut out, at + 48, len as u64); // filesize
+    put32(&mut out, at + 64, 1); // nsects
+    let section = at + SEGMENT;
+    name(&mut out, section, "__text");
+    name(&mut out, section + 16, "__TEXT");
+    put64(&mut out, section + 32, 0x1_0000_1000); // addr
+    put64(&mut out, section + 40, 64); // size
+    put32(&mut out, section + 48, 0x1000); // offset
+    at += SEGMENT + SECTION;
+
+    // __LINKEDIT starts where the file does; the signer grows it to cover the
+    // signature it appends.
+    put32(&mut out, at, 0x19);
+    put32(&mut out, at + 4, SEGMENT as u32);
+    name(&mut out, at + 8, "__LINKEDIT");
+    put64(&mut out, at + 24, 0x1_0004_0000); // vmaddr
+    put64(&mut out, at + 32, 0x4000); // vmsize
+    put64(&mut out, at + 40, len as u64); // fileoff
+    at += SEGMENT;
+
+    put32(&mut out, at, 0x2); // LC_SYMTAB
+    put32(&mut out, at + 4, SYMTAB as u32);
+    out
+}
+
+/// A code-signing blob: magic, big-endian length, payload. Special slots hash
+/// the whole blob, header included.
+fn cs_blob(magic: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = magic.to_be_bytes().to_vec();
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn entitlements_xml(bundle_id: &str) -> Vec<u8> {
+    let dict = plistx::dict_with(|d| {
+        d.insert("application-identifier".into(), Value::from(format!("TEAMID1234.{bundle_id}")));
+        d.insert("get-task-allow".into(), Value::from(true));
+    });
+    plistx::encode_xml(&dict).unwrap()
+}
+
+/// The identifier, team and CMS presence a signed binary on disk carries.
+fn signature_of_file(path: &Path) -> (String, Option<String>, bool) {
+    let bytes = std::fs::read(path).unwrap();
+    let signature = macho::signature_of(&bytes).expect("the binary is signed");
+    let blobs = macho::blobs(signature).unwrap();
+    let directory = blobs
+        .iter()
+        .find(|(kind, _)| *kind == 0)
+        .map(|(_, blob)| *blob)
+        .expect("a code directory");
+    let cd = macho::code_directory(directory).unwrap();
+    (
+        cd.identifier.to_owned(),
+        cd.team_id.map(str::to_owned),
+        blobs.iter().any(|(kind, _)| *kind == 0x10000),
+    )
+}
+
+#[test]
+fn ad_hoc_signing_hashes_the_bytes_that_are_on_disk() {
+    let mut image = synthetic_binary(0x4400);
+    let entitlements = entitlements_xml("com.example.app");
+    macho::sign_bytes(
+        &mut image,
+        &macho::Signing {
+            identifier: "com.example.app",
+            team_id: Some("TEAMID1234"),
+            entitlements: Some(&entitlements),
+            identity: None,
+            page_size: 0,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(sign::check_signed(&image), Some(true));
+    let signature = macho::signature_of(&image).unwrap();
+    let blobs = macho::blobs(signature).unwrap();
+    let slots: Vec<u32> = blobs.iter().map(|(kind, _)| *kind).collect();
+    // Code directory, entitlements, SHA-1 alternate — and no CMS: ad-hoc.
+    assert_eq!(slots, [0, 5, 0x1000]);
+
+    let cd = macho::code_directory(blobs[0].1).unwrap();
+    assert_eq!(cd.identifier, "com.example.app");
+    assert_eq!(cd.team_id, Some("TEAMID1234"));
+    assert_eq!(cd.hash_type, 2); // SHA-256
+    assert_eq!(cd.hash_size, 32);
+    assert_eq!(1u64 << cd.page_size, 16 * 1024);
+    assert_eq!(cd.code_limit as usize + signature.len(), image.len());
+    assert_eq!(cd.n_code_slots, 2); // 0x4410 of code, 16 KiB pages
+    assert_eq!(cd.flags & 0x200, 0x200); // CS_KILL
+    assert_eq!(cd.flags & 0x2, 0x2); // CS_ADHOC
+
+    // Every page hash must describe the bytes that are really in the file.
+    let page = 1usize << cd.page_size;
+    let limit = cd.code_limit as usize;
+    for index in 0..cd.n_code_slots as usize {
+        let from = index * page;
+        let to = ((index + 1) * page).min(limit);
+        let at = index * 32;
+        assert_eq!(
+            &cd.page_hashes[at..at + 32],
+            sha256(&image[from..to]).as_slice(),
+            "page {index}"
+        );
+    }
+    // Slot -6 is the entitlements digest, and the kernel compares it against
+    // the entitlements blob. Slots run backwards from the page hashes, so the
+    // lowest slot is the first entry in memory.
+    assert_eq!(
+        &cd.special_hashes[0..32],
+        sha256(&cs_blob(0xfade_7171, &entitlements)).as_slice()
+    );
+}
+
+#[test]
+fn signing_keeps_load_command_offsets_consistent() {
+    // Adding a load command moves every byte after it, so each file offset in
+    // the image has to move by the same amount, and __LINKEDIT has to grow to
+    // cover the signature the loader will read.
+    let mut image = synthetic_binary(0x4400);
+    let before = image.clone();
+    macho::sign_bytes(
+        &mut image,
+        &macho::Signing {
+            identifier: "com.example.app",
+            team_id: None,
+            entitlements: None,
+            identity: None,
+            page_size: 0,
+        },
+    )
+    .unwrap();
+
+    let offset = |bytes: &[u8], segment: &str, field: usize| -> u64 {
+        let mut at = 32usize;
+        let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            let segname = String::from_utf8_lossy(&bytes[at + 8..at + 24]).trim_matches('\0').to_owned();
+            if cmd == 0x19 && segname == segment {
+                return u64::from_le_bytes(bytes[at + field..at + field + 8].try_into().unwrap());
+            }
+            at += size;
+        }
+        panic!("no {segment} segment");
+    };
+
+    assert_eq!(u32::from_le_bytes(image[16..20].try_into().unwrap()), 5);
+    assert_eq!(u32::from_le_bytes(image[20..24].try_into().unwrap()), 336);
+    assert_eq!(
+        offset(&image, "__LINKEDIT", 40),
+        offset(&before, "__LINKEDIT", 40) + 16,
+        "the linkedit file offset moved with the content"
+    );
+    let linkedit_end = offset(&image, "__LINKEDIT", 40) + offset(&image, "__LINKEDIT", 48);
+    assert_eq!(linkedit_end as usize, image.len(), "linkedit covers the signature");
+    let section_offset = u32::from_le_bytes(image[32 + 72 + 72 + 48..32 + 72 + 72 + 52].try_into().unwrap());
+    assert_eq!(section_offset, 0x1000 + 16, "the section offset moved too");
+}
+
+#[test]
+fn signing_with_an_identity_attaches_a_cms_signature_over_the_code_directory() {
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    use openssl::stack::Stack;
+    use openssl::x509::store::X509StoreBuilder;
+    use openssl::x509::X509;
+
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let entitlements = entitlements_xml("com.example.app");
+    let mut image = synthetic_binary(0x2000);
+    macho::sign_bytes(
+        &mut image,
+        &macho::Signing {
+            identifier: "com.example.app",
+            team_id: Some("TEAMID1234"),
+            entitlements: Some(&entitlements),
+            identity: Some((certificate.der(), &key_pem)),
+            page_size: 0,
+        },
+    )
+    .unwrap();
+
+    let signature = macho::signature_of(&image).unwrap();
+    let blobs = macho::blobs(signature).unwrap();
+    let slots: Vec<u32> = blobs.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(slots, [0, 5, 0x1000, 0x10000]);
+
+    let cms_blob = blobs
+        .iter()
+        .find(|(kind, _)| *kind == 0x10000)
+        .map(|(_, blob)| *blob)
+        .unwrap();
+    assert_eq!(u32::from_be_bytes(cms_blob[..4].try_into().unwrap()), 0xfade_0b01);
+    let der = &cms_blob[8..];
+    // Apple declares the signed content as pkcs7-signedData (1.2.840.113549.1.7.2);
+    // OpenSSL defaults to pkcs7-data (…1.7.1).
+    let signed_data: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02];
+    assert!(der.windows(9).any(|w| w == signed_data), "eContentType is not signedData");
+
+    // The signature is detached and covers the code directory blob's bytes.
+    let pkcs7 = Pkcs7::from_der(der).unwrap();
+    let mut store = X509StoreBuilder::new().unwrap();
+    store.add_cert(X509::from_pem(cert_pem.as_bytes()).unwrap()).unwrap();
+    pkcs7
+        .verify(&Stack::new().unwrap(), &store.build(), Some(blobs[0].1), None, Pkcs7Flags::NOCRL)
+        .expect("the code directory verifies against the signing certificate");
+}
+
+/// A `.mobileprovision` signed by the test certificate, with the fields profile
+/// selection and entitlement derivation read.
+fn test_profile(cert_der: &[u8], key_pem: &str) -> Vec<u8> {
+    use plist::Date;
+    use openssl::cms::{CmsContentInfo, CMSOptions};
+    use openssl::pkey::PKey;
+    use openssl::stack::StackRef;
+    use openssl::x509::X509;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let payload = plistx::dict_with(|d| {
+        d.insert("Name".into(), Value::from("XTool Development com.example.app"));
+        d.insert("UUID".into(), Value::from("11111111-2222-3333-4444-555555555555"));
+        d.insert("TeamIdentifier".into(), Value::Array(vec![Value::from("TEAMID1234")]));
+        d.insert("AppIdentifierPrefix".into(), Value::from("TEAMID1234."));
+        d.insert("ProvisionedDevices".into(), Value::Array(vec![Value::from(UDID)]));
+        d.insert(
+            "DeveloperCertificates".into(),
+            Value::Array(vec![Value::Data(cert_der.to_vec())]),
+        );
+        d.insert(
+            "CreationDate".into(),
+            Value::from(Date::from(UNIX_EPOCH + Duration::from_secs(1_700_000_000))),
+        );
+        d.insert(
+            "ExpirationDate".into(),
+            Value::from(Date::from(UNIX_EPOCH + Duration::from_secs(4_000_000_000))),
+        );
+        d.insert(
+            "Entitlements".into(),
+            plistx::dict_with(|e| {
+                e.insert(
+                    "application-identifier".into(),
+                    Value::from("TEAMID1234.com.example.app"),
+                );
+                e.insert("get-task-allow".into(), Value::from(true));
+                e.insert(
+                    "com.apple.developer.team-identifier".into(),
+                    Value::from("TEAMID1234"),
+                );
+            }),
+        );
+    });
+    let binary = plistx::encode_binary(&payload).unwrap();
+    let cert = X509::from_der(cert_der).unwrap();
+    let key = PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+    let cms = CmsContentInfo::sign(
+        Some(&cert),
+        Some(&key),
+        None::<&StackRef<X509>>,
+        Some(&binary),
+        CMSOptions::BINARY,
+    )
+    .unwrap();
+    cms.to_der().unwrap()
+}
+
+/// A bundle directory: an Info.plist and a synthetic executable.
+fn write_bundle(dir: &Path, bundle_id: &str, executable: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let plist = plistx::dict_with(|d| {
+        d.insert("CFBundleIdentifier".into(), Value::from(bundle_id));
+        d.insert("CFBundleExecutable".into(), Value::from(executable));
+    });
+    std::fs::write(dir.join("Info.plist"), plistx::encode_xml(&plist).unwrap()).unwrap();
+    std::fs::write(dir.join(executable), synthetic_binary(0x2000)).unwrap();
+}
+
+#[test]
+fn signing_a_bundle_signs_nested_code_under_the_right_identifier() {
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let profile = Mobileprovision::from_der(&test_profile(certificate.der(), &key_pem)).unwrap();
+    assert!(profile.name_matches_bundle("com.example.app"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("Hello.app");
+    write_bundle(&app, "com.example.app", "Hello");
+    let appex = app.join("PlugIns/Editor.appex");
+    write_bundle(&appex, "com.example.app.editor", "Editor");
+    let framework = app.join("Frameworks/Kit.framework");
+    write_bundle(&framework, "com.example.kit", "Kit");
+    let dylib = app.join("Frameworks/libswiftCore.dylib");
+    std::fs::write(&dylib, synthetic_binary(0x2000)).unwrap();
+
+    let selection = sign::Selection {
+        profile,
+        identity: sign::Identity {
+            team_id: "TEAMID1234".to_owned(),
+            certificate,
+            key_pem,
+        },
+    };
+    sign::sign_app(&app, &selection, true).unwrap();
+
+    // The profile and the entitlements file describe the signature, so they
+    // describe the one that is now on disk.
+    assert_eq!(
+        std::fs::read(app.join("embedded.mobileprovision")).unwrap(),
+        selection.profile.der()
+    );
+    let entitlements = std::fs::read_to_string(app.join("Hello.entitlements")).unwrap();
+    assert!(entitlements.contains("TEAMID1234.com.example.app"), "{entitlements}");
+
+    let binaries = [
+        app.join("Hello"),
+        appex.join("Editor"),
+        framework.join("Kit"),
+        dylib.clone(),
+    ];
+    let identifiers: Vec<String> = binaries.iter().map(|p| signature_of_file(p).0).collect();
+    assert_eq!(
+        identifiers,
+        [
+            "com.example.app".to_owned(),
+            "com.example.app.editor".to_owned(),
+            "com.example.kit".to_owned(),
+            // A loose dylib signs as a path inside its container.
+            "com.example.app/Frameworks/libswiftCore.dylib".to_owned(),
+        ]
+    );
+    for path in &binaries {
+        let (_, team, cms) = signature_of_file(path);
+        assert_eq!(team.as_deref(), Some("TEAMID1234"), "{}", path.display());
+        assert!(cms, "{} is signed with the identity", path.display());
+    }
+    // Detection goes through the same load-command scan the CLI uses.
+    for (dir, name) in [(&app, "Hello"), (&appex, "Editor"), (&framework, "Kit")] {
+        assert!(sign::is_signed(dir, name).unwrap(), "{name} is signed");
+    }
 }

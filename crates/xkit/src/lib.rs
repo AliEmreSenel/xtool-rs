@@ -4,7 +4,8 @@
 //! - [`model`]: certificates, keypairs, provisioning profiles, entitlements
 //! - [`pack`]: `xtool.yml` schema, Info.plist generation, `.app` assembly, `.ipa` writing
 //! - [`toolchain`]: locating the Swift toolchain and driving cross-compiled builds
-//! - [`sign`]: matching a provisioning profile to a signing identity
+//! - [`macho`]: Mach-O parsing and Apple code signatures
+//! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`lsp`]: the build-server configuration editors read
 //! - [`gs`]: Grand Slam (Apple ID) authentication, SRP-6a, anisette data
 //! - [`ds`]: Apple developer services (App Store Connect API + developer.apple.com session)
@@ -14,6 +15,7 @@ pub mod ds;
 pub mod error;
 pub mod gs;
 pub mod lsp;
+pub mod macho;
 pub mod mobdev;
 pub mod model;
 pub mod pack;

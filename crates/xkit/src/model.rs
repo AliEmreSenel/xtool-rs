@@ -188,13 +188,15 @@ impl Mobileprovision {
         let mut payload = Vec::new();
         // The signing chain runs up to Apple's root, which we do not ship, so the
         // signer certificate is taken at face value: the payload is only used to
-        // pick a matching certificate, never to grant a privilege.
+        // pick a matching certificate, never to grant a privilege. The signer is
+        // found among the certificates the profile itself carries, so `NOINTERN`
+        // must stay off — without it there is nothing to verify the digest with.
         cms.verify(
             None,
             None,
             None,
             Some(&mut payload),
-            CMSOptions::NO_SIGNER_CERT_VERIFY | CMSOptions::NOINTERN | CMSOptions::NOCRL,
+            CMSOptions::NO_SIGNER_CERT_VERIFY | CMSOptions::NOCRL,
         )
         .map_err(|e| Error::msg(format!("cannot unwrap profile: {e}")))?;
         let payload = crate::plistx::expect_dict(crate::plistx::decode(&payload)?)?;
