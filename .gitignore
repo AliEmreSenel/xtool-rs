@@ -1,0 +1,34 @@
+# Build output
+/target
+**/target
+Package.swift.build/
+.build/
+
+# xtool's own output. Anchored to the repository root: `**/xtool/` would also
+# swallow the crates/xtool crate.
+/xtool
+*.ipa
+*.app
+
+# SwiftPM
+.swiftpm/
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+
+# Local environment
+.env
+*.log
+
+# Signing material never belongs in a repository
+*.p12
+*.p8
+*.mobileprovision
+*.cer
+identities/

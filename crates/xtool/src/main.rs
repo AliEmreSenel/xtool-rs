@@ -1,0 +1,1188 @@
+//! xtool — build, sign and deploy iOS apps from Linux.
+//!
+//! The CLI is a thin shell over `xkit`: `xkit::mobdev` is synchronous, so
+//! every device command runs inside `tokio::task::spawn_blocking` and the
+//! library never has to know about the async runtime.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use xkit::{ds, gs, lsp, mobdev, model, pack, paths, sign, toolchain, Error, Result as XResult};
+
+#[derive(Parser)]
+#[command(
+    name = "xtool",
+    version,
+    about = "Cross-platform Xcode replacement",
+    after_help = "Env: XTOOL_HOME, XTOOL_CACHE, XTOOL_LOCKDOWN_DIR, XTOOL_USBMUXD_SOCKET,\n\
+                  XTOOL_ANISETTE_URL, XTOOL_SWIFT, RUST_LOG"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check the toolchain, the SDK, usbmuxd and your sign-in
+    Setup,
+    /// Manage Apple Developer Services authentication (`login` when omitted)
+    Auth {
+        #[command(subcommand)]
+        cmd: Option<AuthCmd>,
+    },
+    /// Manage the iOS Swift SDK (`install` when omitted)
+    Sdk {
+        #[command(subcommand)]
+        cmd: Option<SdkCmd>,
+    },
+    /// Create a new xtool SwiftPM project
+    New {
+        name: Option<String>,
+        /// Skip the toolchain/SDK setup check
+        #[arg(long)]
+        skip_setup: bool,
+    },
+    /// Build and run an xtool SwiftPM project (`run` when omitted)
+    Dev {
+        #[command(subcommand)]
+        cmd: Option<DevCmd>,
+    },
+    /// Interact with Apple Developer Services
+    Ds {
+        #[command(subcommand)]
+        cmd: DsCmd,
+    },
+    /// List connected devices
+    Devices {
+        #[command(flatten)]
+        conn: Connection,
+        /// Keep waiting for a device to appear (default)
+        #[arg(long, default_value_t = true)]
+        wait: bool,
+        /// Print the devices attached right now and exit
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Install an .ipa (or .app) on your device
+    Install {
+        /// The .ipa or .app to install
+        path: PathBuf,
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Uninstall an installed app
+    Uninstall {
+        bundle_id: String,
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Launch an installed app
+    Launch {
+        bundle_id: String,
+        /// Arguments passed to the app
+        args: Vec<String>,
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Developer disk images and developer mode
+    Ddi {
+        #[command(subcommand)]
+        cmd: DdiCmd,
+    },
+    /// Provisioning profiles installed on the device
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
+    /// Forget this computer's pairing record for a device
+    Unpair {
+        #[arg(short, long)]
+        udid: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Sign in with an Apple ID, or install an App Store Connect API key
+    Login {
+        #[arg(short, long)]
+        username: Option<String>,
+        #[arg(short, long)]
+        password: Option<String>,
+        /// An App Store Connect API key (.p8) to use instead of an Apple ID
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long, requires = "key")]
+        issuer: Option<String>,
+        #[arg(long, requires = "key")]
+        key_id: Option<String>,
+    },
+    /// Delete the stored credentials
+    Logout {
+        /// Also forget the saved two-factor authentication data
+        #[arg(short, long)]
+        reset_2fa: bool,
+    },
+    /// Show the stored credentials
+    Status,
+}
+
+#[derive(Subcommand)]
+enum SdkCmd {
+    /// Install a Swift SDK bundle (.tar.gz / .artifactbundle)
+    Install {
+        /// Archive to install; asked for when omitted
+        path: Option<PathBuf>,
+    },
+    /// Unregister the installed iOS Swift SDKs
+    Remove,
+    /// List SDKs registered with SwiftPM
+    List,
+    /// Report whether an iOS SDK is installed
+    Status,
+}
+
+#[derive(Subcommand)]
+enum DevCmd {
+    /// Compile and package the app
+    Build {
+        #[arg(short, long, default_value = "debug")]
+        configuration: String,
+        /// Write an .ipa next to the .app
+        #[arg(short, long)]
+        ipa: bool,
+        /// Select a provisioning profile and identity, then sign the bundle
+        #[arg(short, long)]
+        sign: bool,
+        /// The target triple / Swift SDK to build for
+        #[arg(long, default_value = toolchain::IOS_TRIPLE)]
+        triple: String,
+    },
+    /// Build and install on the device
+    Run {
+        #[arg(short, long, default_value = "debug")]
+        configuration: String,
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Run the build server sourcekit-lsp reads iOS build settings from
+    BuildServer {
+        /// The target triple / Swift SDK to serve
+        #[arg(long, default_value = toolchain::IOS_TRIPLE)]
+        triple: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DsCmd {
+    /// List development teams
+    Teams,
+    /// List certificates
+    Certificates,
+    /// List bundle identifiers
+    Identifiers,
+    /// List registered devices
+    Devices,
+    /// Register this computer's connected device with the developer portal
+    Register,
+    /// List provisioning profiles
+    Profiles,
+    /// Show the one-time-password data used for the legacy portal
+    Anisette,
+}
+
+#[derive(Subcommand)]
+enum DdiCmd {
+    /// Report the mounted image and developer mode
+    Status,
+    /// Upload and mount a developer disk image
+    Mount {
+        image: PathBuf,
+        /// The image's signature file; defaults to <image>.signature
+        #[arg(long)]
+        signature: Option<PathBuf>,
+    },
+    /// Unmount a developer disk image
+    Unmount {
+        #[arg(default_value = "/System/Library/Developer/CoreSimulator/Volumes/iOS_Developer")]
+        mount_path: String,
+        #[command(flatten)]
+        conn: Connection,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileCmd {
+    /// List the profiles installed on the device
+    List {
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Install a .mobileprovision file on the device
+    Install {
+        path: PathBuf,
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Remove a profile by UUID
+    Remove {
+        uuid: String,
+        #[command(flatten)]
+        conn: Connection,
+    },
+}
+
+/// Which device to talk to. Mirrors upstream: a UDID, or a connection type.
+#[derive(Args, Clone, Default)]
+struct Connection {
+    #[arg(short = 'u', long)]
+    udid: Option<String>,
+    #[arg(long)]
+    usb: bool,
+    #[arg(long)]
+    network: bool,
+    #[arg(long)]
+    all: bool,
+}
+
+impl Connection {
+    /// The UDID to connect to, resolved from the flags.
+    fn target(&self) -> Result<Option<String>> {
+        if let Some(udid) = &self.udid {
+            return Ok(Some(udid.clone()));
+        }
+        let mode = if self.usb {
+            "USB"
+        } else if self.network {
+            "Network"
+        } else {
+            return Ok(None);
+        };
+        let mut matches = mobdev::usbmux::devices()?
+            .into_iter()
+            .filter(|d| d.connection_type.eq_ignore_ascii_case(mode))
+            .collect::<Vec<_>>();
+        matches.sort_by_key(|d| d.device_id);
+        match matches.len() {
+            0 => anyhow::bail!("no {mode} devices attached"),
+            1 => Ok(Some(matches.remove(0).udid)),
+            n => anyhow::bail!("{n} {mode} devices attached; pass --udid"),
+        }
+    }
+}
+
+/// Run blocking device work off the async runtime.
+async fn on_device<T: Send + 'static>(
+    f: impl FnOnce() -> XResult<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .context("device work panicked")?
+        .map_err(Into::into)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,xtool=info".into()),
+        )
+        .with_target(false)
+        .init();
+
+    match Cli::parse().command {
+        Command::Setup => setup().await,
+        Command::Auth { cmd } => auth(cmd.unwrap_or(AuthCmd::Login {
+            username: None,
+            password: None,
+            key: None,
+            issuer: None,
+            key_id: None,
+        }))
+        .await,
+        Command::Sdk { cmd } => sdk(cmd.unwrap_or(SdkCmd::Install { path: None })),
+        Command::New { name, skip_setup } => new(name, skip_setup),
+        Command::Dev { cmd } => dev(cmd.unwrap_or(DevCmd::Run {
+            configuration: "debug".to_owned(),
+            conn: Connection::default(),
+        }))
+        .await,
+        Command::Ds { cmd } => ds(cmd).await,
+        Command::Devices {
+            conn,
+            wait,
+            no_wait,
+        } => devices(conn, wait && !no_wait).await,
+        Command::Install { path, conn } => install(path, conn).await,
+        Command::Uninstall { bundle_id, conn } => uninstall(bundle_id, conn).await,
+        Command::Launch {
+            bundle_id,
+            args,
+            conn,
+        } => launch(bundle_id, args, conn).await,
+        Command::Ddi { cmd } => ddi(cmd).await,
+        Command::Profile { cmd } => profile(cmd).await,
+        Command::Unpair { udid } => unpair(udid).await,
+    }
+}
+
+/// Report everything the toolchain needs, and what is missing.
+async fn setup() -> Result<()> {
+    println!("Swift toolchain");
+    match toolchain::swift_version() {
+        Ok((major, minor, patch)) => println!("  swift {major}.{minor}.{patch}"),
+        Err(e) => println!("  missing: {e}"),
+    }
+    println!("Swift SDKs");
+    match toolchain::sdk_list() {
+        Ok(sdks) if sdks.is_empty() => println!("  none; run `xtool sdk install <archive>`"),
+        Ok(sdks) => {
+            for sdk in sdks {
+                println!("  {sdk}");
+            }
+        }
+        Err(e) => println!("  unknown: {e}"),
+    }
+    println!("usbmuxd: {}", describe(mobdev::usbmux::devices()));
+    println!("anisette: {} (legacy portal only)", paths::anisette_url());
+    let token = ds::AuthToken::load()?;
+    println!(
+        "credentials: {}",
+        match &token {
+            Some(token) => token.describe(),
+            None => "none; run `xtool auth login`".to_owned(),
+        }
+    );
+    if token.as_ref().is_some_and(|t| t.is_expired()) {
+        println!("  the session token has expired; sign in again");
+    }
+    Ok(())
+}
+
+fn describe<T>(result: XResult<Vec<T>>) -> String {
+    match result {
+        Ok(devices) => format!("reachable ({} device(s) attached)", devices.len()),
+        Err(e) => format!("unreachable: {e}"),
+    }
+}
+
+async fn auth(cmd: AuthCmd) -> Result<()> {
+    match cmd {
+        AuthCmd::Login {
+            username,
+            password,
+            key,
+            issuer,
+            key_id,
+        } => {
+            if let Some(path) = key {
+                let pem = std::fs::read_to_string(&path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                let token = ds::AuthToken::key(
+                    key_id.context("--key-id is required with --key")?,
+                    issuer.context("--issuer is required with --key")?,
+                    pem,
+                );
+                println!("credentials saved to {}", token.save()?.display());
+                return Ok(());
+            }
+            let username = match username {
+                Some(name) => name,
+                None => dialoguer::Input::<String>::new()
+                    .with_prompt("Apple ID")
+                    .interact_text()?,
+            };
+            let password = match password {
+                Some(password) => password,
+                None => dialoguer::Password::new()
+                    .with_prompt("Password")
+                    .interact()?,
+            };
+            let client = gs::GrandSlamClient::new()?;
+            let mut prompt = Prompt;
+            let login = gs::login(&client, &username, &password, &mut prompt).await?;
+            let app = gs::apptokens::xcode_token(&client, &login).await?;
+            let mut token = ds::AuthToken::xcode_session(
+                username.to_lowercase(),
+                login.adsid.clone(),
+                app.value,
+                app.expiry,
+            );
+            println!("signed in as {}", login.adsid);
+            // The team decides which certificates and profiles you can use.
+            let teams = ds::LegacyClient::new()?.list_teams(&login.adsid, &login.idms_token).await?;
+            match teams.as_slice() {
+                [] => println!("this Apple ID is not enrolled in the Developer Program"),
+                [only] => token.set_team_id(&only.id),
+                many => {
+                    let labels: Vec<String> = many
+                        .iter()
+                        .map(|t| format!("{} ({})", t.name, t.id))
+                        .collect();
+                    let index = dialoguer::Select::new()
+                        .with_prompt("Development team")
+                        .items(&labels)
+                        .default(0)
+                        .interact()?;
+                    token.set_team_id(&many[index].id);
+                }
+            }
+            println!("credentials saved to {}", token.save()?.display());
+            Ok(())
+        }
+        AuthCmd::Logout { reset_2fa } => {
+            ds::AuthToken::delete()?;
+            if reset_2fa {
+                // The device identity two-factor requests are signed with.
+                let path = paths::cache()?.join("anisette.json");
+                match std::fs::remove_file(&path) {
+                    Ok(()) => println!("forgot the two-factor device data"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => println!("could not clear the two-factor data: {e}"),
+                }
+            }
+            println!("signed out");
+            Ok(())
+        }
+        AuthCmd::Status => {
+            match ds::AuthToken::load()? {
+                Some(token) => {
+                    println!("{}", token.describe());
+                    if token.is_expired() {
+                        println!("expired; run `xtool auth login`");
+                    }
+                }
+                None => println!("not signed in"),
+            }
+            Ok(())
+        }
+    }
+}
+
+fn sdk(cmd: SdkCmd) -> Result<()> {
+    match cmd {
+        SdkCmd::Install { path } => {
+            let path = match path {
+                Some(path) => path,
+                None => PathBuf::from(
+                    dialoguer::Input::<String>::new()
+                        .with_prompt("Path to the Swift SDK archive")
+                        .interact_text()?,
+                ),
+            };
+            toolchain::sdk_install(&path)?;
+            println!("installed {}", path.display());
+        }
+        SdkCmd::Remove => {
+            // SwiftPM owns the registry, so it does the unregistering. The host
+            // SDK is left alone: only iOS SDKs are xtool's business.
+            let ios: Vec<String> = toolchain::sdk_list()?
+                .into_iter()
+                .filter(|name| name.to_lowercase().contains("ios"))
+                .collect();
+            if ios.is_empty() {
+                println!("no iOS Swift SDK is registered");
+            }
+            for sdk in ios {
+                toolchain::sdk_remove(&sdk)?;
+                println!("removed {sdk}");
+            }
+        }
+        SdkCmd::List => {
+            for sdk in toolchain::sdk_list()? {
+                println!("{sdk}");
+            }
+        }
+        SdkCmd::Status => match toolchain::ios_sdk_installed() {
+            Ok(true) => println!("iOS SDK: installed"),
+            Ok(false) => println!("not installed; run `xtool sdk install <archive>`"),
+            // No toolchain to ask. Report it like `setup` does rather than fail.
+            Err(e) => println!("not installed: {e}"),
+        },
+    }
+    Ok(())
+}
+
+/// A SwiftPM package that `xtool dev` can build.
+fn new(name: Option<String>, skip_setup: bool) -> Result<()> {
+    if !skip_setup {
+        // Upstream runs the missing setup steps first; all we can do offline is
+        // say what is missing.
+        match toolchain::ios_sdk_installed() {
+            Ok(true) => {}
+            Ok(false) => println!("note: no iOS SDK is installed; run `xtool sdk install <archive>`"),
+            Err(e) => println!("note: {e}"),
+        }
+    }
+
+    let name = match name {
+        Some(name) => name,
+        None => dialoguer::Input::<String>::new()
+            .with_prompt("Package name")
+            .interact_text()?,
+    };
+    validate_name(&name)?;
+    let root = PathBuf::from(&name);
+    if root.exists() {
+        anyhow::bail!("Cannot create {name}: a file already exists at that path.");
+    }
+    println!("Creating package: {name}");
+
+    // Swift module names cannot contain '-', which package names can.
+    let module = name.replace('-', "_");
+    let files = [
+        (
+            PathBuf::from("Package.swift"),
+            format!(
+                "// swift-tools-version: 6.0\n\n\
+                 import PackageDescription\n\n\
+                 let package = Package(\n\
+                 \x20   name: \"{name}\",\n\
+                 \x20   platforms: [\n\
+                 \x20       .iOS(.v17),\n\
+                 \x20       .macOS(.v14),\n\
+                 \x20   ],\n\
+                 \x20   products: [\n\
+                 \x20       // An xtool project contains exactly one library product,\n\
+                 \x20       // representing the main app. `xtool dev` synthesises the\n\
+                 \x20       // executable target that carries it onto the device.\n\
+                 \x20       .library(\n\
+                 \x20           name: \"{module}\",\n\
+                 \x20           targets: [\"{module}\"]\n\
+                 \x20       ),\n\
+                 \x20   ],\n\
+                 \x20   targets: [\n\
+                 \x20       .target(\n\
+                 \x20           name: \"{module}\"\n\
+                 \x20       ),\n\
+                 \x20   ]\n\
+                 )\n"
+            ),
+        ),
+        (
+            PathBuf::from("xtool.yml"),
+            format!("version: 1\nbundleID: com.example.{name}\n"),
+        ),
+        (
+            PathBuf::from(".gitignore"),
+            ".DS_Store\n/.build\n/Packages\nxcuserdata/\nDerivedData/\n\
+             .swiftpm/configuration/registries.json\n\
+             .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata\n\
+             .netrc\n\n/xtool\n"
+                .to_owned(),
+        ),
+        (
+            PathBuf::from(format!("Sources/{module}/{module}App.swift")),
+            format!(
+                "import SwiftUI\n\n\
+                 @main\n\
+                 struct {module}App: App {{\n\
+                 \x20   var body: some Scene {{\n\
+                 \x20       WindowGroup {{\n\
+                 \x20           ContentView()\n\
+                 \x20       }}\n\
+                 \x20   }}\n\
+                 }}\n"
+            ),
+        ),
+        (
+            PathBuf::from(format!("Sources/{module}/ContentView.swift")),
+            "import SwiftUI\n\n\
+             struct ContentView: View {\n\
+             \x20   var body: some View {\n\
+             \x20       VStack {\n\
+             \x20           Image(systemName: \"globe\")\n\
+             \x20               .imageScale(.large)\n\
+             \x20               .foregroundStyle(.tint)\n\
+             \x20           Text(\"Hello, world!\")\n\
+             \x20       }\n\
+             \x20       .padding()\n\
+             \x20   }\n\
+             }\n"
+                .to_owned(),
+        ),
+    ];
+
+    for (path, text) in &files {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(root.join(parent))?;
+        }
+        println!("Creating {}", path.display());
+        std::fs::write(root.join(path), text)?;
+    }
+
+    // Editors find the iOS build settings through the build server.
+    let bsp = toolchain::swift_supports_bsp().unwrap_or(false);
+    lsp::ensure(&root, toolchain::IOS_TRIPLE, bsp, false)?;
+
+    println!("\nFinished generating project {name}. Next steps:");
+    println!("- Enter the directory with `cd {name}`");
+    println!("- Build and run with `xtool dev`");
+    Ok(())
+}
+
+/// Upstream's rule: `[a-zA-Z_][a-zA-Z0-9_-]*`. A name SwiftPM will not accept
+/// is caught here rather than by a `swift package` failure three steps later.
+fn validate_name(name: &str) -> Result<()> {
+    let first = name.chars().next().unwrap_or_default();
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        anyhow::bail!(
+            "Package name '{name}' is invalid. The package name must start with \
+             one of [a-z, A-Z, _]. Found '{first}'."
+        );
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '-'))
+    {
+        anyhow::bail!(
+            "Package name '{name}' is invalid. The package name may only contain \
+             [a-z, A-Z, 0-9, _, -]. Found '{bad}'."
+        );
+    }
+    Ok(())
+}
+
+/// The app metadata `xtool.yml` describes, resolved for one product.
+struct Target {
+    product: String,
+    bundle_id: String,
+    schema: pack::PackSchema,
+    products: Vec<String>,
+    /// The app is declared as a library product, so its executable is generated.
+    library: bool,
+    min_os: String,
+}
+
+fn target() -> Result<Target> {
+    let root = Path::new(".");
+    if !toolchain::has_manifest(root) {
+        anyhow::bail!(
+            "Could not find Package.swift in the current directory; run xtool from \
+             the root of a SwiftPM project (create one with `xtool new`).",
+        );
+    }
+    let schema = pack::PackSchema::load_or_default(root)?.validated()?;
+    let libraries = toolchain::swift_library_products(root).unwrap_or_default();
+    let executables = toolchain::swift_executables(root)?;
+    let product = schema
+        .product
+        .clone()
+        .or_else(|| libraries.first().cloned())
+        .or_else(|| executables.first().cloned())
+        .ok_or_else(|| anyhow::anyhow!("Package.swift declares no products for xtool to package"))?;
+    let bundle_id = schema.bundle_id_for(&product);
+    let min_os = toolchain::swift_deployment_target(root)?;
+    let products = toolchain::swift_products(root)?;
+    Ok(Target {
+        library: libraries.contains(&product),
+        product,
+        bundle_id,
+        schema,
+        products,
+        min_os,
+    })
+}
+
+fn parse_configuration(text: &str) -> Result<toolchain::Configuration> {
+    match text.to_ascii_lowercase().as_str() {
+        "debug" => Ok(toolchain::Configuration::Debug),
+        "release" => Ok(toolchain::Configuration::Release),
+        other => anyhow::bail!("unknown configuration '{other}'; use debug or release"),
+    }
+}
+
+/// Build, assemble the .app (and optionally the .ipa) into `./xtool`.
+fn build_app(
+    config: toolchain::Configuration,
+    ipa: bool,
+    triple: &str,
+) -> Result<(pack::AppBundle, Target)> {
+    let target = target()?;
+    let root = Path::new(".");
+
+    // Editors read the iOS build settings from the build server, so the config
+    // that points at it belongs to the build, not to a one-time setup step.
+    if !target.schema.skip_lsp.unwrap_or(false) {
+        let bsp = toolchain::swift_supports_bsp().unwrap_or(false);
+        if let Some(path) = lsp::ensure(root, triple, bsp, false)? {
+            println!(
+                "[LSP] Created {} for enhanced IDE support. You may need to restart \
+                 your editor for the change to take effect.\n\
+                 \x20     You can disable this with `skipLSP: true` in xtool.yml.",
+                path.display()
+            );
+        }
+    }
+
+    println!(
+        "building {} ({}) for {}",
+        target.product,
+        config.as_str(),
+        triple
+    );
+    let binary = if target.library {
+        // SwiftPM cannot build an iOS app, so the executable target that carries
+        // the app library onto the device is generated for the build.
+        let builder = pack::Builder::generate(root, &target.product, &target.min_os)?;
+        toolchain::build_with(
+            root,
+            &builder.dir,
+            triple,
+            config,
+            &builder.target,
+            &[
+                "--scratch-path".to_owned(),
+                ".build".to_owned(),
+                // Resolving here would rewrite the root package's dependencies
+                // down to the builder's (empty) set.
+                "--disable-automatic-resolution".to_owned(),
+            ],
+        )?
+    } else {
+        if target.products.len() > 1 && target.schema.product.is_none() {
+            println!(
+                "note: Package.swift has {} products; packaging {}. Set `product:` in xtool.yml to choose.",
+                target.products.len(),
+                target.product
+            );
+        }
+        toolchain::build(root, triple, config, &target.product, &[])?
+    };
+
+    let build = pack::build_number();
+    let resources: Vec<PathBuf> = target
+        .schema
+        .resources
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let info = pack::AppInfo {
+        bundle_id: &target.bundle_id,
+        name: &target.product,
+        executable: &target.product,
+        version: "1.0",
+        build: &build,
+        min_os: &target.min_os,
+        icon: target.schema.icon_path.as_deref(),
+    };
+    let app = pack::assemble_app(
+        Path::new("xtool"),
+        &target.product,
+        &binary,
+        &info,
+        &resources,
+        &[],
+    )?;
+    let mut out = app.dir.clone();
+    if ipa {
+        out = Path::new("xtool").join(format!("{}.ipa", target.product));
+        pack::write_ipa(&app, &out)?;
+    }
+    println!("Wrote to {}", out.display());
+    Ok((app, target))
+}
+
+/// Zip a built `.app` into a scratch `.ipa` for a single install. The caller
+/// removes the file: an install wants a `.ipa` on disk, not in the project.
+fn stage_ipa(app_dir: &Path) -> Result<PathBuf> {
+    let out = std::env::temp_dir().join(format!(
+        "xtool-{}-{}.ipa",
+        app_dir
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .replace(' ', "_"),
+        uuid::Uuid::new_v4()
+    ));
+    pack::write_ipa_at(app_dir, &out)?;
+    Ok(out)
+}
+
+/// Choose the profile+identity for the built app. Signing itself is not
+/// implemented, so this reports what *would* be used.
+async fn choose_identity(target: &Target, udid: Option<&str>) -> Result<()> {
+    let token = ds::AuthToken::require()?;
+    let client = ds::AscClient::from_token(&token)?;
+    let remote = client.profiles().await?;
+    let mut profiles = Vec::new();
+    for profile in &remote {
+        if let Some(der) = &profile.der {
+            if let Ok(profile) = model::Mobileprovision::from_der(der) {
+                profiles.push(profile);
+            }
+        }
+    }
+    let identities = sign::load_identities();
+    match sign::select(&target.bundle_id, udid, &profiles, &identities) {
+        Ok(selection) => {
+            println!(
+                "profile `{}` ({}), identity `{}`",
+                selection.profile.name(),
+                selection.identity.team_id,
+                selection.identity.certificate.common_name()
+            );
+            println!(
+                "signing is not implemented: the bundle is left unsigned, so the device will \
+                 refuse it. Install a bundle signed by an external tool."
+            );
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn dev(cmd: DevCmd) -> Result<()> {
+    match cmd {
+        DevCmd::Build {
+            configuration,
+            ipa,
+            sign,
+            triple,
+        } => {
+            let config = parse_configuration(&configuration)?;
+            let (app, target) = build_app(config, ipa, &triple)?;
+            if sign {
+                if let Ok(true) = sign::is_signed(&app.dir, &target.product) {
+                    println!("the binary already carries a code signature");
+                }
+                choose_identity(&target, None).await?;
+            }
+            Ok(())
+        }
+        DevCmd::Run {
+            configuration,
+            conn,
+        } => {
+            let config = parse_configuration(&configuration)?;
+            let (app, target) = build_app(config, false, toolchain::IOS_TRIPLE)?;
+            if !sign::is_signed(&app.dir, &target.product)? {
+                println!(
+                    "warning: the app is unsigned (xtool does not sign Mach-O binaries yet), \
+                     so installation will likely be refused by iOS."
+                );
+            }
+            let staged = stage_ipa(&app.dir)?;
+            let result = install_ipa(staged.clone(), conn.target()?).await;
+            let _ = std::fs::remove_file(&staged);
+            result
+        }
+        DevCmd::BuildServer { triple } => {
+            if !toolchain::swift_supports_bsp()? {
+                anyhow::bail!("`xtool dev build-server` requires Swift 6.4 or later");
+            }
+            toolchain::build_server(Path::new("."), &triple, toolchain::Configuration::Debug)?;
+            Ok(())
+        }
+    }
+}
+
+async fn ds(cmd: DsCmd) -> Result<()> {
+    let token = ds::AuthToken::require()?;
+    let client = ds::AscClient::from_token(&token)?;
+    match cmd {
+        DsCmd::Anisette => {
+            let data = gs::apptokens::anisette(&gs::GrandSlamClient::new()?).await?;
+            for (key, value) in data.dictionary() {
+                println!("{key}: {value}");
+            }
+            return Ok(());
+        }
+        DsCmd::Teams => {
+            let ds::AuthToken::XcodeSession { adsid, token: session, .. } = &token else {
+                println!("teams come from an Apple ID session; sign in with an Apple ID");
+                return Ok(());
+            };
+            for team in ds::LegacyClient::new()?.list_teams(adsid, session).await? {
+                let free = if team.is_free { " (personal)" } else { "" };
+                println!("{}  {}{free}", team.id, team.name);
+            }
+        }
+        DsCmd::Certificates => {
+            for cert in client.certificates().await? {
+                println!(
+                    "{}  {}  {}  expires {}",
+                    cert.id, cert.name, cert.certificate_type, cert.expiration_date
+                );
+            }
+        }
+        DsCmd::Identifiers => {
+            for id in client.bundle_ids().await? {
+                println!("{}  {}  {}", id.id, id.bundle_id, id.name);
+            }
+        }
+        DsCmd::Devices => {
+            for device in client.devices().await? {
+                println!("{}  {}  {}", device.udid, device.name, device.status);
+            }
+        }
+        DsCmd::Register => {
+            let device = on_device(|| {
+                let client = mobdev::Lockdown::connect(None)?;
+                Ok((client.device_name().to_owned(), client.udid().to_owned()))
+            })
+            .await?;
+            if client.is_read_only() {
+                println!("the API key is read-only; registering a device needs write access");
+                return Ok(());
+            }
+            let registered = client.register_device(&device.0, &device.1).await?;
+            println!("registered {} as {}", device.1, registered.name);
+        }
+        DsCmd::Profiles => {
+            for profile in client.profiles().await? {
+                let bundle = profile.bundle_id.as_deref().unwrap_or("-");
+                println!(
+                    "{}  {}  {}  {}  expires {}",
+                    profile.id, profile.name, profile.profile_type, bundle, profile.expiration_date
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn devices(conn: Connection, wait: bool) -> Result<()> {
+    let mut all = on_device(mobdev::usbmux::devices).await?;
+    if all.is_empty() && wait {
+        println!("waiting for a device (30s)…");
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            all = on_device(mobdev::usbmux::devices).await?;
+            if !all.is_empty() {
+                break;
+            }
+        }
+    }
+    let want_usb = !conn.network;
+    let want_network = !conn.usb;
+    let mut shown = 0usize;
+    for device in all {
+        if device.is_network() && !want_network {
+            continue;
+        }
+        if !device.is_network() && !want_usb {
+            continue;
+        }
+        shown += 1;
+        let paired = mobdev::pairing::exists(&device.udid);
+        println!(
+            "{}  {}  {}  {}{}",
+            device.udid,
+            device.name.as_deref().unwrap_or("iOS Device"),
+            device.connection_type,
+            if paired { "paired" } else { "not paired" },
+            device
+                .public_wifi_mac_address
+                .as_deref()
+                .map(|m| format!("  {m}"))
+                .unwrap_or_default()
+        );
+    }
+    if shown == 0 {
+        println!("no devices attached; check `systemctl status usbmuxd` and the cable");
+    }
+    Ok(())
+}
+
+/// Connect, upload and install, printing the device's progress percentage.
+async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
+    on_device(move || {
+        let mut client = mobdev::Lockdown::connect(udid.as_deref())?;
+        println!(
+            "Installing to device: {} (udid: {})",
+            client.device_name(),
+            client.udid()
+        );
+        let mut afc = mobdev::services::Afc::start(&mut client)?;
+        let mut inst = mobdev::services::InstallationProxy::start(&mut client)?;
+        mobdev::services::install_ipa(&mut afc, &mut inst, &path, |status| {
+            if let Some(percent) = status
+                .get("PercentComplete")
+                .and_then(|v| v.as_real())
+            {
+                print!("\rinstalling: {:.0}%", percent);
+            }
+        })?;
+        println!("\nSuccessfully installed!");
+        let _ = client.goodbye();
+        Ok(())
+    })
+    .await
+}
+
+async fn install(path: PathBuf, conn: Connection) -> Result<()> {
+    // Upstream takes a bundle as well as an archive; a bundle is zipped to a
+    // scratch file that the install consumes.
+    let (path, staged) = match path.extension().and_then(|e| e.to_str()) {
+        Some("ipa") => (path, false),
+        Some("app") => (stage_ipa(&path)?, true),
+        _ => anyhow::bail!("{} is not an .ipa or .app", path.display()),
+    };
+    let result = install_ipa(path.clone(), conn.target()?).await;
+    if staged {
+        let _ = std::fs::remove_file(&path);
+    }
+    result
+}
+
+async fn uninstall(bundle_id: String, conn: Connection) -> Result<()> {
+    on_device(move || {
+        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+        let mut inst = mobdev::services::InstallationProxy::start(&mut client)?;
+        inst.uninstall(&bundle_id)?;
+        println!("uninstalled {bundle_id}");
+        Ok(())
+    })
+    .await
+}
+
+async fn launch(bundle_id: String, args: Vec<String>, conn: Connection) -> Result<()> {
+    on_device(move || {
+        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+        mobdev::services::DebugServer::launch_app(&mut client, &bundle_id, &args)?;
+        println!("launched {bundle_id}");
+        Ok(())
+    })
+    .await
+}
+
+async fn ddi(cmd: DdiCmd) -> Result<()> {
+    match cmd {
+        DdiCmd::Status => {
+            on_device(|| {
+                let mut client = mobdev::Lockdown::connect(None)?;
+                let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
+                match mounter.lookup(mobdev::services::DDI_TYPE)? {
+                    Some(signature) => println!(
+                        "developer image mounted (signature {} bytes)",
+                        signature.len()
+                    ),
+                    None => println!("no developer image mounted"),
+                }
+                println!("developer mode: {}", mounter.developer_mode()?);
+                Ok(())
+            })
+            .await
+        }
+        DdiCmd::Mount { image, signature } => {
+            on_device(move || {
+                let bytes = std::fs::read(&image)
+                    .map_err(|e| Error::msg(format!("cannot read {}: {e}", image.display())))?;
+                let signature_path = signature.unwrap_or_else(|| {
+                    let mut name = image.file_name().unwrap_or_default().to_owned();
+                    name.push(".signature");
+                    image.with_file_name(name)
+                });
+                let signature = std::fs::read(&signature_path).map_err(|e| {
+                    Error::msg(format!(
+                        "cannot read the image signature {}: {e}",
+                        signature_path.display()
+                    ))
+                })?;
+                let mut client = mobdev::Lockdown::connect(None)?;
+                let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
+                match mounter.mount_developer_if_needed(&bytes, &signature)? {
+                    mobdev::services::MountOutcome::Mounted => println!("mounted"),
+                    _ => println!("already mounted"),
+                }
+                Ok(())
+            })
+            .await
+        }
+        DdiCmd::Unmount {
+            mount_path,
+            conn,
+        } => {
+            on_device(move || {
+                let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+                let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
+                mounter.unmount(&mount_path)?;
+                println!("unmounted {mount_path}");
+                Ok(())
+            })
+            .await
+        }
+    }
+}
+
+async fn profile(cmd: ProfileCmd) -> Result<()> {
+    match cmd {
+        ProfileCmd::List { conn } => {
+            on_device(move || {
+                let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+                let mut agent = mobdev::services::MisAgent::start(&mut client)?;
+                for der in agent.copy()? {
+                    match model::Mobileprovision::from_der(&der) {
+                        Ok(profile) => println!(
+                            "{}  {}  ({})",
+                            profile.uuid(),
+                            profile.name(),
+                            profile
+                                .expiration_date()
+                                .map(|d| d.to_string())
+                                .unwrap_or_else(|| "no expiry".into())
+                        ),
+                        Err(_) => println!("profile ({}) bytes", der.len()),
+                    }
+                }
+                Ok(())
+            })
+            .await
+        }
+        ProfileCmd::Install { path, conn } => {
+            on_device(move || {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+                let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+                mobdev::services::MisAgent::start(&mut client)?.install(&bytes)?;
+                println!("installed {}", path.display());
+                Ok(())
+            })
+            .await
+        }
+        ProfileCmd::Remove { uuid, conn } => {
+            on_device(move || {
+                let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+                mobdev::services::MisAgent::start(&mut client)?.remove(&uuid)?;
+                println!("removed {uuid}");
+                Ok(())
+            })
+            .await
+        }
+    }
+}
+
+async fn unpair(udid: Option<String>) -> Result<()> {
+    on_device(move || {
+        let udid = match udid {
+            Some(udid) => udid,
+            None => mobdev::usbmux::pick(None)?.udid,
+        };
+        mobdev::pairing::delete(&udid)?;
+        println!("forgot {udid}; re-pair on the next connection");
+        Ok(())
+    })
+    .await
+}
+
+/// Ask the terminal for a two-factor code.
+struct Prompt;
+
+impl gs::TwoFactorDelegate for Prompt {
+    fn fetch_code(&mut self) -> XResult<String> {
+        dialoguer::Input::<String>::new()
+            .with_prompt("6-digit code")
+            .interact_text()
+            .map_err(|e| Error::msg(e.to_string()))
+    }
+
+    fn notify(&mut self, message: &str) {
+        println!("→ {message}");
+    }
+}

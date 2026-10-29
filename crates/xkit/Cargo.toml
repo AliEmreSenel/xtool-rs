@@ -1,0 +1,47 @@
+[package]
+name = "xkit"
+description = "Toolkit for building, signing and deploying iOS apps from Linux: Apple developer services, Grand Slam auth, iOS device protocol, .ipa packaging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+cbc.workspace = true
+cipher.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+hex.workspace = true
+hmac.workspace = true
+num-bigint.workspace = true
+openssl.workspace = true
+p256.workspace = true
+pbkdf2.workspace = true
+plist.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+hex.workspace = true
+num-bigint.workspace = true
+zip.workspace = true
+openssl.workspace = true
+plist.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

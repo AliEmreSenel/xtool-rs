@@ -1,0 +1,424 @@
+//! Project schema, Info.plist generation, `.app` assembly and `.ipa` writing.
+
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use plist::{Date, Dictionary, Value};
+use serde::{Deserialize, Serialize};
+use zip::write::ExtendedFileOptions;
+use zip::write::FileOptions;
+use zip::CompressionMethod;
+
+use crate::plistx::dict_with;
+use crate::{Error, Result};
+
+pub const SCHEMA_VERSION: u8 = 1;
+pub const MIN_OS_VERSION: &str = "17.0";
+
+/// `xtool.yml` — the packaging manifest for a SwiftPM-based iOS app.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackSchema {
+    pub version: Option<u8>,
+    /// Bundle ID prefix: the final ID is `<orgID>.<product>`.
+    #[serde(alias = "orgID")]
+    pub org_id: Option<String>,
+    /// Full bundle ID, overriding `orgID`.
+    #[serde(alias = "bundleID")]
+    pub bundle_id: Option<String>,
+    /// SwiftPM product to package. Defaults to the package's only executable.
+    pub product: Option<String>,
+    /// Use this Info.plist instead of generating one.
+    pub info_path: Option<String>,
+    pub entitlements_path: Option<String>,
+    /// 60x60 PNG written as `AppIcon.png`.
+    pub icon_path: Option<String>,
+    pub resources: Option<Vec<String>>,
+    pub extensions: Option<Vec<Extension>>,
+    /// Leave the editor's build-server configuration alone.
+    #[serde(alias = "skipLSP")]
+    pub skip_lsp: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Extension {
+    pub product: String,
+    pub bundle_id: Option<String>,
+    pub info_path: String,
+    pub resources: Option<Vec<String>>,
+    pub entitlements_path: Option<String>,
+}
+
+impl PackSchema {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let schema: Self = serde_yaml::from_str(&text)?;
+        schema.validate()?;
+        Ok(schema)
+    }
+
+    /// Load `./xtool.yml`, falling back to the default schema.
+    pub fn load_or_default(dir: &Path) -> Result<Self> {
+        let path = dir.join("xtool.yml");
+        if path.exists() {
+            Self::load(&path)
+        } else {
+            Self::default().validated()
+        }
+    }
+
+    pub fn validated(self) -> Result<Self> {
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.version.unwrap_or(SCHEMA_VERSION) != SCHEMA_VERSION {
+            return Err(Error::msg(format!(
+                "xtool.yml: unsupported schema version {}",
+                self.version.unwrap_or(SCHEMA_VERSION)
+            )));
+        }
+        if self.org_id.is_none() && self.bundle_id.is_none() {
+            return Err(Error::msg("xtool.yml: must specify either orgID or bundleID"));
+        }
+        if let Some(icon) = &self.icon_path {
+            if !is_png(icon) {
+                return Err(Error::msg(format!(
+                    "xtool.yml: iconPath should have a 'png' extension, got '{icon}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn bundle_id_for(&self, product: &str) -> String {
+        match (&self.bundle_id, &self.org_id) {
+            (Some(id), _) => id.clone(),
+            (None, Some(org)) => format!("{org}.{product}"),
+            (None, None) => unreachable!("rejected by validate"),
+        }
+    }
+
+    /// Bundle ID this project ships: derived from `product` when one is set,
+    /// otherwise the explicit `bundleID`. A project with neither has no default
+    /// product to build, which is what `product()` reports.
+    pub fn bundle_id(&self) -> Option<String> {
+        self.product
+            .as_deref()
+            .map(|p| self.bundle_id_for(p))
+            .or_else(|| self.bundle_id.clone())
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.validate().is_ok()
+    }
+}
+
+fn is_png(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+/// Inputs for a generated Info.plist.
+pub struct AppInfo<'a> {
+    pub bundle_id: &'a str,
+    pub name: &'a str,
+    pub executable: &'a str,
+    pub version: &'a str,
+    pub build: &'a str,
+    pub min_os: &'a str,
+    pub icon: Option<&'a str>,
+}
+
+/// Generate the Info.plist for an iOS app bundle.
+pub fn info_plist(info: &AppInfo) -> Value {
+    dict_with(|d| {
+        insert(d, "CFBundleDevelopmentRegion", "en");
+        insert(d, "CFBundleDisplayName", info.name);
+        insert(d, "CFBundleExecutable", info.executable);
+        insert(d, "CFBundleIdentifier", info.bundle_id);
+        insert(d, "CFBundleInfoDictionaryVersion", "6.0");
+        insert(d, "CFBundleName", info.name);
+        insert(d, "CFBundlePackageType", "APPL");
+        insert(d, "CFBundleShortVersionString", info.version);
+        insert(d, "CFBundleVersion", info.build);
+        insert(d, "DTPlatformName", "iphoneos");
+        insert(d, "LSRequiresIPhoneOS", Value::from(true));
+        insert(d, "MinimumOSVersion", info.min_os);
+        insert(
+            d,
+            "CFBundleSupportedPlatforms",
+            Value::from(vec![Value::from("iPhoneOS")]),
+        );
+        insert(
+            d,
+            "UIDeviceFamily",
+            Value::from(vec![Value::from(1i64), Value::from(2i64)]),
+        );
+        insert(
+            d,
+            "UISupportedInterfaceOrientations",
+            Value::from(vec![
+                Value::from("UIInterfaceOrientationPortrait"),
+                Value::from("UIInterfaceOrientationLandscapeLeft"),
+                Value::from("UIInterfaceOrientationLandscapeRight"),
+            ]),
+        );
+        // Required since iOS 14: apps without a launch screen are killed at boot.
+        insert(d, "UILaunchScreen", dict_with(|_| {}));
+        if let Some(icon) = info.icon {
+            insert(d, "CFBundleIconName", icon);
+            insert(d, "CFBundleIconFile", icon);
+            insert(
+                d,
+                "CFBundleIcons",
+                dict_with(|icons| {
+                    icons.insert(
+                        "CFBundlePrimaryIcon".to_owned(),
+                        dict_with(|primary| {
+                            primary.insert(
+                                "CFBundleIconFiles".to_owned(),
+                                Value::from(vec![Value::from(icon)]),
+                            );
+                            primary.insert("CFBundleIconName".to_owned(), Value::from(icon));
+                        }),
+                    );
+                }),
+            );
+        }
+    })
+}
+
+fn insert(d: &mut Dictionary, key: &str, value: impl Into<Value>) {
+    d.insert(key.to_owned(), value.into());
+}
+
+/// An `.app` bundle laid out on disk, ready to be zipped.
+pub struct AppBundle {
+    pub dir: PathBuf,
+    pub name: String,
+    pub bundle_id: String,
+}
+
+/// Assemble `<out_dir>/<product>.app` from a built binary plus resources.
+pub fn assemble_app(
+    out_dir: &Path,
+    product: &str,
+    binary: &Path,
+    info: &AppInfo,
+    resources: &[PathBuf],
+    embedded: &[(String, PathBuf)],
+) -> Result<AppBundle> {
+    let dir = out_dir.join(format!("{product}.app"));
+    std::fs::create_dir_all(&dir)?;
+
+    let executable = dir.join(info.executable);
+    std::fs::copy(binary, &executable)?;
+    set_executable(&executable)?;
+
+    info_plist(info).to_file_xml(dir.join("Info.plist"))?;
+
+    // The icon is written from the resource list once, by name, and must not be
+    // copied a second time as a plain resource.
+    let icon = info.icon.unwrap_or("");
+    if !icon.is_empty() {
+        if let Some(src) = resources.iter().find(|r| {
+            r.file_name().map(|n| n.to_string_lossy() == icon).unwrap_or(false)
+        }) {
+            std::fs::copy(src, dir.join(icon))?;
+        }
+    }
+
+    for resource in resources {
+        let name = resource
+            .file_name()
+            .ok_or_else(|| Error::msg(format!("resource {resource:?} has no file name")))?;
+        let target = dir.join(name);
+        if resource.is_dir() {
+            copy_tree(resource, &target)?;
+        } else if target != dir.join(icon) {
+            std::fs::copy(resource, &target)?;
+        }
+    }
+
+    // App extensions live in PlugIns/, each with its own bundle ID and Info.plist.
+    for (name, src) in embedded {
+        let target = dir.join("PlugIns").join(name);
+        std::fs::create_dir_all(dir.join("PlugIns"))?;
+        copy_tree(src, &target)?;
+    }
+
+    Ok(AppBundle { dir, name: product.to_owned(), bundle_id: info.bundle_id.to_owned() })
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn set_executable(path: &Path) -> Result<()> {
+    let mode = std::fs::metadata(path)?.permissions().mode() | 0o111;
+    std::fs::set_permissions(path, Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Zip entry options. `FileOptions` is generic over its extension type and
+/// `Default` is implemented for every one of them, so the type must be pinned.
+type ZipOptions = FileOptions<'static, 'static, ExtendedFileOptions>;
+
+fn dir_options() -> ZipOptions {
+    FileOptions::default().unix_permissions(0o755)
+}
+
+/// The synthetic package that turns a library product into an app executable.
+///
+/// SwiftPM has no iOS app product type, so a project declares its app as a
+/// library and `xtool` writes a throwaway package that depends on the project
+/// by path and holds one executable target per product. The target's only
+/// source is an empty C file; the `@main` struct comes from the library.
+pub struct Builder {
+    pub dir: PathBuf,
+    /// The generated executable target: `<product>-App`.
+    pub target: String,
+}
+
+/// Where the generated builder package lives inside a project.
+pub const BUILDER_DIR: &str = "xtool/.xtool-tmp";
+
+impl Builder {
+    pub fn target_name(product: &str) -> String {
+        format!("{product}-App")
+    }
+
+    /// Write the builder package for `product` into `root`. The build reads
+    /// products from `<root>/.build`, so `--scratch-path .build` is what ties
+    /// the two together.
+    pub fn generate(root: &Path, product: &str, min_os: &str) -> Result<Self> {
+        let dir = root.join(BUILDER_DIR);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+
+        let target = Self::target_name(product);
+        std::fs::write(
+            dir.join("Package.swift"),
+            format!(
+                "// swift-tools-version: 6.0\n\
+                 import PackageDescription\n\
+                 let package = Package(\n\
+                 \x20   name: \"{product}-Builder\",\n\
+                 \x20   platforms: [\n\
+                 \x20       .iOS(\"{min_os}\"),\n\
+                 \x20   ],\n\
+                 \x20   dependencies: [\n\
+                 \x20       .package(name: \"RootPackage\", path: \"../..\"),\n\
+                 \x20   ],\n\
+                 \x20   targets: [\n\
+                 \x20       .executableTarget(\n\
+                 \x20           name: \"{target}\",\n\
+                 \x20           dependencies: [\n\
+                 \x20               .product(name: \"{product}\", package: \"RootPackage\"),\n\
+                 \x20           ],\n\
+                 \x20           linkerSettings: [\n\
+                 \x20               .unsafeFlags([\n\
+                 \x20                   \"-Xlinker\", \"-rpath\", \"-Xlinker\",\n\
+                 \x20                   \"@executable_path/Frameworks\",\n\
+                 \x20               ]),\n\
+                 \x20           ]\n\
+                 \x20       )\n\
+                 \x20   ]\n\
+                 )\n"
+            ),
+        )?;
+
+        // A target needs at least one source file. An empty C file contributes
+        // nothing to the link, which is the point.
+        let sources = dir.join("Sources").join(&target);
+        std::fs::create_dir_all(&sources)?;
+        std::fs::write(sources.join("stub.c"), "")?;
+
+        Ok(Self { dir, target })
+    }
+}
+
+/// Zip the bundle as an `.ipa`: everything under `Payload/`.
+pub fn write_ipa(app: &AppBundle, out: &Path) -> Result<()> {
+    write_ipa_at(&app.dir, out)
+}
+
+/// Zip any `.app` directory as an `.ipa`. A bundle that was already assembled
+/// — by `xtool` or by an external tool — installs the same way.
+pub fn write_ipa_at(app_dir: &Path, out: &Path) -> Result<()> {
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(out)?;
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
+
+    // Installations want the bundle directory itself, ".app" suffix included,
+    // so the zip layout follows the directory on disk rather than `product`.
+    let bundle = app_dir
+        .file_name()
+        .ok_or_else(|| Error::msg(format!("bundle {} has no file name", app_dir.display())))?
+        .to_string_lossy()
+        .into_owned();
+    let root = PathBuf::from("Payload").join(&bundle);
+
+    zip.add_directory("Payload/", dir_options())?;
+    zip.add_directory(format!("{}/", root.display()), dir_options())?;
+
+    write_tree(&mut zip, app_dir, &root)?;
+    zip.finish()?;
+    Ok(())
+}
+
+fn write_tree(
+    zip: &mut zip::ZipWriter<std::io::BufWriter<std::fs::File>>,
+    dir: &Path,
+    prefix: &Path,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = prefix.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            zip.add_directory(format!("{}/", name.display()), dir_options())?;
+            write_tree(zip, &path, &name)?;
+        } else {
+            let mode = entry.metadata()?.permissions().mode() & 0o777;
+            let opts: ZipOptions = FileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(mode);
+            zip.start_file(name.display().to_string(), opts)?;
+            use std::io::Write;
+            zip.write_all(&std::fs::read(&path)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Timestamp for `CFBundleVersion` builds generated by `xtool dev`.
+pub fn build_number() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    Date::from_xml_format(&chrono::DateTime::from_timestamp(now as i64, 0).unwrap_or_default().to_rfc3339())
+        .map(|_| format!("{now}"))
+        .unwrap_or_default()
+}

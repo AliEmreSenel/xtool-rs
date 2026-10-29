@@ -1,0 +1,25 @@
+//! xkit — build, sign and deploy iOS apps from Linux.
+//!
+//! Layout:
+//! - [`model`]: certificates, keypairs, provisioning profiles, entitlements
+//! - [`pack`]: `xtool.yml` schema, Info.plist generation, `.app` assembly, `.ipa` writing
+//! - [`toolchain`]: locating the Swift toolchain and driving cross-compiled builds
+//! - [`sign`]: matching a provisioning profile to a signing identity
+//! - [`lsp`]: the build-server configuration editors read
+//! - [`gs`]: Grand Slam (Apple ID) authentication, SRP-6a, anisette data
+//! - [`ds`]: Apple developer services (App Store Connect API + developer.apple.com session)
+//! - [`mobdev`]: usbmuxd / lockdownd / device services (install, launch, DDI)
+
+pub mod ds;
+pub mod error;
+pub mod gs;
+pub mod lsp;
+pub mod mobdev;
+pub mod model;
+pub mod pack;
+pub mod paths;
+pub mod plistx;
+pub mod sign;
+pub mod toolchain;
+
+pub use error::{Error, Result};
