@@ -276,10 +276,10 @@ impl MachO {
             }
             match cmd {
                 LC_CODE_SIGNATURE => image.signature_cmd = Some(off),
-                LC_SEGMENT_64 => {
-                    if segment_name(bytes, off).as_deref() == Some("__LINKEDIT") {
-                        image.linkedit_cmd = Some(off);
-                    }
+                LC_SEGMENT_64
+                    if segment_name(bytes, off).as_deref() == Some("__LINKEDIT") =>
+                {
+                    image.linkedit_cmd = Some(off);
                 }
                 _ => {}
             }

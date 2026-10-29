@@ -281,15 +281,27 @@ impl Mobileprovision {
             .or_else(|| self.payload.str("AppIdentifierPrefix").map(str::to_owned))
     }
 
+    /// True when this profile authorises `bundle_id`.
+    ///
+    /// `application-identifier` is `<team>.<bundle-id>`, so the team prefix is
+    /// not part of the comparison, and a trailing `*` is a wildcard that covers
+    /// any deeper suffix — that is how a development profile authorises every
+    /// app an account builds.
     pub fn name_matches_bundle(&self, bundle_id: &str) -> bool {
-        // "ABCDE12345.com.example.app" — the prefix is the team, the rest may be a wildcard.
-        let prefix = bundle_id
-            .rsplit_once('.')
-            .map(|(head, _)| format!("{head}.*"))
-            .unwrap_or_else(|| format!("{bundle_id}.*"));
-        self.entitlements()
-            .str("application-identifier")
-            .is_some_and(|id| id == bundle_id || id == prefix)
+        let entitlements = self.entitlements();
+        let Some(id) = entitlements.str("application-identifier") else {
+            return false;
+        };
+        let id = id.split_once('.').map(|(_, rest)| rest).unwrap_or(id);
+        if id == bundle_id {
+            return true;
+        }
+        match id.strip_suffix('*') {
+            // "com.example.*" covers "com.example.app"; the dot is part of the
+            // prefix, so "com.example.*" does not cover "com.examplefoo".
+            Some(prefix) => bundle_id.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()),
+            None => false,
+        }
     }
 
     pub fn covers_device(&self, udid: &str) -> bool {

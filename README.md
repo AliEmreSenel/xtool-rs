@@ -23,7 +23,7 @@ which is written in Swift.
 | Device enumeration, pairing, lockdown sessions over TLS | works |
 | File transfer (AFC), install/uninstall, launch (debugserver) | works |
 | Developer disk image upload/mount, developer-mode status, profiles on device | works |
-| **Mach-O code signing** | **not implemented** (see Status) |
+| Mach-O code signing: SuperBlob, code directory, CMS, nested code | works |
 
 ## Requirements
 
@@ -130,15 +130,6 @@ a device paired by `xtool` is usable by other tools and vice versa.
 
 ## Status: what is not implemented
 
-- **Mach-O code signing.** `sign::sign_app` returns
-  `Error::Unsupported`. The crate can list and select signing identities, read
-  and match `.mobileprovision` profiles, derive entitlements and verify that a
-  binary already carries an `LC_CODE_SIGNATURE`, but it cannot produce a
-  signature: that means building the `LC_CODE_SIGNATURE` SuperBlob, the Code
-  Resources directory hash and a CMS detached signature. Until then, `xtool
-  dev build --sign` reports the profile and identity that *would* be used, and
-  installing an unsigned build will be refused by iOS. Install a bundle signed
-  by an external tool for real deployment.
 - **Personalized developer disk images (iOS 17+).** Only the classic
   `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
   request-based TSS personalised DDI flow is not.
@@ -166,8 +157,10 @@ crates/xkit/   the library
   model.rs     certificates, keypairs, .mobileprovision
   pack.rs      xtool.yml, Info.plist, .app assembly, .ipa, builder package
   toolchain.rs Swift toolchain discovery and cross-compilation
+  macho.rs     Mach-O images: load commands, code signatures
+
   lsp.rs       the build-server config editors read
-  sign.rs      identity/profile selection, signature detection
+  sign.rs      profile/identity selection, signing a bundle
   mobdev/      usbmuxd, lockdownd, pairing, AFC, installation, DDI, misagent,
                debugserver (GDB remote serial protocol)
 crates/xtool/  the CLI

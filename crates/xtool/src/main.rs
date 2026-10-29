@@ -695,11 +695,14 @@ fn parse_configuration(text: &str) -> Result<toolchain::Configuration> {
     }
 }
 
-/// Build, assemble the .app (and optionally the .ipa) into `./xtool`.
-fn build_app(
+/// Build, sign on request, and package into `./xtool`. Signing happens before
+/// the `.ipa` is written, so the archive carries the signature, not the bytes
+/// underneath it.
+async fn build_app(
     config: toolchain::Configuration,
     ipa: bool,
     triple: &str,
+    sign: bool,
 ) -> Result<(pack::AppBundle, Target)> {
     let target = target()?;
     let root = Path::new(".");
@@ -784,6 +787,9 @@ fn build_app(
         &[],
         &products.frameworks,
     )?;
+    if sign {
+        sign_the_app(&app.dir, &target, None).await?;
+    }
     let mut out = app.dir.clone();
     if ipa {
         out = Path::new("xtool").join(format!("{}.ipa", target.product));
@@ -809,37 +815,32 @@ fn stage_ipa(app_dir: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Choose the profile+identity for the built app. Signing itself is not
-/// implemented, so this reports what *would* be used.
-async fn choose_identity(target: &Target, udid: Option<&str>) -> Result<()> {
+/// Sign a built bundle with the profile and identity that cover it, pulling the
+/// profiles from the developer account the caller signed in to.
+async fn sign_the_app(app_dir: &Path, target: &Target, udid: Option<&str>) -> Result<()> {
     let token = ds::AuthToken::require()?;
     let client = ds::AscClient::from_token(&token)?;
-    let remote = client.profiles().await?;
     let mut profiles = Vec::new();
-    for profile in &remote {
-        if let Some(der) = &profile.der {
-            if let Ok(profile) = model::Mobileprovision::from_der(der) {
-                profiles.push(profile);
-            }
+    for profile in client.profiles().await? {
+        let Some(der) = &profile.der else { continue };
+        match model::Mobileprovision::from_der(der) {
+            Ok(profile) => profiles.push(profile),
+            Err(e) => println!("note: skipping profile `{}`: {e}", profile.name),
         }
     }
     let identities = sign::load_identities();
-    match sign::select(&target.bundle_id, udid, &profiles, &identities) {
-        Ok(selection) => {
-            println!(
-                "profile `{}` ({}), identity `{}`",
-                selection.profile.name(),
-                selection.identity.team_id,
-                selection.identity.certificate.common_name()
-            );
-            println!(
-                "signing is not implemented: the bundle is left unsigned, so the device will \
-                 refuse it. Install a bundle signed by an external tool."
-            );
-            Ok(())
-        }
-        Err(e) => Err(e.into()),
-    }
+    // Debug signing, because a signed app that a debugger cannot attach to is
+    // useless for `dev run`; distribution signing is a release-build concern.
+    let selection = sign::select(&target.bundle_id, udid, &profiles, &identities)?;
+    sign::sign_app(app_dir, &selection, true)?;
+    println!(
+        "signed {} with profile `{}` (team {}, identity `{}`)",
+        app_dir.display(),
+        selection.profile.name(),
+        selection.identity.team_id,
+        selection.identity.certificate.common_name()
+    );
+    Ok(())
 }
 
 async fn dev(cmd: DevCmd) -> Result<()> {
@@ -851,13 +852,7 @@ async fn dev(cmd: DevCmd) -> Result<()> {
             triple,
         } => {
             let config = parse_configuration(&configuration)?;
-            let (app, target) = build_app(config, ipa, &triple)?;
-            if sign {
-                if let Ok(true) = sign::is_signed(&app.dir, &target.product) {
-                    println!("the binary already carries a code signature");
-                }
-                choose_identity(&target, None).await?;
-            }
+            build_app(config, ipa, &triple, sign).await?;
             Ok(())
         }
         DevCmd::Run {
@@ -865,15 +860,17 @@ async fn dev(cmd: DevCmd) -> Result<()> {
             conn,
         } => {
             let config = parse_configuration(&configuration)?;
-            let (app, target) = build_app(config, false, toolchain::IOS_TRIPLE)?;
+            let (app, target) = build_app(config, false, toolchain::IOS_TRIPLE, false).await?;
+            let udid = conn.target()?;
             if !sign::is_signed(&app.dir, &target.product)? {
-                println!(
-                    "warning: the app is unsigned (xtool does not sign Mach-O binaries yet), \
-                     so installation will likely be refused by iOS."
-                );
+                // An unsigned bundle is refused at install, so sign it. A failure
+                // is a warning, not a stop: a bundle signed elsewhere installs.
+                if let Err(e) = sign_the_app(&app.dir, &target, udid.as_deref()).await {
+                    println!("warning: the app is unsigned: {e}");
+                }
             }
             let staged = stage_ipa(&app.dir)?;
-            let result = install_ipa(staged.clone(), conn.target()?).await;
+            let result = install_ipa(staged.clone(), udid).await;
             let _ = std::fs::remove_file(&staged);
             result
         }
