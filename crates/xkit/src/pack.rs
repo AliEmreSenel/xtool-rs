@@ -213,6 +213,7 @@ pub fn assemble_app(
     info: &AppInfo,
     resources: &[PathBuf],
     embedded: &[(String, PathBuf)],
+    frameworks: &[PathBuf],
 ) -> Result<AppBundle> {
     let dir = out_dir.join(format!("{product}.app"));
     std::fs::create_dir_all(&dir)?;
@@ -253,7 +254,72 @@ pub fn assemble_app(
         copy_tree(src, &target)?;
     }
 
+    // Dynamic code rides in Frameworks/, which the loader finds through the
+    // `@executable_path/Frameworks` rpath the build passes to the linker.
+    if !frameworks.is_empty() {
+        let frameworks_dir = dir.join("Frameworks");
+        std::fs::create_dir_all(&frameworks_dir)?;
+        for src in frameworks {
+            let name = src
+                .file_name()
+                .ok_or_else(|| Error::msg(format!("framework {src:?} has no file name")))?;
+            let target = frameworks_dir.join(name);
+            if src.is_dir() {
+                copy_tree(src, &target)?;
+            } else {
+                std::fs::copy(src, &target)?;
+            }
+        }
+    }
+
     Ok(AppBundle { dir, name: product.to_owned(), bundle_id: info.bundle_id.to_owned() })
+}
+
+/// The code and resources SwiftPM built next to the executable, which have to
+/// travel inside the app bundle.
+#[derive(Debug, Default)]
+pub struct BuildProducts {
+    /// Resource bundles, e.g. `Hello_Resources.bundle`, copied to the app root.
+    pub bundles: Vec<PathBuf>,
+    /// `libX.dylib` files and dynamic `.framework` bundles, copied to
+    /// `Frameworks/`.
+    pub frameworks: Vec<PathBuf>,
+}
+
+/// Read a SwiftPM build directory for the products that ship with the app.
+///
+/// A target's resources land in `<package>_<target>.bundle`, a dynamic library
+/// product as `lib<name>.dylib`, and a binary target as `<name>.framework`. A
+/// framework whose binary is a static archive is skipped: it is already linked
+/// into the executable, and iOS refuses to load a fat/static framework.
+pub fn swift_build_products(bin_dir: &Path) -> Result<BuildProducts> {
+    let mut out = BuildProducts::default();
+    for entry in std::fs::read_dir(bin_dir)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name.ends_with(".bundle") {
+                out.bundles.push(path);
+            } else if let Some(module) = name.strip_suffix(".framework") {
+                if !is_static_archive(&path.join(module)) {
+                    out.frameworks.push(path);
+                }
+            }
+        } else if name.starts_with("lib") && name.ends_with(".dylib") {
+            out.frameworks.push(path);
+        }
+    }
+    out.bundles.sort();
+    out.frameworks.sort();
+    Ok(out)
+}
+
+/// True when a framework's binary is a static archive (`!<arch>`/`!<thin>`).
+fn is_static_archive(binary: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    let read = std::fs::File::open(binary).and_then(|mut f| f.read(&mut head));
+    matches!(read, Ok(n) if head[..n].starts_with(b"!<arch>") || head[..n].starts_with(b"!<thin>"))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {

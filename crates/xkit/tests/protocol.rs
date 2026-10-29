@@ -218,9 +218,16 @@ fn app_bundle_is_assembled_and_zipped_like_an_ipa() {
         min_os: "16.0",
         icon: Some("AppIcon60x60"),
     };
-    let app =
-        pack::assemble_app(&root.join("out"), "Hello", &binary, &info, std::slice::from_ref(&icon), &[])
-            .unwrap();
+    let app = pack::assemble_app(
+        &root.join("out"),
+        "Hello",
+        &binary,
+        &info,
+        std::slice::from_ref(&icon),
+        &[],
+        &[],
+    )
+    .unwrap();
     assert_eq!(app.name, "Hello");
     assert_eq!(app.bundle_id, "com.example.Hello");
     assert!(app.dir.join("Hello").is_file(), "the executable is copied");
@@ -724,6 +731,69 @@ fn xtool_yml_can_skip_the_editor_config() {
     let schema = pack::PackSchema::load(&dir.path().join("xtool.yml")).unwrap();
     assert_eq!(schema.skip_lsp, Some(true));
     assert_eq!(schema.bundle_id().as_deref(), Some("com.example.Hello"));
+}
+
+// ---------- SwiftPM products that ship inside the app --------------------
+
+fn base_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn build_products_separate_bundles_dylibs_and_dynamic_frameworks() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = dir.path().join("debug");
+    std::fs::create_dir_all(build.join("Hello_Hello.bundle")).unwrap();
+    std::fs::write(build.join("Hello_Hello.bundle/Info.plist"), b"<plist/>").unwrap();
+    std::fs::write(build.join("libKit.dylib"), b"\xcf\xfa\xed\xfe dylib").unwrap();
+    std::fs::create_dir_all(build.join("Kit.framework")).unwrap();
+    std::fs::write(build.join("Kit.framework/Kit"), b"\xcf\xfa\xed\xfe dylib").unwrap();
+    // A framework whose binary is a static archive is already linked into the
+    // executable, and iOS refuses to load one from Frameworks/.
+    std::fs::create_dir_all(build.join("Static.framework")).unwrap();
+    std::fs::write(build.join("Static.framework/Static"), b"!<arch> archive").unwrap();
+    std::fs::write(build.join("Hello"), b"\xcf\xfa\xed\xfe main").unwrap();
+
+    let products = pack::swift_build_products(&build).unwrap();
+    assert_eq!(base_names(&products.bundles), ["Hello_Hello.bundle"]);
+    assert_eq!(base_names(&products.frameworks), ["Kit.framework", "libKit.dylib"]);
+}
+
+#[test]
+fn frameworks_are_packaged_into_the_frameworks_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = root.join("Hello");
+    std::fs::write(&binary, b"\xcf\xfa\xed\xfe fake mach-o").unwrap();
+    let dylib = root.join("libKit.dylib");
+    std::fs::write(&dylib, b"\xcf\xfa\xed\xfe dylib").unwrap();
+    let framework = root.join("Kit.framework");
+    std::fs::create_dir_all(&framework).unwrap();
+    std::fs::write(framework.join("Kit"), b"\xcf\xfa\xed\xfe dylib").unwrap();
+
+    let info = AppInfo {
+        bundle_id: "com.example.Hello",
+        name: "Hello",
+        executable: "Hello",
+        version: "1.0",
+        build: "1",
+        min_os: "16.0",
+        icon: None,
+    };
+    let app = pack::assemble_app(&root.join("out"), "Hello", &binary, &info, &[], &[], &[
+        dylib,
+        framework,
+    ])
+    .unwrap();
+
+    assert!(app.dir.join("Frameworks/libKit.dylib").is_file());
+    assert!(
+        app.dir.join("Frameworks/Kit.framework/Kit").is_file(),
+        "a framework bundle is copied with its directory"
+    );
 }
 
 // ---------- installing a bundle that was built elsewhere ------------------

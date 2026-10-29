@@ -754,7 +754,10 @@ fn build_app(
     };
 
     let build = pack::build_number();
-    let resources: Vec<PathBuf> = target
+    // SwiftPM lays resource bundles and dynamic libraries next to the built
+    // executable; they have to travel inside the app bundle.
+    let products = pack::swift_build_products(binary.parent().unwrap_or(Path::new(".")))?;
+    let mut resources: Vec<PathBuf> = target
         .schema
         .resources
         .clone()
@@ -762,6 +765,7 @@ fn build_app(
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    resources.extend(products.bundles);
     let info = pack::AppInfo {
         bundle_id: &target.bundle_id,
         name: &target.product,
@@ -778,6 +782,7 @@ fn build_app(
         &info,
         &resources,
         &[],
+        &products.frameworks,
     )?;
     let mut out = app.dir.clone();
     if ipa {
