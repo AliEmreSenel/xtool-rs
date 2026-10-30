@@ -506,6 +506,14 @@ const TOOLSET_SWB_JSON: &str = r#"{
 /// `lld` has no `-r` (merge object files into one), which Swift's swift-build
 /// backend uses to combine per-file Mach-Os into a module, so this trampoline
 /// intercepts `-r` and builds a static archive with `llvm-lib` instead.
+///
+/// It also translates the way a driver says "link for this OS version". clang
+/// passes ld64's legacy `-iphoneos_version_min 11.0.0`, which lld's Mach-O
+/// port does not know: it requires `-platform_version ios 11.0.0 27.1` and
+/// fails the link without it. This file is the one place that knows the linker
+/// behind it is lld, and it is where a `-fuse-ld=<this file>` driver can be
+/// corrected - Swift's own driver already passes `-platform_version`, so
+/// SwiftPM links, which work today, pass through untouched.
 const LD64_TRAMPOLINE: &str = r#"#!/bin/sh
 
 set -eu
@@ -577,6 +585,68 @@ if [ -n "$relocatable" ]; then
         -filelist "$filelist" \
         -dependency_info "$dependency_info" \
         -o "$output"
+fi
+
+# Say "link for this OS" lld's way. The legacy option is clang's, and lld
+# rejects a link that has no -platform_version at all.
+platform=
+min_version=
+legacy_flag=
+sysroot=
+driver_wrote_platform_version=
+expecting=
+for argument do
+    if [ -n "$expecting" ]; then
+        if [ "$expecting" = sysroot ]; then
+            sysroot="$argument"
+        else
+            platform="$expecting"
+            min_version="$argument"
+            legacy_flag=$argument_was_flag
+        fi
+        expecting=
+        continue
+    fi
+    case "$argument" in
+        -platform_version) driver_wrote_platform_version=1;;
+        -iphoneos_version_min|-ios_version_min) expecting=ios; argument_was_flag=$argument;;
+        -macosx_version_min|-macos_version_min) expecting=macos; argument_was_flag=$argument;;
+        -appletvos_version_min|-tvos_version_min) expecting=tvos; argument_was_flag=$argument;;
+        -watchos_version_min) expecting=watchos; argument_was_flag=$argument;;
+        -bridgeos_version_min) expecting=bridgeos; argument_was_flag=$argument;;
+        -syslibroot) expecting=sysroot;;
+    esac
+done
+
+if [ -z "$driver_wrote_platform_version" ] && [ -n "$platform" ] &&
+    [ -n "$min_version" ]; then
+    # The third field is the SDK version, recorded in LC_BUILD_VERSION.
+    sdk_version=
+    if [ -f "$sysroot/SDKSettings.json" ]; then
+        sdk_version=$(sed -n \
+            's/.*"Version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "$sysroot/SDKSettings.json" | head -n 1)
+    fi
+    [ -n "$sdk_version" ] || sdk_version=$min_version
+
+    # Drop the legacy pair, which lld's parser does not know.
+    dropping=
+    for argument do
+        if [ -n "$dropping" ]; then
+            dropping=
+            shift
+            continue
+        fi
+        if [ "$argument" = "$legacy_flag" ]; then
+            dropping=1
+            shift
+            continue
+        fi
+        set -- "$@" "$argument"
+        shift
+    done
+
+    set -- "$@" -platform_version "$platform" "$min_version" "$sdk_version"
 fi
 
 exec "$bin_dir/orig/ld64.lld" "$@"
@@ -1363,5 +1433,110 @@ mod path_tests {
         assert_eq!(dir, root.path().join("bin"));
         assert_eq!(linker, None);
         assert_eq!(librarian, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LD64_TRAMPOLINE;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Run the trampoline against a linker that prints its arguments, and
+    /// return them with the fixture SDK's path written as `@sdk`.
+    fn link(args: &[&str]) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "xtool-trampoline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(bin.join("orig")).unwrap();
+        std::fs::create_dir_all(dir.join("iPhoneOS.sdk")).unwrap();
+        std::fs::write(
+            dir.join("iPhoneOS.sdk/SDKSettings.json"),
+            r#"{"DisplayName":"iOS 27.1","Version":"27.1"}"#,
+        )
+        .unwrap();
+
+        for name in ["ld64.lld", "orig/ld64.lld"] {
+            std::fs::create_dir_all(bin.join(name).parent().unwrap()).unwrap();
+        }
+        std::fs::write(bin.join("ld64.lld"), LD64_TRAMPOLINE).unwrap();
+        std::fs::write(bin.join("orig/ld64.lld"), "#!/bin/sh\necho \"$@\"\n").unwrap();
+        for name in ["ld64.lld", "orig/ld64.lld"] {
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        let sdk = dir.join("iPhoneOS.sdk");
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.replace("@sdk", &sdk.to_string_lossy()))
+            .collect();
+        let output = std::process::Command::new(bin.join("ld64.lld"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let printed = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        printed.replace(&sdk.to_string_lossy().to_string(), "@sdk")
+    }
+
+    #[test]
+    fn a_legacy_version_min_becomes_the_platform_version_lld_wants() {
+        // The job clang's driver builds when it is told `-fuse-ld=<trampoline>`.
+        let args = link(&[
+            "-dynamic",
+            "-arch",
+            "arm64",
+            "-iphoneos_version_min",
+            "11.0.0",
+            "-syslibroot",
+            "@sdk",
+            "-o",
+            "t.out",
+            "t.o",
+            "-lSystem",
+        ]);
+        assert_eq!(
+            args,
+            "-dynamic -arch arm64 -syslibroot @sdk -o t.out t.o -lSystem \
+             -platform_version ios 11.0.0 27.1"
+        );
+    }
+
+    #[test]
+    fn a_platform_version_from_the_driver_is_left_alone() {
+        // Swift's driver passes it, with the SDK version it read itself.
+        let args = link(&[
+            "-arch",
+            "arm64",
+            "-platform_version",
+            "ios",
+            "15.0",
+            "18.0",
+            "-o",
+            "t.out",
+            "t.o",
+        ]);
+        assert_eq!(
+            args,
+            "-arch arm64 -platform_version ios 15.0 18.0 -o t.out t.o"
+        );
+    }
+
+    #[test]
+    fn a_link_with_no_version_at_all_is_passed_through() {
+        let args = link(&["-arch", "arm64", "-o", "t.out", "t.o"]);
+        assert_eq!(args, "-arch arm64 -o t.out t.o");
     }
 }

@@ -990,26 +990,15 @@ exec "$BIN/$tool" "$@"
         write_script(&self.bin.join("xcrun"), &xcrun)?;
 
         // A build tool that runs a plain `clang` gets this build's compiler:
-        // the triple, the SDK and the linker. Meson asks the compiler which
-        // linker it links with, and the host's GNU ld cannot answer for a
-        // Mach-O target, so the shim names the toolset's, the way a link job
-        // does when it drives clang itself.
-        let ld = match &self.sdk.linker {
-            Some(ld) => format!(" -fuse-ld={}", quote(ld)),
-            None => String::new(),
-        };
+        // the triple, the SDK and the linker.
         for name in ["clang", "clang++"] {
-            let real = quote(&self.tools.toolchain_bin.join(name));
-            write_script(
-                &self.bin.join(name),
-                &format!(
-                    "#!/bin/sh\nexec {real} -target {triple} -isysroot {sdk}{ld} \"$@\"\n",
-                    real = real,
-                    triple = self.triple,
-                    sdk = sdk,
-                    ld = ld,
-                ),
-            )?;
+            let script = clang_shim(
+                &self.tools.toolchain_bin.join(name),
+                &self.triple,
+                &self.sdk.sdk,
+                self.sdk.linker.as_deref(),
+            );
+            write_script(&self.bin.join(name), &script)?;
         }
         // The archiver and index builder under the names a cross file uses.
         for (name, real) in [("ar", "llvm-ar"), ("ranlib", "llvm-ranlib")] {
@@ -1408,6 +1397,41 @@ impl Job<'_> {
 }
 
 /// Quote a path for a shell script written by this build.
+/// `bin/clang`: a plain `clang` invocation gets this build's triple, SDK and
+/// linker.
+///
+/// Meson asks the compiler which linker it links with, and the host's GNU ld
+/// cannot answer for a Mach-O target, so the shim names the toolset's - the
+/// way a link job does when it drives clang itself. The linker belongs on link
+/// jobs only: Meson compiles with `-Werror=unused-command-line-argument`, so a
+/// `-fuse-ld` that reaches a `-c` invocation is a hard error and every compile
+/// probe fails.
+fn clang_shim(compiler: &Path, triple: &str, sdk: &Path, linker: Option<&Path>) -> String {
+    let base = format!(
+        "{} -target {triple} -isysroot {}",
+        quote(compiler),
+        quote(sdk)
+    );
+    match linker {
+        Some(linker) => format!(
+            r#"#!/bin/sh
+for argument in "$@"; do
+  case "$argument" in
+    -c|-E|-S|-M|-MM|-fsyntax-only|--print-search-dirs|'-###') compile=1; break;;
+  esac
+done
+if [ -n "${{compile:-}}" ]; then
+  exec {base} "$@"
+fi
+exec {base} -fuse-ld={linker} "$@"
+"#,
+            base = base,
+            linker = quote(linker),
+        ),
+        None => format!("#!/bin/sh\nexec {base} \"$@\"\n"),
+    }
+}
+
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
@@ -1869,6 +1893,26 @@ mod tests {
     fn a_copy_destination_is_a_folder_in_the_bundle() {
         assert_eq!(copy_destination("", 13), "PlugIns");
         assert_eq!(copy_destination("", 16), "Frameworks");
+    }
+
+    #[test]
+    fn a_compile_step_never_sees_the_linker_flag() {
+        let shim = clang_shim(
+            Path::new("/tc/bin/clang"),
+            "arm64-apple-ios11.0",
+            Path::new("/sdk"),
+            Some(Path::new("/toolset/bin/ld64.lld")),
+        );
+        let base = "exec '/tc/bin/clang' -target arm64-apple-ios11.0 -isysroot '/sdk'";
+        // Linking names the linker, compiling does not.
+        assert!(
+            shim.contains(&format!("{base} -fuse-ld='/toolset/bin/ld64.lld' \"$@\"")),
+            "{shim}"
+        );
+        assert!(shim.contains(&format!("{base} \"$@\"")), "{shim}");
+
+        let plain = clang_shim(Path::new("/tc/bin/clang"), "t", Path::new("/sdk"), None);
+        assert!(!plain.contains("-fuse-ld"), "{plain}");
     }
 
     #[test]
