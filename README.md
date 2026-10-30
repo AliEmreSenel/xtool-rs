@@ -150,8 +150,14 @@ a device paired by `xtool` is usable by other tools and vice versa.
   `sdk remove` unregisters it; extracting an installer is not implemented.
 - **`dev generate-xcode-project`.** Upstream can emit a `.xcodeproj` for the
   plan; the generated `.bsp` build server covers editor integration here.
-- No simulator support (upstream's simulator path is macOS-only), no syslog
-  relay, no heartbeat keepalive.
+- No simulator support (upstream's simulator path is macOS-only). The syslog and
+  notification relays upstream declares as services are never used by its code,
+  and its heartbeat runs only when the *host* is iOS, so a Linux host has no
+  parity gap in any of the three.
+
+Upstream's groups take `list` as a default subcommand (`ds devices list`), and
+`auth login` takes `--mode key|password`; both work here, with `--key` selecting
+key mode when `--mode` is absent.
 
 Commands upstream has that this port does not, in one list: `dev
 generate-xcode-project`, `sdk build`, `sdk update`. Commands this port has that

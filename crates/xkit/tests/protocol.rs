@@ -11,8 +11,8 @@ use xkit::mobdev::{
 };
 use xkit::model::{Certificate, Keypair, Mobileprovision};
 use xkit::pack::{self, AppInfo};
-use xkit::plistx::{self, DictExt};
 use xkit::provision;
+use xkit::plistx::{self, DictExt};
 use xkit::{lsp, macho, sign, toolchain};
 
 const UDID: &str = "00008120-0012345678901234";

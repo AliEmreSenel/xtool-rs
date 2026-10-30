@@ -118,6 +118,10 @@ enum AuthCmd {
         issuer: Option<String>,
         #[arg(long, requires = "key")]
         key_id: Option<String>,
+        /// How to sign in. Without it, `--key` selects the API key and anything
+        /// else the Apple ID password.
+        #[arg(long, value_enum)]
+        mode: Option<AuthMode>,
     },
     /// Delete the stored credentials
     Logout {
@@ -127,6 +131,16 @@ enum AuthCmd {
     },
     /// Show the stored credentials
     Status,
+}
+
+/// How to authenticate. The API key can create certificates and profiles; a
+/// password session reads the portal through the private Xcode endpoint.
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum AuthMode {
+    /// API key: requires a paid Apple Developer Program membership
+    Key,
+    /// Password: works with any Apple ID, uses private APIs
+    Password,
 }
 
 #[derive(Subcommand)]
@@ -177,20 +191,43 @@ enum DevCmd {
 
 #[derive(Subcommand)]
 enum DsCmd {
-    /// List development teams
-    Teams,
-    /// List certificates
-    Certificates,
-    /// List bundle identifiers
-    Identifiers,
-    /// List registered devices
-    Devices,
+    /// Interact with development teams
+    Teams {
+        #[command(subcommand)]
+        command: Option<DsListCmd>,
+    },
+    /// Interact with certificates
+    Certificates {
+        #[command(subcommand)]
+        command: Option<DsListCmd>,
+    },
+    /// Interact with bundle identifiers
+    Identifiers {
+        #[command(subcommand)]
+        command: Option<DsListCmd>,
+    },
+    /// Interact with devices
+    Devices {
+        #[command(subcommand)]
+        command: Option<DsListCmd>,
+    },
     /// Register this computer's connected device with the developer portal
     Register,
-    /// List provisioning profiles
-    Profiles,
+    /// Interact with provisioning profiles
+    Profiles {
+        #[command(subcommand)]
+        command: Option<DsListCmd>,
+    },
     /// Show the one-time-password data used for the legacy portal
     Anisette,
+}
+
+/// Listing is all these groups do, and it is their default: `ds devices` and
+/// `ds devices list` are the same command.
+#[derive(Subcommand)]
+enum DsListCmd {
+    /// List them
+    List,
 }
 
 #[derive(Subcommand)]
@@ -301,6 +338,7 @@ async fn main() -> Result<()> {
             key: None,
             issuer: None,
             key_id: None,
+            mode: None,
         }))
         .await,
         Command::Sdk { cmd } => sdk(cmd.unwrap_or(SdkCmd::Install { path: None })),
@@ -377,8 +415,17 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
             key,
             issuer,
             key_id,
+            mode,
         } => {
-            if let Some(path) = key {
+            // An explicit mode is a request, not a hint: silently signing in the
+            // other way would save credentials the user did not ask for.
+            let use_key = match mode {
+                Some(AuthMode::Key) => true,
+                Some(AuthMode::Password) => false,
+                None => key.is_some(),
+            };
+            if use_key {
+                let path = key.context("signing in with a key needs --key <key.p8>")?;
                 let pem = std::fs::read_to_string(&path)
                     .with_context(|| format!("cannot read {}", path.display()))?;
                 let token = ds::AuthToken::key(
@@ -1001,7 +1048,7 @@ async fn ds(cmd: DsCmd) -> Result<()> {
             }
             return Ok(());
         }
-        DsCmd::Teams => {
+        DsCmd::Teams { .. } => {
             let ds::AuthToken::XcodeSession { adsid, token: session, .. } = &token else {
                 println!("teams come from an Apple ID session; sign in with an Apple ID");
                 return Ok(());
@@ -1011,7 +1058,7 @@ async fn ds(cmd: DsCmd) -> Result<()> {
                 println!("{}  {}{free}", team.id, team.name);
             }
         }
-        DsCmd::Certificates => {
+        DsCmd::Certificates { .. } => {
             for cert in client.certificates().await? {
                 println!(
                     "{}  {}  {}  expires {}",
@@ -1019,12 +1066,12 @@ async fn ds(cmd: DsCmd) -> Result<()> {
                 );
             }
         }
-        DsCmd::Identifiers => {
+        DsCmd::Identifiers { .. } => {
             for id in client.bundle_ids().await? {
                 println!("{}  {}  {}", id.id, id.bundle_id, id.name);
             }
         }
-        DsCmd::Devices => {
+        DsCmd::Devices { .. } => {
             for device in client.devices().await? {
                 println!("{}  {}  {}", device.udid, device.name, device.status);
             }
@@ -1042,7 +1089,7 @@ async fn ds(cmd: DsCmd) -> Result<()> {
             let registered = client.register_device(&device.0, &device.1).await?;
             println!("registered {} as {}", device.1, registered.name);
         }
-        DsCmd::Profiles => {
+        DsCmd::Profiles { .. } => {
             for profile in client.profiles().await? {
                 let bundle = profile.bundle_id.as_deref().unwrap_or("-");
                 println!(
