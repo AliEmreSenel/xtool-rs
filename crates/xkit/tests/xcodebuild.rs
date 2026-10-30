@@ -81,12 +81,13 @@ fn builds_a_swift_app_for_the_device() {
     })
     .expect("build");
 
-    let binary = build.app.dir.join("BuildTest");
+    let app = build.app.expect("the app target builds an app bundle");
+    let binary = app.dir.join("BuildTest");
     let bytes = std::fs::read(&binary).expect("the linked executable");
     // Mach-O 64-bit, little-endian.
     assert_eq!(&bytes[..4], &[0xcf, 0xfa, 0xed, 0xfe]);
 
-    let plist = plist::Value::from_file(build.app.dir.join("Info.plist")).unwrap();
+    let plist = plist::Value::from_file(app.dir.join("Info.plist")).unwrap();
     let d = plist.as_dictionary().unwrap();
     assert_eq!(d.str("CFBundleIdentifier"), Some("dev.xtool.buildtest"));
     assert_eq!(d.str("CFBundleExecutable"), Some("BuildTest"));

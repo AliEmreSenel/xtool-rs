@@ -34,7 +34,7 @@ use serde::Deserialize;
 
 use crate::pack::{self, AppBundle};
 use crate::pbxproj::{
-    self, Dependency, FileType, Link, Phase, Project, Settings, Source, Target, TargetKind,
+    self, Dependency, FileType, Link, Phase, Project, Rule, Settings, Source, Target, TargetKind,
 };
 use crate::plistx::{dict_with, DictExt};
 use crate::sdk::SdkPaths;
@@ -86,8 +86,12 @@ pub struct Request<'a> {
 
 /// One build's result.
 pub struct Build {
-    /// The `.app` bundle on disk, ready to be signed.
-    pub app: AppBundle,
+    /// The `.app` bundle on disk, ready to be signed. `None` when the target
+    /// built something no device installs by itself - an app extension lives
+    /// inside an app - and [`Build::product`] names what it built.
+    pub app: Option<AppBundle>,
+    /// What the requested target built.
+    pub product: PathBuf,
     /// What the build could not do, which the caller prints.
     pub warnings: Vec<String>,
 }
@@ -260,14 +264,15 @@ pub fn build(request: &Request) -> Result<Build> {
     let product = context.build_target(&request.target, request.configuration.as_deref())?;
     match product {
         Product::App(app) => Ok(Build {
-            app,
+            product: app.dir.clone(),
+            app: Some(app),
             warnings: context.warnings,
         }),
-        Product::Path(path) => Err(Error::msg(format!(
-            "{} builds {}, not an app",
-            request.target.name(),
-            path.display()
-        ))),
+        Product::Path(path) => Ok(Build {
+            app: None,
+            product: path,
+            warnings: context.warnings,
+        }),
         Product::Nothing => Err(Error::msg(format!(
             "{} builds no app",
             request.target.name()
@@ -387,10 +392,13 @@ impl<'a> Context<'a> {
         std::fs::create_dir_all(&products)?;
         std::fs::create_dir_all(&work)?;
 
-        let settings =
-            request
-                .target
-                .settings_with(configuration, Some(&request.sdk.sdk), Some(&products))?;
+        let developer = request.sdk.bundle.join("Developer");
+        let settings = request.target.settings_with(
+            configuration,
+            Some(&request.sdk.sdk),
+            Some(&products),
+            Some(&developer),
+        )?;
         let arch = settings
             .archs()
             .first()
@@ -417,7 +425,7 @@ impl<'a> Context<'a> {
             products,
             work,
             bin: request.out_dir.join("bin"),
-            developer: request.sdk.bundle.join("Developer"),
+            developer,
             triple,
             arch,
             sdk_version,
@@ -549,8 +557,12 @@ impl<'a> Context<'a> {
         // walking itself forever.
         self.built.insert(key.clone(), None);
 
-        let settings =
-            target.settings_with(configuration, Some(&self.sdk.sdk), Some(&self.products))?;
+        let settings = target.settings_with(
+            configuration,
+            Some(&self.sdk.sdk),
+            Some(&self.products),
+            Some(&self.developer),
+        )?;
         let kind = target.kind();
         if kind == TargetKind::Tests {
             self.warn(format!("{} is a test target: not built", target.name()));
@@ -682,10 +694,8 @@ impl<'a> Context<'a> {
                                 "no Metal compiler on Linux: not compiled: {}",
                                 source.path.display()
                             )),
-                            _ => {
-                                let job = self.job(settings, work, target.kind());
-                                objects.push(job.compile(&source)?);
-                            }
+                            _ => objects
+                                .extend(self.compile_source(target, &source, settings, work)?),
                         }
                     }
                 }
@@ -693,7 +703,7 @@ impl<'a> Context<'a> {
                 Phase::Resources { .. } => icon = self.copy_resources(target, settings, &dir)?,
                 Phase::CopyFiles { .. } => self.copy_files(target, settings, &dir)?,
                 Phase::ShellScript { name, script, .. } => {
-                    self.run_script(&name, &script, settings, &layout, work)?;
+                    self.run_script(&name, &script, settings, &layout, work, &[])?;
                 }
                 // Public headers of a bundle are not installed by an app build,
                 // and a phase kind that is not modelled has nothing to run.
@@ -741,7 +751,7 @@ impl<'a> Context<'a> {
         let layout = Layout::outside_bundle();
         for phase in target.phases() {
             if let Phase::ShellScript { name, script, .. } = phase {
-                self.run_script(&name, &script, settings, &layout, work)?;
+                self.run_script(&name, &script, settings, &layout, work, &[])?;
             }
         }
 
@@ -754,10 +764,7 @@ impl<'a> Context<'a> {
                     "no Metal compiler on Linux: not compiled: {}",
                     source.path.display()
                 )),
-                _ => {
-                    let job = self.job(settings, work, target.kind());
-                    objects.push(job.compile(&source)?);
-                }
+                _ => objects.extend(self.compile_source(target, &source, settings, work)?),
             }
         }
         if !swift.is_empty() {
@@ -826,14 +833,92 @@ impl<'a> Context<'a> {
     ) -> Result<Product> {
         for phase in target.phases() {
             if let Phase::ShellScript { name, script, .. } = phase {
-                self.run_script(&name, &script, settings, &Layout::outside_bundle(), work)?;
+                self.run_script(
+                    &name,
+                    &script,
+                    settings,
+                    &Layout::outside_bundle(),
+                    work,
+                    &[],
+                )?;
             }
         }
         Ok(Product::Nothing)
     }
 
+    /// Compile one source of a sources phase. A file a build rule claims is not
+    /// compiled at all: the rule is how a project turns a Mach interface
+    /// definition into the C file the phases compile and the headers they read.
+    fn compile_source(
+        &mut self,
+        target: &Target,
+        source: &Source,
+        settings: &Settings,
+        work: &Path,
+    ) -> Result<Vec<PathBuf>> {
+        match target.rule_for(source.kind) {
+            Some(rule) => self.run_rule(target, source, &rule, settings, work),
+            None => Ok(vec![self
+                .job(settings, work, target.kind())
+                .compile(source)?]),
+        }
+    }
+
+    /// Run the rule that builds one source, then compile what it wrote.
+    ///
+    /// Xcode gives a rule its own `DERIVED_FILE_DIR` and finds the headers it
+    /// writes through the build's headermap; the directory below is both jobs,
+    /// named by a path a compile is told to search.
+    fn run_rule(
+        &mut self,
+        target: &Target,
+        source: &Source,
+        rule: &Rule,
+        settings: &Settings,
+        work: &Path,
+    ) -> Result<Vec<PathBuf>> {
+        if rule.compiler_spec() != "com.apple.compilers.proxy.script" {
+            self.warn(format!(
+                "{} is built by {}, which this build does not run: {}",
+                source.kind.pbx_name(),
+                rule.compiler_spec(),
+                source.path.display()
+            ));
+            return Ok(Vec::new());
+        }
+        let dir = work.join("Generated");
+        std::fs::create_dir_all(&dir)?;
+        let derived = dir.display().to_string();
+        let outputs: Vec<String> = rule
+            .output_files()
+            .iter()
+            .map(|output| output.replace("$(DERIVED_FILE_DIR)", &derived))
+            .collect();
+        let name = format!("rule {}", source.path.display());
+        self.run_script(
+            &name,
+            rule.script(),
+            settings,
+            &Layout::outside_bundle(),
+            work,
+            &rule_env(&source.path, &dir, &outputs),
+        )?;
+
+        let job = self.job(settings, work, target.kind());
+        let mut objects = Vec::new();
+        for output in outputs.into_iter().map(PathBuf::from) {
+            let kind = pbxproj::file_type_of(&output);
+            if kind.is_compilable() {
+                objects.push(job.compile(&Source { path: output, kind })?);
+            }
+        }
+        Ok(objects)
+    }
+
     /// Run one script phase: the project's own shell code, under the build's
     /// environment, in the project's directory.
+    /// `extra` is what only this script reads: a build rule is told which file
+    /// it was matched for and which outputs it promises.
     fn run_script(
         &mut self,
         name: &str,
@@ -841,6 +926,7 @@ impl<'a> Context<'a> {
         settings: &Settings,
         layout: &Layout,
         work: &Path,
+        extra: &[(String, String)],
     ) -> Result<()> {
         self.scripts += 1;
         let dir = work.join("Scripts");
@@ -848,10 +934,10 @@ impl<'a> Context<'a> {
         let file = dir.join(format!("{}-{}.sh", self.scripts, module_name(name)));
         std::fs::write(&file, script)
             .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
+        let mut env = self.script_env(settings, layout, work, true);
+        env.extend(extra.iter().cloned());
         let mut cmd = Command::new("/bin/sh");
-        cmd.arg(&file)
-            .current_dir(settings.src_root())
-            .envs(self.script_env(settings, layout, work, true));
+        cmd.arg(&file).current_dir(settings.src_root()).envs(env);
         tracing::info!("running script phase `{name}`");
         run(&mut cmd, &format!("script `{name}`"))
     }
@@ -1191,6 +1277,12 @@ impl Job<'_> {
         for path in self.search(self.settings.header_search_paths()) {
             cmd.arg("-I").arg(path);
         }
+        // Headers a build rule generated are read by name, which is what
+        // Xcode's headermap does for them; no search path says so.
+        let generated = self.work.join("Generated");
+        if generated.is_dir() {
+            cmd.arg("-I").arg(generated);
+        }
         for path in &self.sdk.includes {
             cmd.arg("-I").arg(path);
         }
@@ -1436,7 +1528,31 @@ impl Job<'_> {
     }
 }
 
-/// Quote a path for a shell script written by this build.
+/// The variables a build rule's script reads: the file it was matched for, and
+/// the outputs it promises. Xcode names them to the script, not to the shell.
+fn rule_env(input: &Path, dir: &Path, outputs: &[String]) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            "DERIVED_FILE_DIR".to_owned(),
+            dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "SCRIPT_INPUT_FILE".to_owned(),
+            input.to_string_lossy().into_owned(),
+        ),
+        ("SCRIPT_INPUT_FILE_COUNT".to_owned(), "1".to_owned()),
+    ];
+    for (index, output) in outputs.iter().enumerate() {
+        env.push((format!("SCRIPT_OUTPUT_FILE_{index}"), output.clone()));
+    }
+    env.push(("SCRIPT_OUTPUT_FILES".to_owned(), outputs.join(" ")));
+    env.push((
+        "SCRIPT_OUTPUT_FILE_COUNT".to_owned(),
+        outputs.len().to_string(),
+    ));
+    env
+}
+
 /// `bin/clang`: a plain `clang` invocation gets this build's triple, SDK and
 /// linker.
 ///
@@ -1472,6 +1588,7 @@ exec {base} -fuse-ld={linker} "$@"
     }
 }
 
+/// Quote a path for a shell script written by this build.
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
@@ -1933,6 +2050,37 @@ mod tests {
     fn a_copy_destination_is_a_folder_in_the_bundle() {
         assert_eq!(copy_destination("", 13), "PlugIns");
         assert_eq!(copy_destination("", 16), "Frameworks");
+    }
+
+    #[test]
+    fn a_rule_script_is_told_its_file_and_its_outputs() {
+        let outputs = [
+            "/w/Generated/mach_excServer.h".to_owned(),
+            "/w/Generated/mach_excServer.c".to_owned(),
+        ];
+        let env = rule_env(
+            Path::new("/dev/usr/include/mach/mach_exc.defs"),
+            Path::new("/w/Generated"),
+            &outputs,
+        );
+        let got = |key: &str| {
+            env.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(got("DERIVED_FILE_DIR"), "/w/Generated");
+        assert_eq!(
+            got("SCRIPT_INPUT_FILE"),
+            "/dev/usr/include/mach/mach_exc.defs"
+        );
+        assert_eq!(got("SCRIPT_INPUT_FILE_COUNT"), "1");
+        assert_eq!(got("SCRIPT_OUTPUT_FILE_1"), "/w/Generated/mach_excServer.c");
+        assert_eq!(got("SCRIPT_OUTPUT_FILE_COUNT"), "2");
+        assert_eq!(
+            got("SCRIPT_OUTPUT_FILES"),
+            "/w/Generated/mach_excServer.h /w/Generated/mach_excServer.c"
+        );
     }
 
     #[test]

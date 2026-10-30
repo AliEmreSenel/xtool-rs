@@ -1459,6 +1459,14 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 tools: &tools,
             })?;
 
+            // An app extension is built to live inside an app, so signing,
+            // install and the .ipa - all of which are the app's business - are
+            // not its own; the product is reported and the build is done.
+            let Some(app) = build.app else {
+                println!("Wrote to {}", build.product.display());
+                return Ok(());
+            };
+
             // Only signing and install need a device, so a plain build runs
             // with no iPhone plugged in.
             let udid = match sign || install {
@@ -1466,25 +1474,23 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 false => None,
             };
             if sign {
-                sign_the_app(&build.app.dir, &build.app.bundle_id, udid.as_deref()).await?;
-            } else if install && !sign::is_signed(&build.app.dir, &executable)? {
+                sign_the_app(&app.dir, &app.bundle_id, udid.as_deref()).await?;
+            } else if install && !sign::is_signed(&app.dir, &executable)? {
                 // An unsigned bundle is refused at install, so sign it. A failure
                 // is a warning, not a stop: a bundle signed elsewhere installs.
-                if let Err(e) =
-                    sign_the_app(&build.app.dir, &build.app.bundle_id, udid.as_deref()).await
-                {
+                if let Err(e) = sign_the_app(&app.dir, &app.bundle_id, udid.as_deref()).await {
                     println!("warning: the app is unsigned: {e}");
                 }
             }
 
-            let mut written = build.app.dir.clone();
+            let mut written = app.dir.clone();
             if ipa {
-                written = out.join(format!("{}.ipa", build.app.name));
-                pack::write_ipa(&build.app, &written)?;
+                written = out.join(format!("{}.ipa", app.name));
+                pack::write_ipa(&app, &written)?;
             }
             println!("Wrote to {}", written.display());
             if install {
-                let staged = stage_ipa(&build.app.dir)?;
+                let staged = stage_ipa(&app.dir)?;
                 let result = install_ipa(staged.clone(), udid).await;
                 let _ = std::fs::remove_file(&staged);
                 return result;

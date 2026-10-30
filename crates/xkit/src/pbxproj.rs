@@ -272,11 +272,13 @@ impl Project {
         &'p self,
         sdk_root: Option<&'p Path>,
         built_products: Option<&'p Path>,
+        developer_dir: Option<&'p Path>,
     ) -> Locator<'p> {
         Locator {
             project: self,
             sdk_root,
             built_products,
+            developer_dir,
         }
     }
 
@@ -313,7 +315,7 @@ impl Project {
             dict: portal,
             project: self,
         };
-        let project = file.resolve(&self.locator(None, None))?;
+        let project = file.resolve(&self.locator(None, None, None))?;
         let target = dependency
             .str("name")
             .or_else(|| proxy.str("remoteInfo"))
@@ -392,6 +394,10 @@ pub struct Locator<'a> {
     pub sdk_root: Option<&'a Path>,
     /// The directory `BUILT_PRODUCTS_DIR` references resolve against.
     pub built_products: Option<&'a Path>,
+    /// `DEVELOPER_DIR`: what a reference into the developer directory resolves
+    /// against. One app's MIG definitions live in the macOS SDK, which is where a
+    /// build rule goes to read them.
+    pub developer_dir: Option<&'a Path>,
 }
 
 /// One build setting layer: a project, target or xcconfig dictionary.
@@ -579,7 +585,7 @@ impl<'a> Target<'a> {
         configuration: Option<&str>,
         sdk_root: Option<&Path>,
     ) -> Result<Settings> {
-        self.settings_with(configuration, sdk_root, None)
+        self.settings_with(configuration, sdk_root, None, None)
     }
 
     /// The merged settings, with `built_products` answering
@@ -590,6 +596,7 @@ impl<'a> Target<'a> {
         configuration: Option<&str>,
         sdk_root: Option<&Path>,
         built_products: Option<&Path>,
+        developer_dir: Option<&Path>,
     ) -> Result<Settings> {
         let objects = &self.project.objects;
         let project_list =
@@ -644,15 +651,39 @@ impl<'a> Target<'a> {
             src_root: self.project.src_root.clone(),
             sdk_root: sdk_root.map(PathBuf::from),
             built_products: built_products.map(PathBuf::from),
+            developer_dir: developer_dir.map(PathBuf::from),
             configuration,
         })
     }
 
+    /// The rules the target declares, in declaration order.
+    pub fn rules(&self) -> Vec<Rule<'a>> {
+        self.dict
+            .array("buildRules")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| id.as_string())
+            .filter_map(|id| self.project.object(id))
+            .map(|dict| Rule { dict })
+            .collect()
+    }
+
+    /// The rule that builds a file of this kind. Xcode matches a source to a
+    /// rule by the file's type, and a file no rule claims is compiled.
+    pub fn rule_for(&self, kind: FileType) -> Option<Rule<'a>> {
+        let name = kind.pbx_name();
+        self.rules()
+            .into_iter()
+            .find(|rule| rule.file_type() == name)
+    }
+
     /// The source files of the sources phase, resolved and classified.
     pub fn sources(&self, settings: &Settings) -> Vec<Source> {
-        let locator = self
-            .project
-            .locator(settings.sdk_root(), settings.built_products());
+        let locator = self.project.locator(
+            settings.sdk_root(),
+            settings.built_products(),
+            settings.developer_dir(),
+        );
         self.files(PhaseKind::Sources, &locator)
             .into_iter()
             .filter(|(file, _)| file.file_type().is_compilable())
@@ -667,9 +698,11 @@ impl<'a> Target<'a> {
 
     /// What the frameworks phase links: system frameworks and code on disk.
     pub fn links(&self, settings: &Settings) -> Vec<Link> {
-        let locator = self
-            .project
-            .locator(settings.sdk_root(), settings.built_products());
+        let locator = self.project.locator(
+            settings.sdk_root(),
+            settings.built_products(),
+            settings.developer_dir(),
+        );
         self.files(PhaseKind::Frameworks, &locator)
             .into_iter()
             .filter_map(|(file, build_file)| {
@@ -700,9 +733,11 @@ impl<'a> Target<'a> {
 
     /// The resource files of the resources phase.
     pub fn resources(&self, settings: &Settings) -> Vec<Resource> {
-        let locator = self
-            .project
-            .locator(settings.sdk_root(), settings.built_products());
+        let locator = self.project.locator(
+            settings.sdk_root(),
+            settings.built_products(),
+            settings.developer_dir(),
+        );
         self.files(PhaseKind::Resources, &locator)
             .into_iter()
             .filter_map(|(file, _)| {
@@ -717,9 +752,11 @@ impl<'a> Target<'a> {
     /// The files of every CopyFiles phase, resolved, each with the directory
     /// inside the bundle it lands in.
     pub fn copied_files(&self, settings: &Settings) -> Vec<(PathBuf, String)> {
-        let locator = self
-            .project
-            .locator(settings.sdk_root(), settings.built_products());
+        let locator = self.project.locator(
+            settings.sdk_root(),
+            settings.built_products(),
+            settings.developer_dir(),
+        );
         let mut out = Vec::new();
         for phase in self.phases() {
             let Phase::CopyFiles {
@@ -989,6 +1026,7 @@ pub struct Settings {
     src_root: PathBuf,
     sdk_root: Option<PathBuf>,
     built_products: Option<PathBuf>,
+    developer_dir: Option<PathBuf>,
     configuration: String,
 }
 
@@ -1008,6 +1046,12 @@ impl Settings {
     /// `BUILT_PRODUCTS_DIR`: where the products of the build are written.
     pub fn built_products(&self) -> Option<&Path> {
         self.built_products.as_deref()
+    }
+
+    /// `DEVELOPER_DIR`: the bundle's developer directory, which a file
+    /// reference into an SDK's own headers resolves against.
+    pub fn developer_dir(&self) -> Option<&Path> {
+        self.developer_dir.as_deref()
     }
 
     /// Every setting, expanded, as a build environment.
@@ -1465,6 +1509,7 @@ impl<'a> FileReference<'a> {
             "SOURCE_ROOT" => self.project.src_root.clone(),
             "SDKROOT" => locator.sdk_root?.to_path_buf(),
             "BUILT_PRODUCTS_DIR" => locator.built_products?.to_path_buf(),
+            "DEVELOPER_DIR" => locator.developer_dir?.to_path_buf(),
             // A group-relative path hangs off the group chain, which hangs off
             // SRCROOT. Every other tree is outside what a build reads here.
             "<group>" | "GROUP" => self.project.group_base(&self.id),
@@ -1492,6 +1537,9 @@ pub enum FileType {
     AssetCatalog,
     Plist,
     Bundle,
+    /// A Mach interface definition. Not compiled: a build rule runs `mig` over
+    /// it to write the C file and headers the phases then read.
+    Mig,
     /// App bundle, app extension, app clip: a product, not an input.
     Product,
     Other,
@@ -1522,6 +1570,7 @@ impl FileType {
                 | "published.extension.appex",
             ) => return Product,
             Some("wrapper.cfbundle" | "wrapper.plug-in" | "folder") => return Bundle,
+            Some("sourcecode.mig") => return Mig,
             _ => {}
         }
         // Xcode infers the type from the extension when the file carries none.
@@ -1542,6 +1591,7 @@ impl FileType {
             "xcassets" => AssetCatalog,
             "plist" | "xcprivacy" => Plist,
             "bundle" => Bundle,
+            "defs" => Mig,
             "app" | "appex" | "appclip" => Product,
             _ => Other,
         }
@@ -1558,7 +1608,76 @@ impl FileType {
                 | FileType::ObjCxx
                 | FileType::Metal
                 | FileType::Assembly
+                | FileType::Mig
         )
+    }
+
+    /// The name a build rule matches this kind by, the mirror of `from_pbx`.
+    pub fn pbx_name(self) -> &'static str {
+        use FileType::*;
+        match self {
+            Swift => "sourcecode.swift",
+            C => "sourcecode.c.c",
+            Cxx => "sourcecode.cpp.cpp",
+            ObjC => "sourcecode.c.objc",
+            ObjCxx => "sourcecode.cpp.objcpp",
+            Metal => "sourcecode.metal",
+            Assembly => "sourcecode.asm",
+            Header => "sourcecode.c.h",
+            Framework => "wrapper.framework",
+            StaticLibrary => "archive.ar",
+            Dylib => "compiled.mach-o.dylib",
+            XcFramework => "wrapper.xcframework",
+            AssetCatalog => "folder.assetcatalog",
+            Plist => "text.plist.xml",
+            Bundle => "wrapper.cfbundle",
+            Mig => "sourcecode.mig",
+            Product => "wrapper.application",
+            Other => "file",
+        }
+    }
+}
+
+/// The kind of a file that is not in the project at all: a build rule's
+/// output, whose name is everything there is to go by.
+pub fn file_type_of(path: &Path) -> FileType {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    FileType::from_pbx(None, &name)
+}
+
+/// A `PBXBuildRule`: the script a target says builds a kind of file.
+pub struct Rule<'a> {
+    dict: &'a Dictionary,
+}
+
+impl Rule<'_> {
+    /// The kind of file the rule takes, spelled as the project spells it.
+    pub fn file_type(&self) -> &str {
+        self.dict.str("fileType").unwrap_or_default()
+    }
+
+    /// How the rule builds. Every rule a project writes by hand is a script.
+    pub fn compiler_spec(&self) -> &str {
+        self.dict.str("compilerSpec").unwrap_or_default()
+    }
+
+    pub fn script(&self) -> &str {
+        self.dict.str("script").unwrap_or_default()
+    }
+
+    /// The files the rule promises to write, with their variables unexpanded.
+    pub fn output_files(&self) -> Vec<String> {
+        self.dict
+            .array("outputFiles")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|value| value.as_string())
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -1812,6 +1931,108 @@ mod tests {
 }
 "#;
 
+    /// A target that builds a Mach interface definition with a script rule,
+    /// the way one app's library does.
+    const RULES: &str = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 50;
+	objects = {
+		AA01 = {
+			isa = PBXProject;
+			attributes = {};
+			buildConfigurationList = AA10;
+			compatibilityVersion = "Xcode 9.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en);
+			mainGroup = AA20;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA02);
+		};
+		AA02 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA10;
+			buildPhases = (AA30);
+			buildRules = (AA40);
+			dependencies = ();
+			name = App;
+			productName = App;
+			productReference = AA50;
+			productType = "com.apple.product-type.library.static";
+		};
+		AA30 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA32, AA33);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA32 = {isa = PBXBuildFile; fileRef = AA60 /* mach_exc.defs */; settings = {ATTRIBUTES = (Server, ); }; };
+		AA33 = {isa = PBXBuildFile; fileRef = AA61 /* hook.c */; };
+		AA40 = {
+			isa = PBXBuildRule;
+			compilerSpec = com.apple.compilers.proxy.script;
+			fileType = sourcecode.mig;
+			inputFiles = ();
+			isEditable = 1;
+			outputFiles = (
+				"$(DERIVED_FILE_DIR)/mach_excServer.h",
+				"$(DERIVED_FILE_DIR)/mach_excServer.c",
+			);
+			script = "mig -sheader \"$DERIVED_FILE_DIR/mach_excServer.h\" \"$SCRIPT_INPUT_FILE\"\n";
+		};
+		AA50 = {isa = PBXFileReference; explicitFileType = archive.ar; path = libApp.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA60 = {isa = PBXFileReference; lastKnownFileType = sourcecode.mig; name = mach_exc.defs; path = usr/include/mach/mach_exc.defs; sourceTree = DEVELOPER_DIR; };
+		AA61 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = hook.c; sourceTree = SOURCE_ROOT; };
+		AA10 = {isa = XCConfigurationList; buildConfigurations = (AA11); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		AA11 = {isa = XCBuildConfiguration; buildSettings = {PRODUCT_NAME = App; }; name = Release; };
+		AA20 = {isa = PBXGroup; children = (); sourceTree = "<group>"; };
+	};
+	rootObject = AA01;
+}
+"#;
+
+    #[test]
+    fn a_build_rule_builds_the_file_of_its_kind() {
+        let project =
+            Project::parse(RULES, Path::new("/p/Rules.xcodeproj/project.pbxproj")).expect("parses");
+        let target = project.target("App").expect("App");
+
+        let rule = target.rule_for(FileType::Mig).expect("the mig rule");
+        assert_eq!(rule.compiler_spec(), "com.apple.compilers.proxy.script");
+        assert_eq!(
+            rule.output_files(),
+            [
+                "$(DERIVED_FILE_DIR)/mach_excServer.h".to_owned(),
+                "$(DERIVED_FILE_DIR)/mach_excServer.c".to_owned(),
+            ]
+        );
+        assert!(target.rule_for(FileType::C).is_none(), "hook.c is compiled");
+
+        // The definition lives in the developer directory, and the rule's
+        // input is a source of the sources phase.
+        let settings = target
+            .settings_with(None, None, None, Some(Path::new("/dev")))
+            .expect("settings");
+        let sources: Vec<(PathBuf, FileType)> = target
+            .sources(&settings)
+            .into_iter()
+            .map(|source| (source.path, source.kind))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (
+                    PathBuf::from("/dev/usr/include/mach/mach_exc.defs"),
+                    FileType::Mig
+                ),
+                (PathBuf::from("/p/hook.c"), FileType::C),
+            ]
+        );
+    }
+
     #[test]
     fn legacy_targets_run_their_tool_in_their_directory() {
         let project = Project::parse(SUBPROJECT, Path::new("/p/T.xcodeproj/project.pbxproj"))
@@ -1829,6 +2050,7 @@ mod tests {
                 Some("Release"),
                 None,
                 Some(Path::new("/out/Release-iphoneos")),
+                None,
             )
             .expect("settings");
         let tool = ninja.build_tool(&settings).expect("tool");
@@ -1937,6 +2159,7 @@ mod tests {
     fn settings(map: Dictionary) -> Settings {
         Settings {
             map,
+            developer_dir: None,
             vars: BTreeMap::from([
                 ("SRCROOT".to_owned(), "/proj/ios".to_owned()),
                 ("SDKROOT".to_owned(), "/sdk/iPhoneOS.sdk".to_owned()),
