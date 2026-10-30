@@ -171,7 +171,12 @@ a device paired by `xtool` is usable by other tools and vice versa.
   is what decides whether the issued profile covers them.
 - **Personalized developer disk images (iOS 17+)**. Only the classic
   `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
-  request-based TSS personalised DDI flow is not.
+  request-based TSS personalised flow is not — and it is not in the original
+  either. Upstream's `DDIMounter` is wrapped whole in `#if false`, is
+  referenced by no other file, and its Linux branch is
+  `fatalError("DDIMounter does not yet work on Linux")`, so upstream mounts no
+  disk image on Linux at all; the flow implemented here is the one upstream
+  never ships working.
 - No simulator support (upstream's simulator path is macOS-only). The syslog and
   notification relays upstream declares as services are never used by its code,
   and its heartbeat runs only when the *host* is iOS, so a Linux host has no
