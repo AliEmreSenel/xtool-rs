@@ -371,6 +371,24 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
         ));
     }
 
+    // Links stay links. Xcode's trees chain into themselves, so a walk that
+    // followed them copied every SDK twice and ended only where link
+    // resolution runs out.
+    let sdks = dev.join("Platforms/MacOSX.platform/Developer/SDKs");
+    assert!(is_symlink_to(&sdks.join("MacOSX.sdk"), "MacOSX18.2.sdk"));
+    let ruby = sdks.join("MacOSX.sdk/System/Library/Frameworks/Ruby.framework");
+    assert!(is_symlink_to(&ruby.join("Versions/Current"), "2.6"));
+    assert!(is_symlink_to(
+        &ruby.join("Headers"),
+        "Versions/Current/Headers"
+    ));
+    assert!(is_symlink_to(
+        &ruby.join("Versions/2.6/Headers/ruby/ruby"),
+        "."
+    ));
+    assert_eq!(read(&ruby.join("Versions/2.6/Headers/ruby/st.h")), "st.h");
+    assert_eq!(read(&ruby.join("Versions/2.6/Headers/ruby.h")), "ruby.h");
+
     // A slim bundle owns its files, and is recognised as a current SDK.
     assert!(!output.join("Xcode.app").exists());
     let built = sdk::DarwinSDK::new(&output).unwrap();
@@ -410,6 +428,21 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
         std::fs::metadata(&linked).unwrap().nlink(),
         2,
         "hard-linked into Xcode.app"
+    );
+
+    // A hard link lands on the link itself, so the tree's layout, down to
+    // Ruby.framework's self-referential header link, survives into the SDK.
+    let ruby = output.join("Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX18.2.sdk/System/Library/Frameworks/Ruby.framework");
+    assert!(is_symlink_to(
+        &ruby.join("Versions/2.6/Headers/ruby/ruby"),
+        "."
+    ));
+    assert_eq!(
+        std::fs::symlink_metadata(ruby.join("Versions/Current"))
+            .unwrap()
+            .nlink(),
+        2,
+        "the link itself is hard-linked into Xcode.app"
     );
 
     // The copy is untouched: only the SDK's manifest is patched.

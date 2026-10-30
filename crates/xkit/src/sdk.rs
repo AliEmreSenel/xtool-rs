@@ -782,12 +782,21 @@ impl Builder {
                     continue;
                 }
                 let dest = dev.join(inside);
-                if child.path().metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                // Links are copied as links, never walked: Xcode's trees chain
+                // into themselves (MacOSX's Ruby.framework has a `ruby` link
+                // naming its own directory), so a walk that follows them copies
+                // every SDK twice and ends where link resolution runs out.
+                let kind = child.file_type()?;
+                if kind.is_dir() {
                     to_do.push(path);
                     std::fs::create_dir(&dest)?;
                 } else if self.mode.uses_hard_links() {
                     // The bundle keeps Xcode.app, so don't store these files twice.
+                    // `link(2)` on a symlink links the link, as Foundation's
+                    // `linkItem` does, so the tree's layout is kept.
                     std::fs::hard_link(child.path(), &dest)?;
+                } else if kind.is_symlink() {
+                    std::os::unix::fs::symlink(std::fs::read_link(child.path())?, &dest)?;
                 } else {
                     // A slim bundle has no Xcode.app, so its copies stand alone.
                     std::fs::copy(child.path(), &dest)?;

@@ -245,7 +245,7 @@ pub fn assemble_app(
             .ok_or_else(|| Error::msg(format!("resource {resource:?} has no file name")))?;
         let target = dir.join(name);
         if resource.is_dir() {
-            copy_tree(resource, &target)?;
+            copy_item(resource, &target)?;
         } else if target != dir.join(icon) {
             std::fs::copy(resource, &target)?;
         }
@@ -255,7 +255,7 @@ pub fn assemble_app(
     for (name, src) in embedded {
         let target = dir.join("PlugIns").join(name);
         std::fs::create_dir_all(dir.join("PlugIns"))?;
-        copy_tree(src, &target)?;
+        copy_item(src, &target)?;
     }
 
     // Dynamic code rides in Frameworks/, which the loader finds through the
@@ -269,7 +269,7 @@ pub fn assemble_app(
                 .ok_or_else(|| Error::msg(format!("framework {src:?} has no file name")))?;
             let target = frameworks_dir.join(name);
             if src.is_dir() {
-                copy_tree(src, &target)?;
+                copy_item(src, &target)?;
             } else {
                 std::fs::copy(src, &target)?;
             }
@@ -326,7 +326,7 @@ pub fn assemble_extension(
             .file_name()
             .ok_or_else(|| Error::msg(format!("resource {resource} has no file name")))?;
         if path.is_dir() {
-            copy_tree(&path, &dir.join(name))?;
+            copy_item(&path, &dir.join(name))?;
         } else {
             std::fs::copy(&path, dir.join(name))?;
         }
@@ -428,19 +428,21 @@ fn is_static_archive(binary: &Path) -> bool {
     matches!(read, Ok(n) if head[..n].starts_with(b"!<arch>") || head[..n].starts_with(b"!<thin>"))
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    copy_item(from, to)
-}
-
-/// Copy a file, or a whole tree with symlinks resolved (the shell's `cp -L`).
+/// Copy a file, a whole tree, or a link, the way Foundation's `copyItem` does:
+/// symlinks are copied as links, never as the trees they name. Xcode's SDKs
+/// link their frameworks into themselves (Ruby.framework's headers link back
+/// into their own directory), so following links copies trees twice over and
+/// walks chains that end only when link resolution runs out.
 pub(crate) fn copy_item(from: &Path, to: &Path) -> Result<()> {
-    if from.is_dir() {
+    let meta = from.symlink_metadata()?;
+    if meta.is_dir() {
         std::fs::create_dir_all(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
             copy_item(&entry.path(), &to.join(entry.file_name()))?;
         }
+    } else if meta.is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
     } else {
         std::fs::copy(from, to)?;
     }

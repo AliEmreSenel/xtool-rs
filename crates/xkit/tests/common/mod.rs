@@ -81,6 +81,19 @@ pub fn fake_xcode(root: &Path) -> PathBuf {
             "frameworks",
         );
         std::os::unix::fs::symlink(&versioned, sdks.join(format!("{platform}.sdk"))).unwrap();
+        // MacOSX's Ruby.framework links into itself: `Headers` links into
+        // `Versions`, and inside the headers a link names its own directory, so
+        // a copy that follows links walks a chain that never ends.
+        if platform == "MacOSX" {
+            let ruby = sdks
+                .join(&versioned)
+                .join("System/Library/Frameworks/Ruby.framework");
+            touch(&ruby.join("Versions/2.6/Headers/ruby.h"), "ruby.h");
+            touch(&ruby.join("Versions/2.6/Headers/ruby/st.h"), "st.h");
+            std::os::unix::fs::symlink(".", ruby.join("Versions/2.6/Headers/ruby/ruby")).unwrap();
+            std::os::unix::fs::symlink("2.6", ruby.join("Versions/Current")).unwrap();
+            std::os::unix::fs::symlink("Versions/Current/Headers", ruby.join("Headers")).unwrap();
+        }
         touch(
             &dir.join("Developer/Library/Frameworks/README"),
             "platform frameworks",
