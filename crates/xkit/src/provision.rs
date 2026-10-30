@@ -533,6 +533,19 @@ async fn create_profile(
     })
 }
 
+/// Where to provision: the account, its team, and what that team allows.
+pub struct Portal<'a> {
+    pub client: &'a AscClient,
+    /// The App Store Connect identity that issues App IDs, as an id string.
+    pub identity_id: &'a str,
+    pub team_id: Option<&'a str>,
+    /// A personal team: one certificate, no App IDs of its own, reduced
+    /// entitlements.
+    pub is_free: bool,
+    /// The app-group portal, which only a session account can reach.
+    pub groups: Option<&'a AppGroups>,
+}
+
 /// Provision a built bundle and its app extensions: register the device, secure a
 /// certificate, give every bundle an App ID, the capabilities its entitlements
 /// ask for, and a profile, then rewrite each bundle to sign as the id it was
@@ -542,18 +555,16 @@ async fn create_profile(
 /// bundle signs with the profile written into it, which is where signing looks.
 pub async fn provision_app(
     app_dir: &Path,
-    client: &AscClient,
-    identity_id: &str,
-    team_id: Option<&str>,
-    is_free: bool,
+    portal: &Portal<'_>,
     device: Option<(&str, &str)>,
-    groups: Option<&AppGroups>,
     confirm_revocation: &mut dyn FnMut(&[AscCertificate]) -> Result<bool>,
 ) -> Result<(Identity, Provisioned)> {
+    let client = portal.client;
     if let Some((name, udid)) = device {
         ensure_device(client, name, udid).await?;
     }
-    let identity = ensure_certificate(client, team_id, is_free, confirm_revocation).await?;
+    let identity =
+        ensure_certificate(client, portal.team_id, portal.is_free, confirm_revocation).await?;
 
     let mut bundles = vec![app_dir.to_path_buf()];
     for dir in ["PlugIns", "Extensions"] {
@@ -574,7 +585,7 @@ pub async fn provision_app(
         // What the bundle declares is what the portal is asked to authorise; a
         // bundle that declares nothing asks for no capabilities.
         let mut entitlements = sign::declared_entitlements(dir)?.unwrap_or_default();
-        if is_free {
+        if portal.is_free {
             // A personal team signs with the reduced set, so the signature asks
             // for what the issued profile can actually grant.
             let filtered = filter_free_team(&entitlements, &bundle_id)?;
@@ -583,11 +594,11 @@ pub async fn provision_app(
             }
             entitlements = filtered;
         }
-        let app_id_id = ensure_bundle_id(client, &bundle_id, identity_id).await?;
+        let app_id_id = ensure_bundle_id(client, &bundle_id, portal.identity_id).await?;
         ensure_capabilities(client, &app_id_id, &entitlements).await?;
         // The groups the app names are entities of their own: create them on the
         // portal, attach them to the App ID, and sign the ids the portal issued.
-        if let (Some(groups), Some(names)) = (groups, app_group_ids(&entitlements)) {
+        if let (Some(groups), Some(names)) = (portal.groups, app_group_ids(&entitlements)) {
             let issued = groups.assign(&app_id_id, &names).await?;
             if issued != names {
                 entitlements.insert(
@@ -601,7 +612,7 @@ pub async fn provision_app(
             client,
             &identity,
             &app_id_id,
-            &identifier(&sanitize(&bundle_id), identity_id),
+            &identifier(&sanitize(&bundle_id), portal.identity_id),
         )
         .await?;
         retarget_bundle(dir, &provisioned)?;

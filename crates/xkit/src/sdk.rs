@@ -297,6 +297,14 @@ pub fn sdk_name(dev: &Path, platform: &str, prefix: &str) -> Result<String> {
     )))
 }
 
+/// The iPhoneOS SDK directory inside a Darwin SDK bundle: the directory to
+/// hand to a compiler as `--sdk`/`-isysroot`.
+pub fn iphoneos_sdk(bundle: &Path) -> Result<PathBuf> {
+    let dev = bundle.join("Developer");
+    let name = sdk_name(&dev, "iPhoneOS", "iPhoneOS")?;
+    Ok(dev.join(format!("Platforms/iPhoneOS.platform/Developer/SDKs/{name}")))
+}
+
 /// The `swift-sdk.json` payload: one SDK root per target triple.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

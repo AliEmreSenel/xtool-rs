@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use xkit::{
-    ds, gs, lsp, mobdev, model, pack, paths, provision, sdk, sign, toolchain, xcodeproject, Error,
-    Result as XResult,
+    ds, gs, lsp, mobdev, model, pack, paths, pbxproj, provision, sdk, sign, toolchain,
+    xcodeproject, Error, Result as XResult,
 };
 
 #[derive(Parser)]
@@ -51,6 +51,11 @@ enum Command {
     Dev {
         #[command(subcommand)]
         cmd: Option<DevCmd>,
+    },
+    /// Read a real Xcode project (.xcodeproj) (`list` when omitted)
+    Project {
+        #[command(subcommand)]
+        cmd: Option<ProjectCmd>,
     },
     /// Interact with Apple Developer Services
     Ds {
@@ -223,6 +228,26 @@ enum DevCmd {
 }
 
 #[derive(Subcommand)]
+enum ProjectCmd {
+    /// List the project's targets
+    List {
+        /// The .xcodeproj to read; the one in this directory when omitted
+        path: Option<PathBuf>,
+    },
+    /// Show one target's build settings
+    Info {
+        /// The .xcodeproj to read; the one in this directory when omitted
+        path: Option<PathBuf>,
+        /// The target to describe; the app target when omitted
+        #[arg(short, long)]
+        target: Option<String>,
+        /// The configuration to describe; the project's default when omitted
+        #[arg(short, long)]
+        configuration: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum DsCmd {
     /// Interact with development teams
     Teams {
@@ -391,6 +416,7 @@ async fn main() -> Result<()> {
             }))
             .await
         }
+        Command::Project { cmd } => project(cmd.unwrap_or(ProjectCmd::List { path: None })),
         Command::Ds { cmd } => ds(cmd).await,
         Command::Devices {
             conn,
@@ -1113,14 +1139,18 @@ async fn provision_and_sign(
         );
         confirm_on_stdin("revoke them and create a new one? [y/N] ")
     };
+    let identity_id = token.identity_id();
+    let portal = provision::Portal {
+        client,
+        identity_id: &identity_id,
+        team_id: token.team_id(),
+        is_free,
+        groups: groups.as_ref(),
+    };
     let (identity, provisioned) = provision::provision_app(
         app_dir,
-        client,
-        &token.identity_id(),
-        token.team_id(),
-        is_free,
+        &portal,
         device.as_ref().map(|(name, udid)| (name.as_str(), *udid)),
-        groups.as_ref(),
         &mut confirm,
     )
     .await?;
@@ -1227,6 +1257,146 @@ async fn dev(cmd: DevCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The project a `project` command reads: the path it was given, else the one
+/// in this directory.
+fn open_project(path: Option<PathBuf>) -> Result<pbxproj::Project> {
+    let path = match path {
+        Some(path) => path,
+        None => pbxproj::Project::discover(Path::new("."))?,
+    };
+    Ok(pbxproj::Project::open(&path)?)
+}
+
+/// The short name of a target's product kind.
+fn target_kind(target: &pbxproj::Target<'_>) -> String {
+    match target.product_type().rsplit('.').next().unwrap_or_default() {
+        "application" => "app",
+        "app-extension" => "appex",
+        "app-clip" => "appclip",
+        "unit-test-bundle" => "unit-tests",
+        "ui-test-bundle" => "ui-tests",
+        "static-library" => "library",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn show(label: &str, path: Option<PathBuf>) {
+    if let Some(path) = path {
+        println!("  {label}: {}", path.display());
+    }
+}
+
+/// The iPhoneOS SDK directory of the installed Darwin SDK, when there is one.
+/// Settings expansion and `SDKROOT` file references need it; the listing works
+/// without it, with those paths left where the project put them.
+fn installed_sdk() -> Option<PathBuf> {
+    sdk::DarwinSDK::current()
+        .ok()
+        .flatten()
+        .and_then(|installed| sdk::iphoneos_sdk(&installed.bundle).ok())
+}
+
+fn project(cmd: ProjectCmd) -> Result<()> {
+    match cmd {
+        ProjectCmd::List { path } => {
+            let project = open_project(path)?;
+            println!("{} ({})", project.name(), project.project_dir().display());
+            println!(
+                "  configurations: {}",
+                project.configuration_names().join(", ")
+            );
+            let schemes = project.schemes();
+            if !schemes.is_empty() {
+                println!("  schemes: {}", schemes.join(", "));
+            }
+            for target in project.targets() {
+                println!(
+                    "  {} [{}] -> {}",
+                    target.name(),
+                    target_kind(&target),
+                    target.product_file_name().unwrap_or_default()
+                );
+            }
+        }
+        ProjectCmd::Info {
+            path,
+            target,
+            configuration,
+        } => {
+            let project = open_project(path)?;
+            let target = match &target {
+                Some(name) => project
+                    .target(name)
+                    .ok_or_else(|| anyhow::anyhow!("{} has no target {name}", project.name()))?,
+                None => project.app_target()?,
+            };
+            let settings = target.settings(configuration.as_deref(), installed_sdk().as_deref())?;
+
+            println!("target {} [{}]", target.name(), target_kind(&target));
+            println!("  configuration: {}", settings.configuration());
+            println!(
+                "  product: {}",
+                target.product_file_name().unwrap_or_default()
+            );
+            println!("  bundle id: {}", settings.bundle_id().unwrap_or_default());
+            println!(
+                "  sdk: {} {}",
+                settings.sdk_setting(),
+                settings.deployment_target()
+            );
+            println!("  archs: {}", settings.archs().join(", "));
+            println!("  swift: {}", settings.swift_version());
+            println!(
+                "  version: {} ({})",
+                settings.marketing_version().unwrap_or_default(),
+                settings.current_project_version().unwrap_or_default()
+            );
+            show("Info.plist", settings.info_plist());
+            show("entitlements", settings.entitlements());
+            show("bridging header", settings.bridging_header());
+
+            let sources = target.sources(&settings);
+            let count = |kind: pbxproj::FileType| sources.iter().filter(|s| s.kind == kind).count();
+            println!(
+                "  sources: {} swift, {} c, {} objc, {} c++, {} metal",
+                count(pbxproj::FileType::Swift),
+                count(pbxproj::FileType::C),
+                count(pbxproj::FileType::ObjC) + count(pbxproj::FileType::ObjCxx),
+                count(pbxproj::FileType::Cxx),
+                count(pbxproj::FileType::Metal),
+            );
+            for link in target.links(&settings) {
+                match link {
+                    pbxproj::Link::Framework { name, weak } => {
+                        println!("  framework: {name}{}", if weak { " (weak)" } else { "" })
+                    }
+                    pbxproj::Link::StaticLibrary(path) => {
+                        println!("  static library: {}", path.display())
+                    }
+                    pbxproj::Link::Dylib(path) => println!("  dylib: {}", path.display()),
+                    pbxproj::Link::XcFramework(path) => {
+                        println!("  xcframework: {}", path.display())
+                    }
+                }
+            }
+            for resource in target.resources(&settings) {
+                println!("  resource: {}", resource.path.display());
+            }
+            for script in target.scripts() {
+                println!("  script: {}", script.name);
+            }
+            for path in settings.header_search_paths() {
+                println!("  header path: {path}");
+            }
+            for path in settings.library_search_paths() {
+                println!("  library path: {path}");
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn ds(cmd: DsCmd) -> Result<()> {

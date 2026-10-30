@@ -94,6 +94,7 @@ xtool sdk install|update|remove|build|status|list
 xtool new [name]                  create a SwiftPM iOS project
 xtool dev build|run|build-server  build (and package) / build+install / editor build server
 xtool dev generate-xcode-project  write the Xcode project an editor opens
+xtool project list|info [path]    read a real .xcodeproj: targets, files, settings
 xtool devices [--usb|--network] [--no-wait]
 xtool install <path.ipa|.app>     upload through AFC and install
 xtool uninstall <bundleID>
@@ -116,6 +117,16 @@ products get one target each, with the schema's `xtool:` ids, under
 come from XcodeProj's reference generator, so the same plan writes the same
 bytes. It is an editor's view of the plan, not a build recipe: the build stays
 SwiftPM's.
+
+`project` reads the other direction: a `.xcodeproj` written by Xcode, from its
+OpenStep-format `project.pbxproj`. `project list` prints the project's targets,
+configurations and schemes; `project info` prints one target's build settings
+as a build would see them — the project settings, the configuration's xcconfig
+and the target's own settings merged in that order, `$(inherited)` pulling each
+layer into the one above it, `$(VAR)` expanded against the result. Targets,
+phases, build files and file references are walked the way Xcode walks them, so
+`SOURCE_ROOT`, `SDKROOT` and group-relative paths resolve to real files. It is a
+read: building a pbxproj target is not implemented yet.
 
 Project settings come from `xtool.yml` in the working directory (`version`,
 `orgID`/`orgId`, `bundleID`/`bundleId`, `product`, `iconPath`, `resources`,
@@ -206,6 +217,8 @@ crates/xkit/   the library
   model.rs     certificates, keypairs, .mobileprovision
   pack.rs      xtool.yml, Info.plist, .app assembly, .ipa, builder package
   xcodeproject.rs  the .xcodeproj/.xcworkspace an editor opens
+  openstep.rs    the plain-text plist format pbxproj files are written in
+  pbxproj.rs     reading a real .xcodeproj: targets, phases, files, settings
   toolchain.rs Swift toolchain discovery and cross-compilation
   sdk.rs       the Darwin Swift SDK: toolset, macros, Xcode layout, artifact bundle
   macho.rs     Mach-O images: load commands, code signatures

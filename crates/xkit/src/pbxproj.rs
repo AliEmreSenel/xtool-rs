@@ -1,0 +1,1541 @@
+//! Reading a real Xcode project: the object graph in `project.pbxproj`, its
+//! targets, build phases, files and the build settings a build runs on.
+//!
+//! [`Project::open`] parses the OpenStep file ([`crate::openstep`]) and keeps
+//! the object table the way the file holds it, keyed by object id. The
+//! accessors walk the graph the way Xcode does: a target owns build phases, a
+//! phase owns build files, a build file points at a file reference, and a file
+//! reference resolves to disk through its source tree — `SOURCE_ROOT`,
+//! `SDKROOT`, `BUILT_PRODUCTS_DIR`, `DEVELOPER_DIR` — or through the group
+//! chain for `<group>` relative paths.
+//!
+//! [`Target::settings`] merges the settings layers the way Xcode's build
+//! system does: project settings, then the configuration's xcconfig, then the
+//! target's own settings, with `$(inherited)` pulling a layer's value into the
+//! one above it and `$(VAR)` expanding against the result.
+//!
+//! Not modelled: `PBXFileSystemSynchronizedRootGroup` (Xcode 16 folder
+//! references), conditional setting assignments (`KEY[sdk=…]`), and target
+//! dependency product proxies. A project that uses them builds from what the
+//! model does see, never from a guess.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
+
+use plist::{Dictionary, Value};
+
+use crate::plistx::DictExt;
+use crate::{Error, Result};
+
+/// The product type of an iOS app target.
+pub const APP_PRODUCT_TYPE: &str = "com.apple.product-type.application";
+
+/// A parsed `.xcodeproj`.
+pub struct Project {
+    /// The `project.pbxproj` file itself.
+    path: PathBuf,
+    /// The `.xcodeproj` directory.
+    project_dir: PathBuf,
+    /// `SRCROOT`: the directory holding the `.xcodeproj`.
+    src_root: PathBuf,
+    /// The project name: the `.xcodeproj` stem.
+    name: String,
+    /// The object table, keyed by object id.
+    objects: Dictionary,
+    /// The `PBXProject` root object.
+    root: Dictionary,
+    /// Child object id to parent group id, for resolving `<group>` paths.
+    parents: HashMap<String, String>,
+}
+
+impl Project {
+    /// Open a `.xcodeproj` directory, a `project.pbxproj` file, or any
+    /// pbxproj file by path.
+    pub fn open(path: &Path) -> Result<Project> {
+        let file = if path.is_dir() {
+            path.join("project.pbxproj")
+        } else {
+            path.to_path_buf()
+        };
+        let file = file.canonicalize().map_err(|e| {
+            Error::msg(format!("cannot read {}: {e}", file.display()))
+        })?;
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
+        Self::parse(&text, &file)
+    }
+
+    /// The first `.xcodeproj` directory inside `dir`, which is what commands
+    /// run from a project root use when no path is given.
+    pub fn discover(dir: &Path) -> Result<PathBuf> {
+        let mut projects = std::fs::read_dir(dir)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", dir.display())))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.extension().is_some_and(|x| x == "xcodeproj"))
+            .collect::<Vec<_>>();
+        projects.sort();
+        projects.into_iter().next().ok_or_else(|| {
+            Error::msg(format!(
+                "no .xcodeproj in {}; pass the path to one",
+                dir.display()
+            ))
+        })
+    }
+
+    /// Parse pbxproj text located at `file`, which gives the project its name
+    /// and its `SRCROOT`.
+    pub fn parse(text: &str, file: &Path) -> Result<Project> {
+        let value = crate::openstep::parse(text)?;
+        let root = value
+            .as_dictionary()
+            .ok_or_else(|| Error::msg(format!("{} is not a pbxproj", file.display())))?;
+        let objects = root
+            .dict("objects")
+            .ok_or_else(|| Error::msg(format!("{} has no objects", file.display())))?
+            .clone();
+        let root_id = root
+            .str("rootObject")
+            .ok_or_else(|| Error::msg(format!("{} has no rootObject", file.display())))?;
+        let root_object = objects
+            .dict(root_id)
+            .ok_or_else(|| Error::msg(format!("rootObject {root_id} is missing")))?
+            .clone();
+
+        let project_dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let is_bundle = project_dir.extension().is_some_and(|x| x == "xcodeproj");
+        // A `.xcodeproj` is named by the bundle; a bare pbxproj file names
+        // itself, which is what test fixtures and extracted copies do.
+        let name = match is_bundle {
+            true => project_dir
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            false => file
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        };
+        // `SRCROOT` is the directory holding the `.xcodeproj`; `projectRoot`,
+        // when a project sets it, hangs it off that directory.
+        let src_root = if is_bundle {
+            let parent = project_dir.parent().unwrap_or(Path::new(".")).to_path_buf();
+            match root_object.str("projectRoot") {
+                Some(root) if !root.is_empty() => parent.join(root),
+                _ => parent,
+            }
+        } else {
+            project_dir.clone()
+        };
+
+        let mut parents = HashMap::new();
+        for (id, object) in &objects {
+            let Some(object) = object.as_dictionary() else {
+                continue;
+            };
+            if !is_group(object.str("isa").unwrap_or_default()) {
+                continue;
+            }
+            for child in object.array("children").unwrap_or_default() {
+                if let Some(child) = child.as_string() {
+                    parents.insert(child.to_owned(), id.clone());
+                }
+            }
+        }
+
+        Ok(Project {
+            path: file.to_path_buf(),
+            project_dir,
+            src_root: normalize(&src_root),
+            name,
+            objects,
+            root: root_object,
+            parents,
+        })
+    }
+
+    /// The pbxproj file this was read from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The `.xcodeproj` directory.
+    pub fn project_dir(&self) -> &Path {
+        &self.project_dir
+    }
+
+    /// `SRCROOT`.
+    pub fn src_root(&self) -> &Path {
+        &self.src_root
+    }
+
+    /// The project name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// One object by id.
+    pub fn object(&self, id: &str) -> Option<&Dictionary> {
+        self.objects.dict(id)
+    }
+
+    /// The targets, in declaration order.
+    pub fn targets(&self) -> Vec<Target<'_>> {
+        self.root
+            .array("targets")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| id.as_string())
+            .filter_map(|id| {
+                self.object(id).map(|dict| Target {
+                    id: id.to_owned(),
+                    dict,
+                    project: self,
+                })
+            })
+            .collect()
+    }
+
+    pub fn target(&self, name: &str) -> Option<Target<'_>> {
+        self.targets().into_iter().find(|t| t.name() == name)
+    }
+
+    /// The app target: the first target that builds an app, else the first.
+    pub fn app_target(&self) -> Result<Target<'_>> {
+        let targets = self.targets();
+        targets
+            .iter()
+            .find(|t| t.is_app())
+            .cloned()
+            .or_else(|| targets.first().cloned())
+            .ok_or_else(|| Error::msg(format!("{} has no targets", self.name)))
+    }
+
+    /// The project's own configuration names.
+    pub fn configuration_names(&self) -> Vec<String> {
+        configuration_list(&self.objects, self.root.str("buildConfigurationList"))
+            .iter()
+            .filter_map(|c| c.str("name").map(str::to_owned))
+            .collect()
+    }
+
+    /// The configuration a build uses when none is asked for.
+    pub fn default_configuration(&self) -> Option<String> {
+        default_configuration_name(&self.objects, self.root.str("buildConfigurationList"))
+    }
+
+    /// The scheme names, from the shared and user `xcschemes` directories.
+    pub fn schemes(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for dir in ["xcshareddata/xcschemes", "xcuserdata"] {
+            collect_schemes(&self.project_dir.join(dir), &mut names);
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Path components of the groups above `id`, outermost first. A group's
+    /// `path` is on disk; its `name` is display-only, so only `path` joins.
+    fn group_chain(&self, id: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut current = id.to_owned();
+        // Every group in the chain contributes, including the outermost one,
+        // whose source tree decides where the chain starts.
+        while let Some(parent_id) = self.parents.get(&current) {
+            let Some(group) = self.object(parent_id) else {
+                break;
+            };
+            if let Some(path) = group.str("path") {
+                chain.push(path.to_owned());
+            }
+            if group.str("sourceTree") != Some("<group>") {
+                break;
+            }
+            current = parent_id.clone();
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// SRCROOT with the path components of the groups above `id` appended.
+    fn group_base(&self, id: &str) -> PathBuf {
+        let mut base = self.src_root.clone();
+        for part in self.group_chain(id) {
+            base.push(part);
+        }
+        base
+    }
+
+    fn locator<'p>(&'p self, sdk_root: Option<&'p Path>) -> Locator<'p> {
+        Locator {
+            project: self,
+            sdk_root,
+            built_products: None,
+        }
+    }
+}
+
+fn is_group(isa: &str) -> bool {
+    matches!(
+        isa,
+        "PBXGroup" | "PBXVariantGroup" | "XCVersionGroup" | "PBXFileSystemSynchronizedRootGroup"
+    )
+}
+
+fn collect_schemes(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_schemes(&path, out);
+        } else if path.extension().is_some_and(|x| x == "xcscheme") {
+            if let Some(name) = path.file_stem() {
+                out.push(name.to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
+fn configuration_list(objects: &Dictionary, list_id: Option<&str>) -> Vec<Dictionary> {
+    let Some(list) = list_id.and_then(|id| objects.dict(id)) else {
+        return Vec::new();
+    };
+    list.array("buildConfigurations")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|id| id.as_string())
+        .filter_map(|id| objects.dict(id))
+        .cloned()
+        .collect()
+}
+
+fn default_configuration_name(objects: &Dictionary, list_id: Option<&str>) -> Option<String> {
+    let list = list_id.and_then(|id| objects.dict(id))?;
+    list.str("defaultConfigurationName")
+        .map(str::to_owned)
+        .or_else(|| {
+            list.array("buildConfigurations")?
+                .first()
+                .and_then(|id| id.as_string())
+                .and_then(|id| objects.dict(id))
+                .and_then(|c| c.str("name"))
+                .map(str::to_owned)
+        })
+}
+
+/// What file references resolve against.
+pub struct Locator<'a> {
+    pub project: &'a Project,
+    /// The SDK directory `SDKROOT` file references resolve against.
+    pub sdk_root: Option<&'a Path>,
+    /// The directory `BUILT_PRODUCTS_DIR` references resolve against.
+    pub built_products: Option<&'a Path>,
+}
+
+/// One build setting layer: a project, target or xcconfig dictionary.
+fn settings_of(config: Option<&Dictionary>) -> Dictionary {
+    config
+        .and_then(|c| c.dict("buildSettings"))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The configuration named `name` in a list, falling back to its default.
+fn pick_configuration<'a>(list: &'a [Dictionary], name: Option<&str>) -> Option<&'a Dictionary> {
+    list.iter()
+        .find(|c| name.is_some_and(|n| c.str("name") == Some(n)))
+        .or_else(|| list.first())
+}
+
+/// A target: its phases, its files and its settings.
+#[derive(Clone)]
+pub struct Target<'a> {
+    id: String,
+    dict: &'a Dictionary,
+    project: &'a Project,
+}
+
+impl<'a> Target<'a> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        self.dict
+            .str("name")
+            .or_else(|| self.dict.str("productName"))
+            .unwrap_or_default()
+    }
+
+    /// The `com.apple.product-type.…` identifier.
+    pub fn product_type(&self) -> &str {
+        self.dict.str("productType").unwrap_or_default()
+    }
+
+    pub fn is_app(&self) -> bool {
+        self.product_type() == APP_PRODUCT_TYPE
+    }
+
+    /// `productName`: what the product is called, before `PRODUCT_NAME`.
+    pub fn product_name(&self) -> &str {
+        self.dict.str("productName").unwrap_or_else(|| self.name())
+    }
+
+    /// The product file name from the product reference, e.g. `NetDisplay.app`.
+    pub fn product_file_name(&self) -> Option<String> {
+        let id = self.dict.str("productReference")?;
+        self.project
+            .object(id)
+            .and_then(|f| f.str("path"))
+            .map(str::to_owned)
+    }
+
+    /// The build phases, in build order.
+    pub fn phases(&self) -> Vec<Phase<'a>> {
+        self.dict
+            .array("buildPhases")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| id.as_string())
+            .filter_map(|id| self.project.object(id))
+            .map(|phase| Phase::new(phase, self.project))
+            .collect()
+    }
+
+    pub fn phase(&self, kind: PhaseKind) -> Option<Phase<'a>> {
+        self.phases().into_iter().find(|p| p.kind() == Some(kind))
+    }
+
+    pub fn configuration_names(&self) -> Vec<String> {
+        configuration_list(
+            &self.project.objects,
+            self.dict.str("buildConfigurationList"),
+        )
+        .iter()
+        .filter_map(|c| c.str("name").map(str::to_owned))
+        .collect()
+    }
+
+    pub fn default_configuration(&self) -> Option<String> {
+        default_configuration_name(
+            &self.project.objects,
+            self.dict.str("buildConfigurationList"),
+        )
+    }
+
+    /// The names of the targets this one depends on.
+    pub fn dependencies(&self) -> Vec<String> {
+        self.dict
+            .array("dependencies")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| id.as_string())
+            .filter_map(|id| self.project.object(id))
+            .filter_map(|dependency| {
+                dependency.str("targetName").map(str::to_owned).or_else(|| {
+                    let id = dependency.str("target")?;
+                    self.project.object(id)?.str("name").map(str::to_owned)
+                })
+            })
+            .collect()
+    }
+
+    /// The merged build settings for one configuration, with `$(VAR)`
+    /// expansion against the merged table. `sdk_root` is the SDK directory
+    /// `$(SDKROOT)` expands to and `SDKROOT` file references resolve against.
+    pub fn settings(
+        &self,
+        configuration: Option<&str>,
+        sdk_root: Option<&Path>,
+    ) -> Result<Settings> {
+        let objects = &self.project.objects;
+        let project_list =
+            configuration_list(objects, self.project.root.str("buildConfigurationList"));
+        let target_list = configuration_list(objects, self.dict.str("buildConfigurationList"));
+
+        let name = configuration
+            .map(str::to_owned)
+            .or_else(|| self.default_configuration())
+            .or_else(|| self.project.default_configuration());
+        let name = name.as_deref();
+
+        let project_settings = settings_of(pick_configuration(&project_list, name));
+        let target_config = pick_configuration(&target_list, name);
+        let target_settings = settings_of(target_config);
+
+        // An xcconfig sits between the project and the target, so the target
+        // overrides the file and the file overrides the project.
+        let mut xcconfig = Dictionary::new();
+        if let Some(path) = base_configuration(target_config, self.project) {
+            let mut visited = Vec::new();
+            parse_xcconfig(&path, &mut xcconfig, &mut visited)?;
+        }
+
+        let map = merge_layers([&project_settings, &xcconfig, &target_settings]);
+
+        let configuration = target_config
+            .and_then(|c| c.str("name"))
+            .or(name)
+            .unwrap_or("Debug")
+            .to_owned();
+        let vars = builtin_vars(self, &map, &configuration, sdk_root);
+        Ok(Settings {
+            map,
+            vars,
+            src_root: self.project.src_root.clone(),
+            sdk_root: sdk_root.map(PathBuf::from),
+            configuration,
+        })
+    }
+
+    /// The source files of the sources phase, resolved and classified.
+    pub fn sources(&self, settings: &Settings) -> Vec<Source> {
+        let locator = self.project.locator(settings.sdk_root());
+        self.files(PhaseKind::Sources, &locator)
+            .into_iter()
+            .filter(|(file, _)| file.file_type().is_compilable())
+            .filter_map(|(file, _)| {
+                Some(Source {
+                    path: file.resolve(&locator)?,
+                    kind: file.file_type(),
+                })
+            })
+            .collect()
+    }
+
+    /// What the frameworks phase links: system frameworks and code on disk.
+    pub fn links(&self, settings: &Settings) -> Vec<Link> {
+        let locator = self.project.locator(settings.sdk_root());
+        self.files(PhaseKind::Frameworks, &locator)
+            .into_iter()
+            .filter_map(|(file, build_file)| {
+                let name = file.file_name();
+                match file.file_type() {
+                    FileType::Framework => {
+                        // A framework reference inside the SDK is linked by name.
+                        let stem = Path::new(&name)
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let weak = build_file
+                            .dict
+                            .dict("settings")
+                            .and_then(|s| s.array("ATTRIBUTES"))
+                            .is_some_and(|a| a.iter().any(|v| v.as_string() == Some("Weak")));
+                        Some(Link::Framework { name: stem, weak })
+                    }
+                    FileType::StaticLibrary => file.resolve(&locator).map(Link::StaticLibrary),
+                    FileType::Dylib => file.resolve(&locator).map(Link::Dylib),
+                    FileType::XcFramework => file.resolve(&locator).map(Link::XcFramework),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The resource files of the resources phase.
+    pub fn resources(&self, settings: &Settings) -> Vec<Resource> {
+        let locator = self.project.locator(settings.sdk_root());
+        self.files(PhaseKind::Resources, &locator)
+            .into_iter()
+            .filter_map(|(file, _)| {
+                Some(Resource {
+                    path: file.resolve(&locator)?,
+                    kind: file.file_type(),
+                })
+            })
+            .collect()
+    }
+
+    /// The shell script phases, in build order.
+    pub fn scripts(&self) -> Vec<Script> {
+        self.phases()
+            .into_iter()
+            .filter_map(|phase| match phase {
+                Phase::ShellScript {
+                    name,
+                    script,
+                    input_files,
+                    output_files,
+                    always_out_of_date,
+                } => Some(Script {
+                    name,
+                    script,
+                    input_files,
+                    output_files,
+                    always_out_of_date,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The build files of one phase, each paired with its file reference.
+    fn files(&self, kind: PhaseKind, locator: &Locator) -> Vec<(FileReference<'a>, BuildFile<'a>)> {
+        let Some(phase) = self.phase(kind) else {
+            return Vec::new();
+        };
+        phase
+            .files()
+            .into_iter()
+            .filter_map(|build_file| {
+                let file = build_file.file_ref()?;
+                // An unresolvable reference (a product directory that is not
+                // being built) is skipped rather than guessed at.
+                file.resolve(locator)?;
+                Some((file, build_file))
+            })
+            .collect()
+    }
+}
+
+/// Where the target's configuration gets its xcconfig from.
+fn base_configuration(config: Option<&Dictionary>, project: &Project) -> Option<PathBuf> {
+    let id = config?.str("baseConfigurationReference")?;
+    let dict = project.object(id)?;
+    let raw = dict.str("path").or_else(|| dict.str("name"))?;
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    match dict.str("sourceTree").unwrap_or("<group>") {
+        "SOURCE_ROOT" => Some(normalize(&project.src_root.join(path))),
+        _ => Some(normalize(&project.group_base(id).join(path))),
+    }
+}
+
+/// Merge setting layers, lowest first. `$(inherited)` in a layer takes the
+/// value the layers below merged to.
+fn merge_layers<'a>(layers: impl IntoIterator<Item = &'a Dictionary>) -> Dictionary {
+    let mut out = Dictionary::new();
+    for layer in layers {
+        for (key, value) in layer {
+            let merged = if has_inherited(value) {
+                let inherited = out.get(key).map(words).unwrap_or_default();
+                let mut merged = Vec::new();
+                for word in words(value) {
+                    if word == "$(inherited)" {
+                        merged.extend(inherited.iter().cloned());
+                    } else {
+                        merged.push(word);
+                    }
+                }
+                Value::from(merged.into_iter().map(Value::from).collect::<Vec<Value>>())
+            } else {
+                value.clone()
+            };
+            out.insert(key.clone(), merged);
+        }
+    }
+    out
+}
+
+fn has_inherited(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains("$(inherited)"),
+        Value::Array(items) => items.iter().any(has_inherited),
+        _ => false,
+    }
+}
+
+/// A setting value as words: array items in order, a string split on whitespace
+/// outside quotes, numbers as one token.
+fn words(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().flat_map(words).collect(),
+        Value::String(s) => shell_words(s),
+        Value::Boolean(b) => vec![if *b { "YES" } else { "NO" }.to_owned()],
+        _ => value
+            .as_signed_integer()
+            .map(|i| vec![i.to_string()])
+            .or_else(|| value.as_real().map(|r| vec![r.to_string()]))
+            .unwrap_or_default(),
+    }
+}
+
+/// Split on whitespace, honouring `"…"` and `'…'`, the way a build setting
+/// list spells a path with a space in it.
+fn shell_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quote = None::<char>;
+    let mut started = false;
+    for c in text.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            None => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(word);
+    }
+    out
+}
+
+/// The variables a build always has, on top of the settings.
+fn builtin_vars(
+    target: &Target<'_>,
+    map: &Dictionary,
+    configuration: &str,
+    sdk_root: Option<&Path>,
+) -> BTreeMap<String, String> {
+    let project = target.project;
+    let mut vars = BTreeMap::new();
+    vars.insert("PROJECT_NAME".to_owned(), project.name.clone());
+    vars.insert("PROJECT_DIR".to_owned(), path_string(&project.project_dir));
+    vars.insert("SRCROOT".to_owned(), path_string(&project.src_root));
+    vars.insert("SOURCE_ROOT".to_owned(), path_string(&project.src_root));
+    vars.insert("TARGET_NAME".to_owned(), target.name().to_owned());
+    vars.insert("CONFIGURATION".to_owned(), configuration.to_owned());
+    // A setting named the same way wins over the built-in, except for SDKROOT:
+    // the setting is the SDK *name* ("iphoneos"), while `$(SDKROOT)` in a path
+    // is the SDK directory, which is what a build needs.
+    if let Some(sdk) = sdk_root {
+        vars.insert("SDKROOT".to_owned(), path_string(sdk));
+    }
+    for (key, value) in [
+        ("PRODUCT_NAME", target.product_name()),
+        ("EXECUTABLE_NAME", target.product_name()),
+        ("IPHONEOS_DEPLOYMENT_TARGET", crate::pack::MIN_OS_VERSION),
+        ("SWIFT_VERSION", "5.0"),
+        ("ARCHS", "arm64"),
+    ] {
+        if map.str(key).is_none() {
+            vars.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    vars
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The merged, expanded build settings of one target configuration.
+pub struct Settings {
+    map: Dictionary,
+    vars: BTreeMap<String, String>,
+    src_root: PathBuf,
+    sdk_root: Option<PathBuf>,
+    configuration: String,
+}
+
+impl Settings {
+    pub fn configuration(&self) -> &str {
+        &self.configuration
+    }
+
+    pub fn src_root(&self) -> &Path {
+        &self.src_root
+    }
+
+    pub fn sdk_root(&self) -> Option<&Path> {
+        self.sdk_root.as_deref()
+    }
+
+    /// The raw merged value of one setting.
+    pub fn raw(&self, key: &str) -> Option<&Value> {
+        self.map.get(key)
+    }
+
+    /// Every setting key, for `project info`.
+    pub fn keys(&self) -> Vec<String> {
+        self.map.keys().cloned().collect()
+    }
+
+    /// One setting, expanded. A built-in variable answers when the settings
+    /// table has no key of its own, the way `EXECUTABLE_NAME` is derived from
+    /// the product name.
+    pub fn get(&self, key: &str) -> Option<String> {
+        match self.map.get(key) {
+            Some(v) => Some(self.expand(&words(v).join(" "), 0)),
+            None => self.var(key).map(|v| self.expand(&v, 0)),
+        }
+    }
+
+    /// One setting as a list, expanded word by word. An expansion that
+    /// produced nothing — an empty `$(inherited)` layer — contributes no word.
+    pub fn list(&self, key: &str) -> Vec<String> {
+        let raw = match self.map.get(key) {
+            Some(v) => words(v),
+            None => match self.var(key) {
+                Some(v) => shell_words(&v),
+                None => return Vec::new(),
+            },
+        };
+        raw.into_iter()
+            .map(|w| self.expand(&w, 0))
+            .filter(|w| !w.is_empty())
+            .collect()
+    }
+
+    /// `YES`/`NO` settings; `default` when the key is absent.
+    pub fn flag(&self, key: &str, default: bool) -> bool {
+        match self.map.str(key) {
+            Some("YES") => true,
+            Some("NO") => false,
+            _ => default,
+        }
+    }
+
+    fn var(&self, name: &str) -> Option<String> {
+        self.vars
+            .get(name)
+            .cloned()
+            .or_else(|| self.map.str(name).map(str::to_owned))
+    }
+
+    /// Expand `$(VAR)` references, nested included, with a depth cap:
+    /// recursive settings exist, and a build system must not loop on them.
+    pub fn expand(&self, text: &str, depth: u8) -> String {
+        const MAX_DEPTH: u8 = 12;
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("$(") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 2..];
+            let mut nesting = 1usize;
+            let mut end = None;
+            for (index, c) in tail.char_indices() {
+                match c {
+                    '(' => nesting += 1,
+                    ')' => {
+                        nesting -= 1;
+                        if nesting == 0 {
+                            end = Some(index);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end else {
+                out.push_str(&rest[at..]);
+                return out;
+            };
+            // `$(VAR:standard)` asks for the standard path form of the value;
+            // paths are written in one form here, so the modifier is dropped.
+            let name = tail[..end].split(':').next().unwrap_or_default();
+            if depth < MAX_DEPTH && name != "inherited" {
+                if let Some(value) = self.var(name) {
+                    out.push_str(&self.expand(&value, depth + 1));
+                }
+            }
+            rest = &tail[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// A path setting resolved against `SRCROOT`, as Xcode treats the relative
+    /// values of file-path settings.
+    pub fn path_setting(&self, key: &str) -> Option<PathBuf> {
+        let text = self.get(key)?;
+        if text.is_empty() {
+            return None;
+        }
+        let path = Path::new(&text);
+        Some(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            normalize(&self.src_root.join(path))
+        })
+    }
+
+    pub fn product_name(&self) -> String {
+        self.get("PRODUCT_NAME").unwrap_or_default()
+    }
+
+    pub fn executable_name(&self) -> String {
+        self.get("EXECUTABLE_NAME").unwrap_or_default()
+    }
+
+    pub fn bundle_id(&self) -> Option<String> {
+        let id = self.get("PRODUCT_BUNDLE_IDENTIFIER")?;
+        (!id.is_empty()).then_some(id)
+    }
+
+    pub fn deployment_target(&self) -> String {
+        self.get("IPHONEOS_DEPLOYMENT_TARGET")
+            .unwrap_or_else(|| crate::pack::MIN_OS_VERSION.to_owned())
+    }
+
+    /// The `SDKROOT` setting: the SDK *name*, e.g. `iphoneos`.
+    pub fn sdk_setting(&self) -> String {
+        self.get("SDKROOT").unwrap_or_else(|| "iphoneos".to_owned())
+    }
+
+    pub fn archs(&self) -> Vec<String> {
+        let archs = self.list("ARCHS");
+        if archs.is_empty() {
+            vec!["arm64".to_owned()]
+        } else {
+            archs
+        }
+    }
+
+    pub fn swift_version(&self) -> String {
+        self.get("SWIFT_VERSION")
+            .unwrap_or_else(|| "5.0".to_owned())
+    }
+
+    /// The `INFOPLIST_FILE` the bundle's Info.plist comes from.
+    pub fn info_plist(&self) -> Option<PathBuf> {
+        self.path_setting("INFOPLIST_FILE")
+    }
+
+    pub fn entitlements(&self) -> Option<PathBuf> {
+        self.path_setting("CODE_SIGN_ENTITLEMENTS")
+    }
+
+    pub fn bridging_header(&self) -> Option<PathBuf> {
+        self.path_setting("SWIFT_OBJC_BRIDGING_HEADER")
+    }
+
+    pub fn header_search_paths(&self) -> Vec<String> {
+        self.list("HEADER_SEARCH_PATHS")
+    }
+
+    pub fn library_search_paths(&self) -> Vec<String> {
+        self.list("LIBRARY_SEARCH_PATHS")
+    }
+
+    pub fn framework_search_paths(&self) -> Vec<String> {
+        self.list("FRAMEWORK_SEARCH_PATHS")
+    }
+
+    pub fn runpath_search_paths(&self) -> Vec<String> {
+        self.list("LD_RUNPATH_SEARCH_PATHS")
+    }
+
+    pub fn other_c_flags(&self) -> Vec<String> {
+        self.list("OTHER_CFLAGS")
+    }
+
+    pub fn other_swift_flags(&self) -> Vec<String> {
+        self.list("OTHER_SWIFT_FLAGS")
+    }
+
+    pub fn other_ld_flags(&self) -> Vec<String> {
+        self.list("OTHER_LDFLAGS")
+    }
+
+    pub fn swift_conditions(&self) -> Vec<String> {
+        self.list("SWIFT_ACTIVE_COMPILATION_CONDITIONS")
+    }
+
+    pub fn c_defines(&self) -> Vec<String> {
+        self.list("GCC_PREPROCESSOR_DEFINITIONS")
+    }
+
+    pub fn marketing_version(&self) -> Option<String> {
+        self.get("MARKETING_VERSION")
+    }
+
+    pub fn current_project_version(&self) -> Option<String> {
+        self.get("CURRENT_PROJECT_VERSION")
+    }
+
+    pub fn targeted_device_family(&self) -> Vec<String> {
+        self.list("TARGETED_DEVICE_FAMILY")
+    }
+
+    pub fn code_signing_allowed(&self) -> bool {
+        self.flag("CODE_SIGNING_ALLOWED", true)
+    }
+
+    /// The asset catalog icon name, when the target declares one.
+    pub fn app_icon_name(&self) -> Option<String> {
+        let name = self.get("ASSETCATALOG_COMPILER_APPICON_NAME")?;
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn c_language_standard(&self) -> Option<String> {
+        self.get("GCC_C_LANGUAGE_STANDARD")
+    }
+
+    pub fn swift_optimization(&self) -> Option<String> {
+        self.get("SWIFT_OPTIMIZATION_LEVEL")
+    }
+
+    pub fn gcc_optimization(&self) -> Option<String> {
+        self.get("GCC_OPTIMIZATION_LEVEL")
+    }
+
+    pub fn debug_info_format(&self) -> Option<String> {
+        self.get("DEBUG_INFORMATION_FORMAT")
+    }
+
+    pub fn objc_arc(&self) -> bool {
+        self.flag("CLANG_ENABLE_OBJC_ARC", true)
+    }
+}
+
+/// One build phase of a target.
+#[derive(Clone)]
+pub enum Phase<'a> {
+    Sources {
+        files: Vec<BuildFile<'a>>,
+    },
+    Headers {
+        files: Vec<BuildFile<'a>>,
+    },
+    Frameworks {
+        files: Vec<BuildFile<'a>>,
+    },
+    Resources {
+        files: Vec<BuildFile<'a>>,
+    },
+    CopyFiles {
+        files: Vec<BuildFile<'a>>,
+        dst_path: String,
+    },
+    ShellScript {
+        name: String,
+        script: String,
+        input_files: Vec<String>,
+        output_files: Vec<String>,
+        always_out_of_date: bool,
+    },
+    /// A phase kind xtool does not run; its files are not read.
+    Other {
+        isa: String,
+    },
+}
+
+/// The phase kinds a build cares about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseKind {
+    Sources,
+    Headers,
+    Frameworks,
+    Resources,
+    CopyFiles,
+    ShellScript,
+}
+
+impl<'a> Phase<'a> {
+    fn new(dict: &'a Dictionary, project: &'a Project) -> Phase<'a> {
+        let isa = dict.str("isa").unwrap_or_default();
+        let files = || {
+            dict.array("files")
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|id| id.as_string())
+                .filter_map(|id| project.object(id).map(|file| (id.to_owned(), file)))
+                .map(|(id, file)| BuildFile {
+                    id,
+                    dict: file,
+                    project,
+                })
+                .collect()
+        };
+        match isa {
+            "PBXSourcesBuildPhase" => Phase::Sources { files: files() },
+            "PBXHeadersBuildPhase" => Phase::Headers { files: files() },
+            "PBXFrameworksBuildPhase" => Phase::Frameworks { files: files() },
+            "PBXResourcesBuildPhase" => Phase::Resources { files: files() },
+            "PBXCopyFilesBuildPhase" => Phase::CopyFiles {
+                files: files(),
+                dst_path: dict.str("dstPath").unwrap_or_default().to_owned(),
+            },
+            "PBXShellScriptBuildPhase" => Phase::ShellScript {
+                name: dict.str("name").unwrap_or_default().to_owned(),
+                script: dict.str("shellScript").unwrap_or_default().to_owned(),
+                input_files: string_list(dict.array("inputFiles")),
+                output_files: string_list(dict.array("outputFiles")),
+                always_out_of_date: dict.int("alwaysOutOfDate").unwrap_or(0) == 1,
+            },
+            other => Phase::Other {
+                isa: other.to_owned(),
+            },
+        }
+    }
+
+    pub fn kind(&self) -> Option<PhaseKind> {
+        Some(match self {
+            Phase::Sources { .. } => PhaseKind::Sources,
+            Phase::Headers { .. } => PhaseKind::Headers,
+            Phase::Frameworks { .. } => PhaseKind::Frameworks,
+            Phase::Resources { .. } => PhaseKind::Resources,
+            Phase::CopyFiles { .. } => PhaseKind::CopyFiles,
+            Phase::ShellScript { .. } => PhaseKind::ShellScript,
+            Phase::Other { .. } => return None,
+        })
+    }
+
+    pub fn files(&self) -> Vec<BuildFile<'a>> {
+        match self {
+            Phase::Sources { files }
+            | Phase::Headers { files }
+            | Phase::Frameworks { files }
+            | Phase::Resources { files }
+            | Phase::CopyFiles { files, .. } => files.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn string_list(items: Option<&[Value]>) -> Vec<String> {
+    items
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.as_string())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A `PBXBuildFile`: one file in one phase, with its per-phase settings.
+#[derive(Clone)]
+pub struct BuildFile<'a> {
+    id: String,
+    dict: &'a Dictionary,
+    project: &'a Project,
+}
+
+impl<'a> BuildFile<'a> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn file_ref(&self) -> Option<FileReference<'a>> {
+        let id = self.dict.str("fileRef")?;
+        let dict = self.project.object(id)?;
+        Some(FileReference {
+            id: id.to_owned(),
+            dict,
+            project: self.project,
+        })
+    }
+}
+
+/// A `PBXFileReference`: a path on disk, seen through its source tree.
+#[derive(Clone)]
+pub struct FileReference<'a> {
+    id: String,
+    dict: &'a Dictionary,
+    project: &'a Project,
+}
+
+impl<'a> FileReference<'a> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn path_setting(&self) -> Option<&str> {
+        self.dict.str("path").or_else(|| self.dict.str("name"))
+    }
+
+    /// The file name, from the path, else the display name.
+    pub fn file_name(&self) -> String {
+        self.path_setting()
+            .and_then(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path_setting().unwrap_or_default().to_owned())
+    }
+
+    pub fn source_tree(&self) -> &str {
+        self.dict.str("sourceTree").unwrap_or("<group>")
+    }
+
+    /// `explicitFileType` wins over `lastKnownFileType`; with neither, the
+    /// file name's extension decides.
+    pub fn file_type(&self) -> FileType {
+        let declared = self
+            .dict
+            .str("explicitFileType")
+            .or_else(|| self.dict.str("lastKnownFileType"));
+        FileType::from_pbx(declared, &self.file_name())
+    }
+
+    /// The file on disk, resolved through the source tree. `None` for a tree
+    /// the locator cannot name (a developer directory, a product directory
+    /// that is not being built).
+    pub fn resolve(&self, locator: &Locator) -> Option<PathBuf> {
+        let raw = self.path_setting()?;
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            return Some(normalize(path));
+        }
+        let base = match self.source_tree() {
+            "SOURCE_ROOT" => self.project.src_root.clone(),
+            "SDKROOT" => locator.sdk_root?.to_path_buf(),
+            "BUILT_PRODUCTS_DIR" => locator.built_products?.to_path_buf(),
+            // A group-relative path hangs off the group chain, which hangs off
+            // SRCROOT. Every other tree is outside what a build reads here.
+            "<group>" | "GROUP" => self.project.group_base(&self.id),
+            _ => return None,
+        };
+        Some(normalize(&base.join(path)))
+    }
+}
+
+/// What a build does with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileType {
+    Swift,
+    C,
+    Cxx,
+    ObjC,
+    ObjCxx,
+    Metal,
+    Header,
+    Framework,
+    StaticLibrary,
+    Dylib,
+    XcFramework,
+    AssetCatalog,
+    Plist,
+    Bundle,
+    /// App bundle, app extension, app clip: a product, not an input.
+    Product,
+    Other,
+}
+
+impl FileType {
+    fn from_pbx(declared: Option<&str>, name: &str) -> FileType {
+        use FileType::*;
+        match declared {
+            Some("sourcecode.swift") => return Swift,
+            Some("sourcecode.c.c" | "sourcecode.c.src") => return C,
+            Some("sourcecode.cpp.cpp" | "sourcecode.cpp") => return Cxx,
+            Some("sourcecode.c.objc") => return ObjC,
+            Some("sourcecode.cpp.objcpp") => return ObjCxx,
+            Some("sourcecode.metal") => return Metal,
+            Some("sourcecode.c.h" | "sourcecode.cpp.h") => return Header,
+            Some("wrapper.framework") => return Framework,
+            Some("archive.ar") => return StaticLibrary,
+            Some("compiled.mach-o.dylib" | "published.extension.dylib") => return Dylib,
+            Some("wrapper.xcframework") => return XcFramework,
+            Some("folder.assetcatalog") => return AssetCatalog,
+            Some("text.plist.xml" | "text.plist.info" | "text.plist.strings") => return Plist,
+            Some(
+                "wrapper.application"
+                | "wrapper.app-extension"
+                | "wrapper.application.appclip"
+                | "published.extension.appex",
+            ) => return Product,
+            Some("wrapper.cfbundle" | "wrapper.plug-in" | "folder") => return Bundle,
+            _ => {}
+        }
+        // Xcode infers the type from the extension when the file carries none.
+        let extension = name.rsplit('.').next().unwrap_or_default();
+        match extension {
+            "swift" => Swift,
+            "c" => C,
+            "cpp" | "cc" | "cxx" => Cxx,
+            "m" => ObjC,
+            "mm" => ObjCxx,
+            "metal" => Metal,
+            "h" | "hpp" | "hh" | "hxx" => Header,
+            "framework" => Framework,
+            "a" => StaticLibrary,
+            "dylib" => Dylib,
+            "xcframework" => XcFramework,
+            "xcassets" => AssetCatalog,
+            "plist" | "xcprivacy" => Plist,
+            "bundle" => Bundle,
+            "app" | "appex" | "appclip" => Product,
+            _ => Other,
+        }
+    }
+
+    /// File kinds a compile step reads.
+    pub fn is_compilable(self) -> bool {
+        matches!(
+            self,
+            FileType::Swift
+                | FileType::C
+                | FileType::Cxx
+                | FileType::ObjC
+                | FileType::ObjCxx
+                | FileType::Metal
+        )
+    }
+}
+
+/// One source file of a sources phase.
+pub struct Source {
+    pub path: PathBuf,
+    pub kind: FileType,
+}
+
+/// One entry of a frameworks phase.
+#[derive(Debug)]
+pub enum Link {
+    /// A system framework, linked by name with `-framework`.
+    Framework {
+        name: String,
+        weak: bool,
+    },
+    StaticLibrary(PathBuf),
+    Dylib(PathBuf),
+    XcFramework(PathBuf),
+}
+
+/// One entry of a resources phase.
+pub struct Resource {
+    pub path: PathBuf,
+    pub kind: FileType,
+}
+
+/// One shell script phase.
+pub struct Script {
+    pub name: String,
+    pub script: String,
+    pub input_files: Vec<String>,
+    pub output_files: Vec<String>,
+    pub always_out_of_date: bool,
+}
+
+/// Parse an `.xcconfig` file into build settings.
+///
+/// Settings are read in file order, `#include`/`#import` lines pull another
+/// file in at that point (so later assignments win), `//` lines are comments,
+/// a trailing `\` continues a value on the next line, and conditional
+/// assignments (`KEY[sdk=iphoneos*] = …`) are ignored.
+pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathBuf>) -> Result<()> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+    if visited.contains(&path) {
+        return Ok(());
+    }
+    visited.push(path.clone());
+
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+    let mut logical = String::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if let Some(rest) = line.strip_suffix('\\') {
+            logical.push_str(rest);
+            continue;
+        }
+        logical.push_str(line);
+
+        let joined = std::mem::take(&mut logical);
+        let line = joined.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("#include")
+            .or_else(|| line.strip_prefix("#import"))
+        {
+            let included = rest.trim().trim_matches('"').trim_matches('\'');
+            let included = path
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(included.replace('\\', "/"));
+            parse_xcconfig(&included, out, visited)?;
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        // Conditional assignment: `KEY[...]`. The build reads plain keys only.
+        if key.contains('[') {
+            continue;
+        }
+        // An empty value clears the setting; recording it as empty is what a
+        // merge needs.
+        out.insert(key.to_owned(), Value::from(value.trim()));
+    }
+    Ok(())
+}
+
+/// Lexically normalise a path: drop `.` segments and resolve `..` segments
+/// against the names in front of them, without touching the filesystem.
+/// A path that normalises to nothing is the current directory.
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return PathBuf::from(".");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plistx::dict_of;
+
+    #[test]
+    fn words_split_setting_lists() {
+        assert_eq!(shell_words("a b\tc"), ["a", "b", "c"]);
+        assert_eq!(shell_words("\"/a b\" /c"), ["/a b", "/c"]);
+        assert_eq!(shell_words("   "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inherited_pulls_the_layer_below() {
+        let project = dict_of(|d| {
+            d.insert(
+                "HEADER_SEARCH_PATHS".to_owned(),
+                Value::from(vec![Value::from("/sdk/include")]),
+            );
+        });
+        let target = dict_of(|d| {
+            d.insert(
+                "HEADER_SEARCH_PATHS".to_owned(),
+                Value::from(vec![Value::from("$(inherited)"), Value::from("/mine")]),
+            );
+            d.insert("ONLY_TARGET".to_owned(), Value::from("YES"));
+        });
+        let merged = merge_layers([&project, &target]);
+        assert_eq!(
+            words(merged.get("HEADER_SEARCH_PATHS").unwrap()),
+            ["/sdk/include", "/mine"]
+        );
+        assert_eq!(merged.str("ONLY_TARGET"), Some("YES"));
+    }
+
+    fn settings(map: Dictionary) -> Settings {
+        Settings {
+            map,
+            vars: BTreeMap::from([
+                ("SRCROOT".to_owned(), "/proj/ios".to_owned()),
+                ("SDKROOT".to_owned(), "/sdk/iPhoneOS.sdk".to_owned()),
+            ]),
+            src_root: PathBuf::from("/proj/ios"),
+            sdk_root: Some(PathBuf::from("/sdk/iPhoneOS.sdk")),
+            configuration: "Debug".to_owned(),
+        }
+    }
+
+    #[test]
+    fn variables_expand_recursively() {
+        let map = dict_of(|d| {
+            d.insert(
+                "HEADER_SEARCH_PATHS".to_owned(),
+                Value::from(vec![
+                    Value::from("$(inherited)"),
+                    Value::from("$(SRCROOT)/../src"),
+                    Value::from("$(SDKROOT)/System/Library/Frameworks"),
+                    Value::from("$(MINE)"),
+                ]),
+            );
+            d.insert("MINE".to_owned(), Value::from("$(SRCROOT)/Native"));
+        });
+        let settings = settings(map);
+        assert_eq!(
+            settings.list("HEADER_SEARCH_PATHS"),
+            [
+                "/proj/ios/../src",
+                "/sdk/iPhoneOS.sdk/System/Library/Frameworks",
+                "/proj/ios/Native",
+            ],
+            "an empty inherited layer contributes no word"
+        );
+        assert_eq!(
+            settings.path_setting("INFOPLIST_FILE"),
+            None,
+            "absent settings resolve to nothing"
+        );
+    }
+
+    #[test]
+    fn recursive_variables_terminate() {
+        let map = dict_of(|d| {
+            d.insert("A".to_owned(), Value::from("$(B)"));
+            d.insert("B".to_owned(), Value::from("$(A)"));
+        });
+        let settings = settings(map);
+        // The cap stops the recursion; the exact bytes left do not matter.
+        let _ = settings.get("A");
+    }
+
+    #[test]
+    fn paths_are_normalised_lexically() {
+        assert_eq!(
+            normalize(Path::new("/a/ios/../src/x.c")),
+            PathBuf::from("/a/src/x.c")
+        );
+        // A `..` that climbs past the root stays: the filesystem decides.
+        assert_eq!(normalize(Path::new("/a/../../b")), PathBuf::from("/../b"));
+        assert_eq!(normalize(Path::new("./a/./b")), PathBuf::from("a/b"));
+        assert_eq!(normalize(Path::new(".")), PathBuf::from("."));
+        assert_eq!(normalize(Path::new("./")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn file_types_come_from_declaration_then_extension() {
+        assert_eq!(
+            FileType::from_pbx(Some("sourcecode.swift"), "Any"),
+            FileType::Swift
+        );
+        assert_eq!(
+            FileType::from_pbx(None, "libsodium.a"),
+            FileType::StaticLibrary
+        );
+        assert_eq!(
+            FileType::from_pbx(None, "NetDisplay.app"),
+            FileType::Product
+        );
+        assert_eq!(
+            FileType::from_pbx(Some("archive.ar"), "libsodium.dylib"),
+            FileType::StaticLibrary,
+            "the declared type wins"
+        );
+    }
+
+    #[test]
+    fn xcconfigs_include_and_assign() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("base.xcconfig"),
+            "// comment\nBASE = 1\nSHARED = base\n#include \"child.xcconfig\"\nLAST = $(BASE)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("child.xcconfig"),
+            "SHARED = child\nSKIPPED[sdk=iphoneos*] = yes\nMULTI = one \\\n two\n",
+        )
+        .unwrap();
+        let mut out = Dictionary::new();
+        parse_xcconfig(&dir.path().join("base.xcconfig"), &mut out, &mut Vec::new()).unwrap();
+        assert_eq!(out.str("BASE"), Some("1"));
+        assert_eq!(out.str("SHARED"), Some("child"), "the include wins");
+        assert_eq!(out.str("LAST"), Some("$(BASE)"));
+        assert_eq!(out.str("MULTI"), Some("one  two"));
+        assert!(!out.contains_key("SKIPPED"));
+    }
+}

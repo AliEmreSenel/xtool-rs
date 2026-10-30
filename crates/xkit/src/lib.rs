@@ -8,6 +8,8 @@
 //! - [`xip`]: unpacking Apple's `.xip` installer archives
 //! - [`macho`]: Mach-O parsing and Apple code signatures
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
+//! - [`openstep`]: the plain-text plist format pbxproj files are written in
+//! - [`pbxproj`]: reading a real `.xcodeproj` — targets, phases, files, settings
 //! - [`lsp`]: the build-server configuration editors read
 //! - [`xcodeproject`]: the Xcode project editors open
 //! - [`gs`]: Grand Slam (Apple ID) authentication, SRP-6a, anisette data
@@ -21,8 +23,10 @@ pub mod lsp;
 pub mod macho;
 pub mod mobdev;
 pub mod model;
+pub mod openstep;
 pub mod pack;
 pub mod paths;
+pub mod pbxproj;
 pub mod plistx;
 pub mod provision;
 pub mod sdk;
