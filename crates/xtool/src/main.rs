@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use xkit::{ds, gs, lsp, mobdev, model, pack, paths, provision, sign, toolchain, Error, Result as XResult};
+use xkit::{
+    ds, gs, lsp, mobdev, model, pack, paths, provision, sdk, sign, toolchain, Error,
+    Result as XResult,
+};
 
 #[derive(Parser)]
 #[command(
@@ -32,7 +35,7 @@ enum Command {
         #[command(subcommand)]
         cmd: Option<AuthCmd>,
     },
-    /// Manage the iOS Swift SDK (`install` when omitted)
+    /// Manage the Darwin Swift SDK (`install` when omitted)
     Sdk {
         #[command(subcommand)]
         cmd: Option<SdkCmd>,
@@ -145,17 +148,41 @@ enum AuthMode {
 
 #[derive(Subcommand)]
 enum SdkCmd {
-    /// Install a Swift SDK bundle (.tar.gz / .artifactbundle)
+    /// Install the Darwin Swift SDK from Xcode.xip, Xcode.app or a built SDK
     Install {
-        /// Archive to install; asked for when omitted
+        /// Path to Xcode.xip, Xcode.app, or darwin.xtoolsdk; asked for when omitted
         path: Option<PathBuf>,
+        /// Install a slim SDK (uses less disk space). Slim SDKs cannot be updated in place.
+        #[arg(long)]
+        slim: bool,
     },
-    /// Unregister the installed iOS Swift SDKs
+    /// Update the installed Darwin Swift SDK in place
+    Update,
+    /// Remove the Darwin Swift SDK
     Remove,
+    /// Build the Darwin SDK from Xcode.xip
+    Build {
+        /// Path to Xcode.xip or Xcode.app
+        path: PathBuf,
+        /// Output directory
+        output_dir: PathBuf,
+        /// The architecture of the Linux host the SDK is being built for
+        #[arg(long, value_enum, default_value = "auto")]
+        arch: SdkArch,
+    },
+    /// Get the status of the Darwin Swift SDK
+    Status,
     /// List SDKs registered with SwiftPM
     List,
-    /// Report whether an iOS SDK is installed
-    Status,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum SdkArch {
+    Auto,
+    #[value(name = "x86_64")]
+    X86_64,
+    #[value(name = "arm64")]
+    Arm64,
 }
 
 #[derive(Subcommand)]
@@ -332,22 +359,32 @@ async fn main() -> Result<()> {
 
     match Cli::parse().command {
         Command::Setup => setup().await,
-        Command::Auth { cmd } => auth(cmd.unwrap_or(AuthCmd::Login {
-            username: None,
-            password: None,
-            key: None,
-            issuer: None,
-            key_id: None,
-            mode: None,
-        }))
-        .await,
-        Command::Sdk { cmd } => sdk(cmd.unwrap_or(SdkCmd::Install { path: None })),
+        Command::Auth { cmd } => {
+            auth(cmd.unwrap_or(AuthCmd::Login {
+                username: None,
+                password: None,
+                key: None,
+                issuer: None,
+                key_id: None,
+                mode: None,
+            }))
+            .await
+        }
+        Command::Sdk { cmd } => {
+            manage_sdk(cmd.unwrap_or(SdkCmd::Install {
+                path: None,
+                slim: false,
+            }))
+            .await
+        }
         Command::New { name, skip_setup } => new(name, skip_setup),
-        Command::Dev { cmd } => dev(cmd.unwrap_or(DevCmd::Run {
-            configuration: "debug".to_owned(),
-            conn: Connection::default(),
-        }))
-        .await,
+        Command::Dev { cmd } => {
+            dev(cmd.unwrap_or(DevCmd::Run {
+                configuration: "debug".to_owned(),
+                conn: Connection::default(),
+            }))
+            .await
+        }
         Command::Ds { cmd } => ds(cmd).await,
         Command::Devices {
             conn,
@@ -374,9 +411,27 @@ async fn setup() -> Result<()> {
         Ok((major, minor, patch)) => println!("  swift {major}.{minor}.{patch}"),
         Err(e) => println!("  missing: {e}"),
     }
+    println!("Darwin SDK");
+    match sdk::DarwinSDK::current() {
+        Ok(Some(installed)) => {
+            let stale = if installed.is_up_to_date() {
+                ""
+            } else {
+                ", out of date"
+            };
+            println!(
+                "  {} ({} {},{stale})",
+                installed.bundle.display(),
+                installed.flavor,
+                installed.version
+            );
+        }
+        Ok(None) => println!("  not installed; run `xtool sdk install <Xcode.xip>`"),
+        Err(e) => println!("  unknown: {e}"),
+    }
     println!("Swift SDKs");
     match toolchain::sdk_list() {
-        Ok(sdks) if sdks.is_empty() => println!("  none; run `xtool sdk install <archive>`"),
+        Ok(sdks) if sdks.is_empty() => println!("  none; run `xtool sdk install <Xcode.xip>`"),
         Ok(sdks) => {
             for sdk in sdks {
                 println!("  {sdk}");
@@ -460,7 +515,9 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
             );
             println!("signed in as {}", login.adsid);
             // The team decides which certificates and profiles you can use.
-            let teams = ds::LegacyClient::new()?.list_teams(&login.adsid, &login.idms_token).await?;
+            let teams = ds::LegacyClient::new()?
+                .list_teams(&login.adsid, &login.idms_token)
+                .await?;
             match teams.as_slice() {
                 [] => println!("this Apple ID is not enrolled in the Developer Program"),
                 [only] => token.set_team_id(&only.id),
@@ -509,46 +566,131 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
     }
 }
 
-fn sdk(cmd: SdkCmd) -> Result<()> {
+/// Manage the Darwin Swift SDK: the artifact bundle SwiftPM scans in
+/// `$XDG_CONFIG_HOME/swiftpm/swift-sdks`, built from an Xcode installer.
+async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
     match cmd {
-        SdkCmd::Install { path } => {
+        SdkCmd::Install { path, slim } => {
             let path = match path {
                 Some(path) => path,
                 None => PathBuf::from(
                     dialoguer::Input::<String>::new()
-                        .with_prompt("Path to the Swift SDK archive")
+                        .with_prompt("Path to Xcode.xip, Xcode.app, or darwin.xtoolsdk")
                         .interact_text()?,
                 ),
             };
-            toolchain::sdk_install(&path)?;
-            println!("installed {}", path.display());
+            // Built inside SwiftPM's SDKs directory and moved into place at the
+            // end, so the compiler never sees a half-written bundle.
+            let bundle = sdk::TemporaryBundle::prepare()?;
+            if path.extension().is_some_and(|ext| ext == "xtoolsdk") {
+                println!("Installing prebuilt SDK...");
+                bundle.adopt(&path)?;
+            } else {
+                // Validate the input before the existing SDK is removed.
+                let input = sdk::Input::detect(&path)?;
+                let mode = if slim {
+                    sdk::Mode::BuildSlim
+                } else {
+                    sdk::Mode::BuildNormal
+                };
+                let arch = sdk::Arch::from_host()?;
+                let overrides = sdk::Overrides::from_env();
+                sdk::Builder {
+                    input,
+                    output: bundle.url.clone(),
+                    arch,
+                    mode,
+                    overrides,
+                }
+                .build()
+                .await?;
+            }
+            if let Some(existing) = sdk::DarwinSDK::current()? {
+                println!("Removing existing SDK...");
+                existing.remove()?;
+            }
+            bundle.install().await?;
+        }
+        SdkCmd::Update => {
+            let Some(existing) = sdk::DarwinSDK::current()? else {
+                anyhow::bail!("Could not locate existing SDK; cannot perform update.");
+            };
+            let xcode = existing.bundle.join("Xcode.app");
+            if !xcode.is_dir() {
+                anyhow::bail!(
+                    "The installed SDK was built in 'slim' mode and cannot be updated in place. \
+                     Please install a new copy with `xtool sdk install`."
+                );
+            }
+            let bundle = sdk::TemporaryBundle::prepare()?;
+            let input = sdk::Input::detect(&xcode)?;
+            let arch = sdk::Arch::from_host()?;
+            let overrides = sdk::Overrides::from_env();
+            sdk::Builder {
+                input,
+                output: bundle.url.clone(),
+                arch,
+                mode: sdk::Mode::Update,
+                overrides,
+            }
+            .build()
+            .await?;
+            // The Xcode.app the bundle owns is what the new files hard-link to,
+            // so it moves to the new bundle with them.
+            std::fs::rename(&xcode, bundle.url.join("Xcode.app"))?;
+            existing.remove()?;
+            bundle.install().await?;
+            println!("Updated SDK");
         }
         SdkCmd::Remove => {
-            // SwiftPM owns the registry, so it does the unregistering. The host
-            // SDK is left alone: only iOS SDKs are xtool's business.
-            let ios: Vec<String> = toolchain::sdk_list()?
-                .into_iter()
-                .filter(|name| name.to_lowercase().contains("ios"))
-                .collect();
-            if ios.is_empty() {
-                println!("no iOS Swift SDK is registered");
-            }
-            for sdk in ios {
-                toolchain::sdk_remove(&sdk)?;
-                println!("removed {sdk}");
-            }
+            let Some(installed) = sdk::DarwinSDK::current()? else {
+                anyhow::bail!("Cannot remove SDK: no Darwin SDK installed");
+            };
+            installed.remove()?;
+            println!("Uninstalled SDK");
         }
-        SdkCmd::List => {
-            for sdk in toolchain::sdk_list()? {
-                println!("{sdk}");
+        SdkCmd::Build {
+            path,
+            output_dir,
+            arch,
+        } => {
+            let arch = match arch {
+                SdkArch::Auto => sdk::Arch::from_host()?,
+                SdkArch::X86_64 => sdk::Arch::X86_64,
+                SdkArch::Arm64 => sdk::Arch::Aarch64,
+            };
+            let input = sdk::Input::detect(&path)?;
+            let output = output_dir.join("darwin.xtoolsdk");
+            let overrides = sdk::Overrides::from_env();
+            sdk::Builder {
+                input,
+                output: output.clone(),
+                arch,
+                mode: sdk::Mode::BuildSlim,
+                overrides,
             }
+            .build()
+            .await?;
+            println!(
+                "Built SDK at {}. You can install it with `xtool sdk install`.",
+                output.display()
+            );
         }
-        SdkCmd::Status => match toolchain::ios_sdk_installed() {
-            Ok(true) => println!("iOS SDK: installed"),
-            Ok(false) => println!("not installed; run `xtool sdk install <archive>`"),
-            // No toolchain to ask. Report it like `setup` does rather than fail.
-            Err(e) => println!("not installed: {e}"),
+        SdkCmd::Status => match sdk::DarwinSDK::current()? {
+            Some(installed) => {
+                println!("Darwin SDK is installed");
+                println!("  Path: {}", installed.bundle.display());
+                println!("  Flavor: {}", installed.flavor);
+                println!("  Version: {}", installed.version);
+            }
+            None => println!("Not installed"),
         },
+        // SwiftPM's own view, which now includes the Darwin bundle.
+        SdkCmd::List => {
+            for name in toolchain::sdk_list()? {
+                println!("{name}");
+            }
+        }
     }
     Ok(())
 }
@@ -558,9 +700,11 @@ fn new(name: Option<String>, skip_setup: bool) -> Result<()> {
     if !skip_setup {
         // Upstream runs the missing setup steps first; all we can do offline is
         // say what is missing.
-        match toolchain::ios_sdk_installed() {
-            Ok(true) => {}
-            Ok(false) => println!("note: no iOS SDK is installed; run `xtool sdk install <archive>`"),
+        match sdk::DarwinSDK::current() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                println!("note: no Darwin SDK is installed; run `xtool sdk install <Xcode.xip>`")
+            }
             Err(e) => println!("note: {e}"),
         }
     }
@@ -649,7 +793,7 @@ fn new(name: Option<String>, skip_setup: bool) -> Result<()> {
              \x20       .padding()\n\
              \x20   }\n\
              }\n"
-                .to_owned(),
+            .to_owned(),
         ),
     ];
 
@@ -720,7 +864,9 @@ fn target() -> Result<Target> {
         .clone()
         .or_else(|| libraries.first().cloned())
         .or_else(|| executables.first().cloned())
-        .ok_or_else(|| anyhow::anyhow!("Package.swift declares no products for xtool to package"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("Package.swift declares no products for xtool to package")
+        })?;
     let bundle_id = schema.bundle_id_for(&product);
     let min_os = toolchain::swift_deployment_target(root)?;
     let products = toolchain::swift_products(root)?;
@@ -854,8 +1000,11 @@ async fn build_app(
 
     // Signing reads the entitlements from the bundle, under the name Xcode uses.
     if let Some(path) = target.schema.entitlements_path.as_deref() {
-        std::fs::copy(path, app.dir.join(format!("{}.entitlements", target.product)))
-            .map_err(|e| anyhow::anyhow!("cannot read entitlements {path}: {e}"))?;
+        std::fs::copy(
+            path,
+            app.dir.join(format!("{}.entitlements", target.product)),
+        )
+        .map_err(|e| anyhow::anyhow!("cannot read entitlements {path}: {e}"))?;
     }
     if sign {
         sign_the_app(&app.dir, &target, None).await?;
@@ -944,7 +1093,11 @@ async fn provision_and_sign(
     let mut confirm = |certificates: &[ds::AscCertificate]| -> XResult<bool> {
         println!(
             "a personal team allows one certificate; the portal holds: {}",
-            certificates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+            certificates
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         confirm_on_stdin("revoke them and create a new one? [y/N] ")
     };
@@ -958,7 +1111,10 @@ async fn provision_and_sign(
         &mut confirm,
     )
     .await?;
-    let selection = sign::Selection { profile: provisioned.profile, identity };
+    let selection = sign::Selection {
+        profile: provisioned.profile,
+        identity,
+    };
     sign::sign_app(app_dir, &selection, true)?;
     print_signed(app_dir, &selection);
     Ok(())
@@ -968,10 +1124,18 @@ async fn provision_and_sign(
 /// what makes provisioning destructive. Only an Xcode session can ask, so an API
 /// key is taken to be a paid organisation.
 async fn is_free_team(token: &ds::AuthToken) -> bool {
-    let ds::AuthToken::XcodeSession { adsid, token: session, team_id, .. } = token else {
+    let ds::AuthToken::XcodeSession {
+        adsid,
+        token: session,
+        team_id,
+        ..
+    } = token
+    else {
         return false;
     };
-    let Ok(client) = ds::LegacyClient::new() else { return false };
+    let Ok(client) = ds::LegacyClient::new() else {
+        return false;
+    };
     match client.list_teams(adsid, session).await {
         Ok(teams) => teams
             .iter()
@@ -1049,7 +1213,12 @@ async fn ds(cmd: DsCmd) -> Result<()> {
             return Ok(());
         }
         DsCmd::Teams { .. } => {
-            let ds::AuthToken::XcodeSession { adsid, token: session, .. } = &token else {
+            let ds::AuthToken::XcodeSession {
+                adsid,
+                token: session,
+                ..
+            } = &token
+            else {
                 println!("teams come from an Apple ID session; sign in with an Apple ID");
                 return Ok(());
             };
@@ -1157,10 +1326,7 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
         let mut afc = mobdev::services::Afc::start(&mut client)?;
         let mut inst = mobdev::services::InstallationProxy::start(&mut client)?;
         mobdev::services::install_ipa(&mut afc, &mut inst, &path, |status| {
-            if let Some(percent) = status
-                .get("PercentComplete")
-                .and_then(|v| v.as_real())
-            {
+            if let Some(percent) = status.get("PercentComplete").and_then(|v| v.as_real()) {
                 print!("\rinstalling: {:.0}%", percent);
             }
         })?;
@@ -1250,10 +1416,7 @@ async fn ddi(cmd: DdiCmd) -> Result<()> {
             })
             .await
         }
-        DdiCmd::Unmount {
-            mount_path,
-            conn,
-        } => {
+        DdiCmd::Unmount { mount_path, conn } => {
             on_device(move || {
                 let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
                 let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;

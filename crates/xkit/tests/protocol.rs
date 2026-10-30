@@ -6,13 +6,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use plist::Value;
-use xkit::mobdev::{
-    pairing, pairing::PairRecord, Stream,
-};
+use xkit::mobdev::{pairing, pairing::PairRecord, Stream};
 use xkit::model::{Certificate, Keypair, Mobileprovision};
 use xkit::pack::{self, AppInfo};
-use xkit::provision;
 use xkit::plistx::{self, DictExt};
+use xkit::provision;
 use xkit::{lsp, macho, sign, toolchain};
 
 const UDID: &str = "00008120-0012345678901234";
@@ -136,7 +134,11 @@ fn pairing_record_is_a_verifiable_chain() {
     assert!(host.verify(&root.public_key().unwrap()).unwrap());
     assert!(device_cert.verify(&root.public_key().unwrap()).unwrap());
     assert_eq!(
-        device_cert.public_key().unwrap().public_key_to_der().unwrap(),
+        device_cert
+            .public_key()
+            .unwrap()
+            .public_key_to_der()
+            .unwrap(),
         der,
         "the device certificate must carry the device's public key"
     );
@@ -333,7 +335,8 @@ fn jwt_signs_and_verifies_es256() {
     assert!(signer.verify(&tampered).is_err());
     assert!(signer.verify("not-a-jwt").is_err());
     // A key that did not sign it must refuse it.
-    let other = xkit::ds::jwt::JwtSigner::from_pem(&p256_pem(), "KEYID12345", "issuer-uuid").unwrap();
+    let other =
+        xkit::ds::jwt::JwtSigner::from_pem(&p256_pem(), "KEYID12345", "issuer-uuid").unwrap();
     assert!(other.verify(&token).is_err());
 }
 
@@ -349,7 +352,10 @@ fn p256_pem() -> String {
     let key = EcKey::generate(&group).unwrap();
     // `private_key_to_pkcs8` hands back DER, so the PEM armour the signer wants
     // is built by hand: the same 64-column layout `openssl` itself writes.
-    let der = PKey::from_ec_key(key).unwrap().private_key_to_pkcs8().unwrap();
+    let der = PKey::from_ec_key(key)
+        .unwrap()
+        .private_key_to_pkcs8()
+        .unwrap();
     let body = base64::engine::general_purpose::STANDARD.encode(&der);
     let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
     for line in body.as_bytes().chunks(64) {
@@ -363,8 +369,12 @@ fn p256_pem() -> String {
 fn header_of(token: &str) -> String {
     use base64::Engine as _;
     let part = token.split('.').next().unwrap();
-    String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).unwrap())
-        .unwrap()
+    String::from_utf8(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 // ---------- Mach-O signature detection ------------------------------------
@@ -455,7 +465,9 @@ fn self_signed_identity() -> (String, String) {
     builder
         .set_not_before(&Asn1Time::days_from_now(0).unwrap())
         .unwrap();
-    builder.set_not_after(&Asn1Time::days_from_now(30).unwrap()).unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
     builder.sign(&key, MessageDigest::sha256()).unwrap();
     (
         String::from_utf8(builder.build().to_pem().unwrap().to_vec()).unwrap(),
@@ -477,7 +489,10 @@ fn keypair_makes_a_p10_request() {
     assert!(csr.contains("BEGIN CERTIFICATE REQUEST"), "{csr}");
     let request = openssl::x509::X509Req::from_pem(csr.as_bytes()).unwrap();
     let subject = subject_of(&request);
-    assert_eq!(subject, ["iPhone Developer: Test".to_owned(), "US".to_owned()].join(","));
+    assert_eq!(
+        subject,
+        ["iPhone Developer: Test".to_owned(), "US".to_owned()].join(",")
+    );
     // PKCS#8, the format sign.rs reads identities back from. (Apple issues the
     // developer certificate for this RSA key; the App Store Connect API key is
     // a separate P-256 key.)
@@ -606,7 +621,10 @@ let package = Package(
         vec!["Hello".to_owned()],
         "the library product is the app"
     );
-    assert_eq!(toolchain::swift_deployment_target(dir.path()).unwrap(), "17.0");
+    assert_eq!(
+        toolchain::swift_deployment_target(dir.path()).unwrap(),
+        "17.0"
+    );
     assert!(toolchain::has_manifest(dir.path()));
 
     // The quoted spelling carries a minor version.
@@ -615,7 +633,10 @@ let package = Package(
         r#"let package = Package(platforms: [.iOS("18.2")])"#,
     )
     .unwrap();
-    assert_eq!(toolchain::swift_deployment_target(dir.path()).unwrap(), "18.2");
+    assert_eq!(
+        toolchain::swift_deployment_target(dir.path()).unwrap(),
+        "18.2"
+    );
 
     // Nothing declared: the default, not a failure.
     std::fs::write(
@@ -646,7 +667,11 @@ fn the_builder_package_gives_the_library_an_executable() {
     let builder = pack::Builder::generate(dir.path(), "Hello", "17.0").unwrap();
 
     assert_eq!(builder.target, "Hello-App");
-    assert!(builder.dir.ends_with("xtool/.xtool-tmp"), "{:?}", builder.dir);
+    assert!(
+        builder.dir.ends_with("xtool/.xtool-tmp"),
+        "{:?}",
+        builder.dir
+    );
     let manifest = std::fs::read_to_string(builder.dir.join("Package.swift")).unwrap();
     assert!(manifest.contains("name: \"Hello-Builder\""), "{manifest}");
     assert!(
@@ -690,7 +715,9 @@ fn the_editor_finds_the_build_server() {
 
     // An existing file is the user's, and is left exactly as it is.
     std::fs::write(dir.path().join(lsp::BSP_PATH), "mine").unwrap();
-    assert!(lsp::ensure(dir.path(), "arm64-apple-ios", true, false).unwrap().is_none());
+    assert!(lsp::ensure(dir.path(), "arm64-apple-ios", true, false)
+        .unwrap()
+        .is_none());
     assert_eq!(
         std::fs::read_to_string(dir.path().join(lsp::BSP_PATH)).unwrap(),
         "mine"
@@ -717,7 +744,10 @@ fn the_editor_finds_the_build_server() {
     let legacy = tempfile::tempdir().unwrap();
     lsp::ensure(legacy.path(), "arm64-apple-ios", false, false).unwrap();
     let config = std::fs::read_to_string(legacy.path().join(lsp::LSP_PATH)).unwrap();
-    assert!(config.contains(r#""swiftSDK": "arm64-apple-ios""#), "{config}");
+    assert!(
+        config.contains(r#""swiftSDK": "arm64-apple-ios""#),
+        "{config}"
+    );
     assert!(!legacy.path().join(lsp::BSP_PATH).exists());
 
     // skipLSP writes nothing at all.
@@ -775,7 +805,10 @@ fn build_products_separate_bundles_dylibs_and_dynamic_frameworks() {
 
     let products = pack::swift_build_products(&build).unwrap();
     assert_eq!(base_names(&products.bundles), ["Hello_Hello.bundle"]);
-    assert_eq!(base_names(&products.frameworks), ["Kit.framework", "libKit.dylib"]);
+    assert_eq!(
+        base_names(&products.frameworks),
+        ["Kit.framework", "libKit.dylib"]
+    );
 }
 
 #[test]
@@ -799,10 +832,15 @@ fn frameworks_are_packaged_into_the_frameworks_directory() {
         min_os: "16.0",
         icon: None,
     };
-    let app = pack::assemble_app(&root.join("out"), "Hello", &binary, &info, &[], &[], &[
-        dylib,
-        framework,
-    ])
+    let app = pack::assemble_app(
+        &root.join("out"),
+        "Hello",
+        &binary,
+        &info,
+        &[],
+        &[],
+        &[dylib, framework],
+    )
     .unwrap();
 
     assert!(app.dir.join("Frameworks/libKit.dylib").is_file());
@@ -917,7 +955,10 @@ fn cs_blob(magic: u32, payload: &[u8]) -> Vec<u8> {
 
 fn entitlements_xml(bundle_id: &str) -> Vec<u8> {
     let dict = plistx::dict_with(|d| {
-        d.insert("application-identifier".into(), Value::from(format!("TEAMID1234.{bundle_id}")));
+        d.insert(
+            "application-identifier".into(),
+            Value::from(format!("TEAMID1234.{bundle_id}")),
+        );
         d.insert("get-task-allow".into(), Value::from(true));
     });
     plistx::encode_xml(&dict).unwrap()
@@ -1022,7 +1063,9 @@ fn signing_keeps_load_command_offsets_consistent() {
         for _ in 0..ncmds {
             let cmd = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
             let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
-            let segname = String::from_utf8_lossy(&bytes[at + 8..at + 24]).trim_matches('\0').to_owned();
+            let segname = String::from_utf8_lossy(&bytes[at + 8..at + 24])
+                .trim_matches('\0')
+                .to_owned();
             if cmd == 0x19 && segname == segment {
                 return u64::from_le_bytes(bytes[at + field..at + field + 8].try_into().unwrap());
             }
@@ -1039,8 +1082,16 @@ fn signing_keeps_load_command_offsets_consistent() {
         "the linkedit file offset moved with the content"
     );
     let linkedit_end = offset(&image, "__LINKEDIT", 40) + offset(&image, "__LINKEDIT", 48);
-    assert_eq!(linkedit_end as usize, image.len(), "linkedit covers the signature");
-    let section_offset = u32::from_le_bytes(image[32 + 72 + 72 + 48..32 + 72 + 72 + 52].try_into().unwrap());
+    assert_eq!(
+        linkedit_end as usize,
+        image.len(),
+        "linkedit covers the signature"
+    );
+    let section_offset = u32::from_le_bytes(
+        image[32 + 72 + 72 + 48..32 + 72 + 72 + 52]
+            .try_into()
+            .unwrap(),
+    );
     assert_eq!(section_offset, 0x1000 + 16, "the section offset moved too");
 }
 
@@ -1077,38 +1128,64 @@ fn signing_with_an_identity_attaches_a_cms_signature_over_the_code_directory() {
         .find(|(kind, _)| *kind == 0x10000)
         .map(|(_, blob)| *blob)
         .unwrap();
-    assert_eq!(u32::from_be_bytes(cms_blob[..4].try_into().unwrap()), 0xfade_0b01);
+    assert_eq!(
+        u32::from_be_bytes(cms_blob[..4].try_into().unwrap()),
+        0xfade_0b01
+    );
     let der = &cms_blob[8..];
     // Apple declares the signed content as pkcs7-signedData (1.2.840.113549.1.7.2);
     // OpenSSL defaults to pkcs7-data (…1.7.1).
     let signed_data: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02];
-    assert!(der.windows(9).any(|w| w == signed_data), "eContentType is not signedData");
+    assert!(
+        der.windows(9).any(|w| w == signed_data),
+        "eContentType is not signedData"
+    );
 
     // The signature is detached and covers the code directory blob's bytes.
     let pkcs7 = Pkcs7::from_der(der).unwrap();
     let mut store = X509StoreBuilder::new().unwrap();
-    store.add_cert(X509::from_pem(cert_pem.as_bytes()).unwrap()).unwrap();
+    store
+        .add_cert(X509::from_pem(cert_pem.as_bytes()).unwrap())
+        .unwrap();
     pkcs7
-        .verify(&Stack::new().unwrap(), &store.build(), Some(blobs[0].1), None, Pkcs7Flags::NOCRL)
+        .verify(
+            &Stack::new().unwrap(),
+            &store.build(),
+            Some(blobs[0].1),
+            None,
+            Pkcs7Flags::NOCRL,
+        )
         .expect("the code directory verifies against the signing certificate");
 }
 
 /// A `.mobileprovision` signed by the test certificate, with the fields profile
 /// selection and entitlement derivation read.
 fn test_profile(cert_der: &[u8], key_pem: &str) -> Vec<u8> {
-    use plist::Date;
-    use openssl::cms::{CmsContentInfo, CMSOptions};
+    use openssl::cms::{CMSOptions, CmsContentInfo};
     use openssl::pkey::PKey;
     use openssl::stack::StackRef;
     use openssl::x509::X509;
+    use plist::Date;
     use std::time::{Duration, UNIX_EPOCH};
 
     let payload = plistx::dict_with(|d| {
-        d.insert("Name".into(), Value::from("XTool Development com.example.app"));
-        d.insert("UUID".into(), Value::from("11111111-2222-3333-4444-555555555555"));
-        d.insert("TeamIdentifier".into(), Value::Array(vec![Value::from("TEAMID1234")]));
+        d.insert(
+            "Name".into(),
+            Value::from("XTool Development com.example.app"),
+        );
+        d.insert(
+            "UUID".into(),
+            Value::from("11111111-2222-3333-4444-555555555555"),
+        );
+        d.insert(
+            "TeamIdentifier".into(),
+            Value::Array(vec![Value::from("TEAMID1234")]),
+        );
         d.insert("AppIdentifierPrefix".into(), Value::from("TEAMID1234."));
-        d.insert("ProvisionedDevices".into(), Value::Array(vec![Value::from(UDID)]));
+        d.insert(
+            "ProvisionedDevices".into(),
+            Value::Array(vec![Value::from(UDID)]),
+        );
         d.insert(
             "DeveloperCertificates".into(),
             Value::Array(vec![Value::Data(cert_der.to_vec())]),
@@ -1195,7 +1272,10 @@ fn signing_a_bundle_signs_nested_code_under_the_right_identifier() {
         selection.profile.der()
     );
     let entitlements = std::fs::read_to_string(app.join("Hello.entitlements")).unwrap();
-    assert!(entitlements.contains("TEAMID1234.com.example.app"), "{entitlements}");
+    assert!(
+        entitlements.contains("TEAMID1234.com.example.app"),
+        "{entitlements}"
+    );
 
     let binaries = [
         app.join("Hello"),
@@ -1250,20 +1330,46 @@ fn an_app_extension_becomes_a_plug_in_under_the_app_id() {
         resources: None,
         entitlements_path: Some(entitlements.to_string_lossy().into_owned()),
     };
-    let appex =
-        pack::assemble_extension(&root.join("ext"), "com.example.Hello", &extension, &binary, "17.0", "7")
-            .unwrap();
-    assert_eq!(appex.bundle_id, "com.example.Hello.Editor", "an extension id sits under the app's");
+    let appex = pack::assemble_extension(
+        &root.join("ext"),
+        "com.example.Hello",
+        &extension,
+        &binary,
+        "17.0",
+        "7",
+    )
+    .unwrap();
+    assert_eq!(
+        appex.bundle_id, "com.example.Hello.Editor",
+        "an extension id sits under the app's"
+    );
 
     let plist = plist::Value::from_file(appex.dir.join("Info.plist")).unwrap();
     let d = plist.as_dictionary().unwrap();
-    assert_eq!(d.str("CFBundleIdentifier"), Some("com.example.Hello.Editor"));
-    assert_eq!(d.str("CFBundleExecutable"), Some("EditorProcess"), "the project's own executable name is kept");
-    assert_eq!(d.str("CFBundleDisplayName"), Some("Editor"), "keys the project set survive");
+    assert_eq!(
+        d.str("CFBundleIdentifier"),
+        Some("com.example.Hello.Editor")
+    );
+    assert_eq!(
+        d.str("CFBundleExecutable"),
+        Some("EditorProcess"),
+        "the project's own executable name is kept"
+    );
+    assert_eq!(
+        d.str("CFBundleDisplayName"),
+        Some("Editor"),
+        "keys the project set survive"
+    );
     assert_eq!(d.str("DTPlatformName"), Some("iphoneos"));
     assert_eq!(d.str("CFBundleVersion"), Some("7"));
-    assert_eq!(d.get("LSRequiresIPhoneOS").and_then(|v| v.as_boolean()), Some(true));
-    assert!(appex.dir.join("EditorProcess").is_file(), "the binary is named as Info.plist says");
+    assert_eq!(
+        d.get("LSRequiresIPhoneOS").and_then(|v| v.as_boolean()),
+        Some(true)
+    );
+    assert!(
+        appex.dir.join("EditorProcess").is_file(),
+        "the binary is named as Info.plist says"
+    );
     assert!(
         appex.dir.join("EditorProcess.entitlements").is_file(),
         "signing reads the entitlements from the bundle"
@@ -1315,7 +1421,11 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
     let profile = Mobileprovision::from_der(&test_profile(certificate.der(), &key_pem)).unwrap();
     let selection = sign::Selection {
         profile,
-        identity: sign::Identity { team_id: "TEAMID1234".to_owned(), certificate, key_pem },
+        identity: sign::Identity {
+            team_id: "TEAMID1234".to_owned(),
+            certificate,
+            key_pem,
+        },
     };
     sign::sign_app(&app, &selection, true).unwrap();
 
@@ -1334,13 +1444,19 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
     );
 
     let xml = String::from_utf8(on_disk).unwrap();
-    assert!(xml.contains("keychain-access-groups"), "the file's grants survive: {xml}");
+    assert!(
+        xml.contains("keychain-access-groups"),
+        "the file's grants survive: {xml}"
+    );
     assert!(
         xml.contains("<string>TEAMID1234.com.example.Hello</string>"),
         "the App ID is retargeted to the team: {xml}"
     );
     let mut cursor = std::io::Cursor::new(xml.as_bytes());
-    let dict = plist::Value::from_reader(&mut cursor).unwrap().into_dictionary().unwrap();
+    let dict = plist::Value::from_reader(&mut cursor)
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
     assert_eq!(
         dict.get("get-task-allow").and_then(|v| v.as_boolean()),
         Some(true),
@@ -1352,22 +1468,43 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
 
 #[test]
 fn bundle_ids_are_rewritten_under_the_account_prefix() {
-    assert_eq!(provision::sanitize("com.example.Hello"), "com.example.Hello");
+    assert_eq!(
+        provision::sanitize("com.example.Hello"),
+        "com.example.Hello"
+    );
     // An id xtool issued itself loses its account component, so re-provisioning
     // is stable and picks up the current account's uuid.
-    assert_eq!(provision::sanitize("XTL-ABCD1234.com.example.Hello"), "com.example.Hello");
-    assert_eq!(provision::identifier("com.example.Hello", "abcd-5678"), "XTL-ABCD.com.example.Hello");
-    assert_eq!(provision::app_name("com.example.Hello"), "XTool com example Hello");
+    assert_eq!(
+        provision::sanitize("XTL-ABCD1234.com.example.Hello"),
+        "com.example.Hello"
+    );
+    assert_eq!(
+        provision::identifier("com.example.Hello", "abcd-5678"),
+        "XTL-ABCD.com.example.Hello"
+    );
+    assert_eq!(
+        provision::app_name("com.example.Hello"),
+        "XTool com example Hello"
+    );
     assert_eq!(provision::group_name("shared"), "XTool group shared");
 }
 
 #[test]
 fn provisioning_timestamps_parse_without_a_date_crate() {
     assert_eq!(provision::parse_epoch("1970-01-01T00:00:00.000Z"), Some(0));
-    assert_eq!(provision::parse_epoch("2000-01-01T00:00:00.000Z"), Some(946_684_800));
-    assert_eq!(provision::parse_epoch("2026-11-05T12:22:10Z"), Some(1_793_881_330));
+    assert_eq!(
+        provision::parse_epoch("2000-01-01T00:00:00.000Z"),
+        Some(946_684_800)
+    );
+    assert_eq!(
+        provision::parse_epoch("2026-11-05T12:22:10Z"),
+        Some(1_793_881_330)
+    );
     // A leap day, the trickiest date in the range
-    assert_eq!(provision::parse_epoch("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+    assert_eq!(
+        provision::parse_epoch("2024-02-29T00:00:00Z"),
+        Some(1_709_164_800)
+    );
     assert_eq!(provision::parse_epoch("nope"), None);
 }
 

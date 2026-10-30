@@ -36,7 +36,11 @@ pub enum Error {
 
     /// Apple returned a structured error for a request.
     #[error("HTTP {status} from {url}: {body}")]
-    Api { status: u16, url: String, body: String },
+    Api {
+        status: u16,
+        url: String,
+        body: String,
+    },
 
     /// Grand Slam (Apple ID) rejected an operation.
     #[error("auth error {code}: {message}")]

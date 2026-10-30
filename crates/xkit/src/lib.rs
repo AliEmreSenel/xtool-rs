@@ -4,6 +4,7 @@
 //! - [`model`]: certificates, keypairs, provisioning profiles, entitlements
 //! - [`pack`]: `xtool.yml` schema, Info.plist generation, `.app` assembly, `.ipa` writing
 //! - [`toolchain`]: locating the Swift toolchain and driving cross-compiled builds
+//! - [`sdk`]: building the Darwin Swift SDK (toolset, macros, Xcode layout) from Xcode
 //! - [`macho`]: Mach-O parsing and Apple code signatures
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`lsp`]: the build-server configuration editors read
@@ -20,8 +21,9 @@ pub mod mobdev;
 pub mod model;
 pub mod pack;
 pub mod paths;
-pub mod provision;
 pub mod plistx;
+pub mod provision;
+pub mod sdk;
 pub mod sign;
 pub mod toolchain;
 

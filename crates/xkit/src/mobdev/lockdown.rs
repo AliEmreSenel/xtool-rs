@@ -15,7 +15,7 @@ use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
 use super::pairing::{self, PairRecord};
-use super::{usbmux, LABEL, LOCKDOWN_PORT, Stream};
+use super::{usbmux, Stream, LABEL, LOCKDOWN_PORT};
 
 /// An open connection to a device's lockdownd.
 pub struct Lockdown {
@@ -157,12 +157,10 @@ impl Lockdown {
         self.send(&Value::Dictionary(request))?;
         let reply = self.recv()?;
         let reply = self.stream.check_result(reply)?;
-        let port = reply
-            .int("Port")
-            .ok_or_else(|| Error::Device {
-                name: "NoPort".into(),
-                description: format!("{name} reported no port"),
-            })?;
+        let port = reply.int("Port").ok_or_else(|| Error::Device {
+            name: "NoPort".into(),
+            description: format!("{name} reported no port"),
+        })?;
         let socket = usbmux::tunnel(self.device, u16::try_from(port).unwrap_or(0))?;
         let stream = Stream::plain(socket)?;
         if reply.boolean("EnableServiceSSL").unwrap_or(false) {
@@ -272,7 +270,10 @@ impl Lockdown {
         });
         self.send(&request)?;
         let reply = self.recv()?;
-        let reply = self.stream.check_result(reply).map_err(|e| trust_error(&e))?;
+        let reply = self
+            .stream
+            .check_result(reply)
+            .map_err(|e| trust_error(&e))?;
         record.with_pair_response(&reply);
         if let Ok(Value::String(address)) = self.value(None, "WiFiMACAddress") {
             record.with_wifi_address(&address);
@@ -300,7 +301,10 @@ impl Lockdown {
         });
         self.send(&request)?;
         let reply = self.recv()?;
-        let reply = self.stream.check_result(reply).map_err(|e| trust_error(&e))?;
+        let reply = self
+            .stream
+            .check_result(reply)
+            .map_err(|e| trust_error(&e))?;
         let session = reply
             .str("SessionID")
             .ok_or_else(|| Error::msg("lockdownd sent no SessionID"))?

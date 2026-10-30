@@ -15,9 +15,7 @@ use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
 use super::lockdown::Lockdown;
-use super::{
-    Stream, SVC_AFC, SVC_HOUSE_ARREST, SVC_IMAGE_MOUNTER, SVC_INSTALLATION, SVC_MISAGENT,
-};
+use super::{Stream, SVC_AFC, SVC_HOUSE_ARREST, SVC_IMAGE_MOUNTER, SVC_INSTALLATION, SVC_MISAGENT};
 
 /// AFC's packet magic.
 const AFC_MAGIC: &[u8; 8] = b"CFA6LPAA";
@@ -101,7 +99,10 @@ impl Afc {
                 if code == 0 {
                     Ok(Vec::new())
                 } else {
-                    Err(Error::msg(format!("AFC error {code} ({}); op {op:#x}", afc_error(code))))
+                    Err(Error::msg(format!(
+                        "AFC error {code} ({}); op {op:#x}",
+                        afc_error(code)
+                    )))
                 }
             }
             afc_op::STATUS => Ok(Vec::new()),
@@ -139,7 +140,8 @@ impl Afc {
     }
 
     pub fn remove(&mut self, path: &str) -> Result<()> {
-        self.payload(afc_op::REMOVE_PATH, path_bytes(path)).map(|_| ())
+        self.payload(afc_op::REMOVE_PATH, path_bytes(path))
+            .map(|_| ())
     }
 
     pub fn remove_all(&mut self, path: &str) -> Result<()> {
@@ -217,9 +219,7 @@ impl Afc {
                 }
             }
             afc_op::DATA => Ok(()),
-            other => Err(Error::msg(format!(
-                "AFC write answered with op {other:#x}"
-            ))),
+            other => Err(Error::msg(format!("AFC write answered with op {other:#x}"))),
         }
     }
 
@@ -235,7 +235,8 @@ impl Afc {
     }
 
     fn close(&mut self, handle: u64) -> Result<()> {
-        self.payload(afc_op::FILE_CLOSE, &handle.to_le_bytes()).map(|_| ())
+        self.payload(afc_op::FILE_CLOSE, &handle.to_le_bytes())
+            .map(|_| ())
     }
 }
 
@@ -463,7 +464,8 @@ impl ImageMounter {
     }
 
     fn command(&mut self, command: &Dictionary) -> Result<Dictionary> {
-        self.stream.send_plist(&Value::Dictionary(command.clone()))?;
+        self.stream
+            .send_plist(&Value::Dictionary(command.clone()))?;
         let reply = self.stream.recv_plist()?;
         self.stream.check_result(reply)
     }
@@ -479,12 +481,13 @@ impl ImageMounter {
 
     /// Upload an image. `signature` is the device's own signature file.
     pub fn upload(&mut self, image_type: &str, signature: &[u8], image: &[u8]) -> Result<()> {
-        self.stream.send_plist(&Value::Dictionary(plistx::dict_of(|d| {
-            d.insert("Command".into(), Value::from("ReceiveBytes"));
-            d.insert("ImageSignature".into(), Value::Data(signature.to_vec()));
-            d.insert("ImageSize".into(), Value::from(image.len() as i64));
-            d.insert("ImageType".into(), Value::from(image_type));
-        })))?;
+        self.stream
+            .send_plist(&Value::Dictionary(plistx::dict_of(|d| {
+                d.insert("Command".into(), Value::from("ReceiveBytes"));
+                d.insert("ImageSignature".into(), Value::Data(signature.to_vec()));
+                d.insert("ImageSize".into(), Value::from(image.len() as i64));
+                d.insert("ImageType".into(), Value::from(image_type));
+            })))?;
         let ack = self.stream.recv_plist()?;
         let ack = self.stream.check_result(ack)?;
         if ack.str("Status").unwrap_or("") != "ReceiveBytesAck" {
@@ -534,7 +537,11 @@ impl ImageMounter {
             return Ok(MountOutcome::AlreadyMounted);
         }
         self.upload(DDI_TYPE, signature, image)?;
-        self.mount("/System/Library/Developer/DeveloperDiskImage.dmg", signature, DDI_TYPE)?;
+        self.mount(
+            "/System/Library/Developer/DeveloperDiskImage.dmg",
+            signature,
+            DDI_TYPE,
+        )?;
         Ok(MountOutcome::Mounted)
     }
 
@@ -580,7 +587,8 @@ impl MisAgent {
     }
 
     fn command(&mut self, command: &Dictionary) -> Result<Dictionary> {
-        self.stream.send_plist(&Value::Dictionary(command.clone()))?;
+        self.stream
+            .send_plist(&Value::Dictionary(command.clone()))?;
         let reply = self.stream.recv_plist()?;
         self.stream.check_result(reply)
     }
@@ -623,7 +631,9 @@ impl MisAgent {
 fn status_ok(reply: &Dictionary) -> Result<()> {
     match reply.int("Status").unwrap_or(-1) {
         0 => Ok(()),
-        code => Err(Error::msg(format!("misagent rejected the request (status {code})"))),
+        code => Err(Error::msg(format!(
+            "misagent rejected the request (status {code})"
+        ))),
     }
 }
 
@@ -700,13 +710,19 @@ impl DebugServer {
     pub fn set_argv(&mut self, argv: &[String]) -> Result<()> {
         let mut packet = String::from("A");
         for (idx, arg) in argv.iter().enumerate() {
-            let hex = arg.as_bytes().iter().map(|b| format!("{b:02X}")).collect::<String>();
+            let hex = arg
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>();
             packet.push_str(&format!(",{},{},", arg.len() * 2, idx));
             packet.push_str(&hex);
         }
         let reply = self.command(&packet)?;
         if reply != "OK" {
-            return Err(Error::msg(format!("debugserver rejected the launch arguments: {reply}")));
+            return Err(Error::msg(format!(
+                "debugserver rejected the launch arguments: {reply}"
+            )));
         }
         Ok(())
     }
@@ -740,11 +756,7 @@ impl DebugServer {
 
     /// Launch `bundle_id`'s executable: look it up, then run it under
     /// debugserver and detach.
-    pub fn launch_app(
-        client: &mut Lockdown,
-        bundle_id: &str,
-        args: &[String],
-    ) -> Result<()> {
+    pub fn launch_app(client: &mut Lockdown, bundle_id: &str, args: &[String]) -> Result<()> {
         let mut inst = InstallationProxy::start(client)?;
         let path = inst.app_path(bundle_id)?;
         let executable = format!(
@@ -776,10 +788,11 @@ impl HouseArrest {
 
     /// `VendDocuments` for one app: the device hands back an AFC stream.
     pub fn vend_documents(&mut self, bundle_id: &str) -> Result<Afc> {
-        self.stream.send_plist(&Value::Dictionary(plistx::dict_of(|d| {
-            d.insert("Command".into(), Value::from("VendDocuments"));
-            d.insert("Identifier".into(), Value::from(bundle_id));
-        })))?;
+        self.stream
+            .send_plist(&Value::Dictionary(plistx::dict_of(|d| {
+                d.insert("Command".into(), Value::from("VendDocuments"));
+                d.insert("Identifier".into(), Value::from(bundle_id));
+            })))?;
         let reply = self.stream.recv_plist()?;
         self.stream.check_result(reply)?;
         // The same stream turns into AFC from here on.

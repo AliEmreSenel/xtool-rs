@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use base64::Engine as _;
-use openssl::cms::{CmsContentInfo, CMSOptions};
+use openssl::cms::{CMSOptions, CmsContentInfo};
 use openssl::hash::MessageDigest;
 use openssl::pkey::{PKey, Private};
 use openssl::x509::{X509NameBuilder, X509ReqBuilder};
@@ -300,7 +300,9 @@ impl Mobileprovision {
         match id.strip_suffix('*') {
             // "com.example.*" covers "com.example.app"; the dot is part of the
             // prefix, so "com.example.*" does not cover "com.examplefoo".
-            Some(prefix) => bundle_id.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()),
+            Some(prefix) => bundle_id
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty()),
             None => false,
         }
     }

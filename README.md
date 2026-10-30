@@ -26,14 +26,18 @@ which is written in Swift.
 | Mach-O code signing: SuperBlob, code directory, CMS, nested code | works |
 | Provisioning on sign: device, certificate, App ID, profile, `XTL-` ids | works |
 | App extensions: built, packed into `PlugIns/`, signed under their own ids | works |
+| Darwin SDK builder: toolset, macros, filtered Xcode tree, artifact bundle | works |
 
 ## Requirements
 
 - Linux. Built and tested on Arch Linux.
 - A Rust toolchain (workspace edition 2021, `rust-version = 1.85`).
-- A Swift toolchain with Swift SDK support (`swift --version`, `swift sdk list`,
-  `swift sdk install <archive>`) to compile iOS binaries. `xkit` shells out to
-  `swift`; it does not embed a compiler.
+- A Swift toolchain with Swift SDK support (`swift --version`, `swift sdk list`)
+  to compile iOS binaries. `xkit` shells out to `swift`; it does not embed a
+  compiler.
+- `tar`, used to unpack the toolset and macro-server archives that
+  `xtool sdk build` downloads (override the downloads with
+  `XTL_TOOLSET_TARBALL` / `XTL_OAM_TARBALL`).
 - `usbmuxd` running, listening on `/var/run/usbmuxd`, and your user in the
   group that may open the socket (usually `usbmux`).
 - Optional: an anisette provider for the legacy developer portal, at the URL in
@@ -57,8 +61,9 @@ target/release/xtool setup
 target/release/xtool auth login
 target/release/xtool auth login --key AuthKey_XXXXXXXXXX.p8 --issuer <issuer> --key-id <key-id>
 
-# Install an iOS Swift SDK
-target/release/xtool sdk install /path/to/arm64-apple-ios.xcarchive.tar.gz
+# Build and install the Darwin Swift SDK from an Xcode installer
+# (an unpacked Xcode.app works too, and --slim uses less disk space)
+target/release/xtool sdk install /path/to/Xcode_26.xip
 
 # New project, build, install, launch
 target/release/xtool new Hello
@@ -74,7 +79,8 @@ target/release/xtool launch com.example.Hello
 ```
 xtool setup                       check toolchain, SDK, usbmuxd, credentials
 xtool auth login|logout|status    Apple ID, or an App Store Connect API key
-xtool sdk install|remove|list|status   manage the iOS Swift SDK
+xtool sdk install|update|remove|build|status|list
+                                  build and manage the Darwin Swift SDK
 xtool new [name]                  create a SwiftPM iOS project
 xtool dev build|run|build-server  build (and package) / build+install / editor build server
 xtool devices [--usb|--network] [--no-wait]
@@ -127,6 +133,8 @@ touched, and `skipLSP: true` in `xtool.yml` turns this off.
 | `XTOOL_USBMUXD_SOCKET` | `/var/run/usbmuxd` | usbmuxd control socket |
 | `XTOOL_ANISETTE_URL` | `http://127.0.0.1:6969` | one-time-password provider |
 | `XTOOL_SWIFT` | `swift` on `PATH` | the Swift driver to run |
+| `XTL_TOOLSET_TARBALL` | unset | local toolset archive or directory, used instead of the download |
+| `XTL_OAM_TARBALL` | unset | local OpenAppleMacros archive or directory, used instead of the download |
 | `RUST_LOG` | `warn,xtool=info` | log filter |
 
 Pairing records are written in the format usbmuxd and libimobiledevice use, so
@@ -144,10 +152,11 @@ a device paired by `xtool` is usable by other tools and vice versa.
 - **Personalized developer disk images (iOS 17+)**. Only the classic
   `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
   request-based TSS personalised DDI flow is not.
-- **Building a Swift SDK from `Xcode.xip`.** Upstream's `sdk build`/`sdk update`
-  unpack an Xcode installer (a `pbzx`-compressed `xar`) and emit a Darwin
-  artifact bundle. `xtool sdk install` takes a prebuilt SDK archive, and
-  `sdk remove` unregisters it; extracting an installer is not implemented.
+- **Unpacking `Xcode.xip`.** `sdk build`/`sdk install`/`sdk update` assemble the
+  Darwin artifact bundle — toolset, macro server, the filtered Xcode developer
+  tree and the SDK metadata — from an **unpacked `Xcode.app`**. An `.xip` is
+  recognised and validated, and the `.xar` → `pbzx` → LZMA → cpio pipeline that
+  unpacks it is not implemented; extract the app from the installer first.
 - **`dev generate-xcode-project`.** Upstream can emit a `.xcodeproj` for the
   plan; the generated `.bsp` build server covers editor integration here.
 - No simulator support (upstream's simulator path is macOS-only). The syslog and
@@ -160,7 +169,7 @@ Upstream's groups take `list` as a default subcommand (`ds devices list`), and
 key mode when `--mode` is absent.
 
 Commands upstream has that this port does not, in one list: `dev
-generate-xcode-project`, `sdk build`, `sdk update`. Commands this port has that
+generate-xcode-project`. Commands this port has that
 upstream does not: `ddi status|mount|unmount`, `profile
 list|install|remove`, `unpair`, `ds register` — the device work upstream does
 internally during an install is exposed as commands here.
@@ -174,6 +183,7 @@ crates/xkit/   the library
   model.rs     certificates, keypairs, .mobileprovision
   pack.rs      xtool.yml, Info.plist, .app assembly, .ipa, builder package
   toolchain.rs Swift toolchain discovery and cross-compilation
+  sdk.rs       the Darwin Swift SDK: toolset, macros, Xcode layout, artifact bundle
   macho.rs     Mach-O images: load commands, code signatures
 
   lsp.rs       the build-server config editors read
@@ -199,9 +209,10 @@ The tests need no device, no network and no Apple account: they cover the
 SRP-6a handshake against a reference server built from the same primitives, JWT
 signing and verification, the lockdownd plist framing, the pairing certificate
 chain, `.app`/`.ipa` assembly, Mach-O signature detection, provisioning
-serial-number matching, and the project layout the build depends on — which
+serial-number matching, the project layout the build depends on — which
 product is the app, its deployment target, the generated builder package and the
-editor's build-server config.
+editor's build-server config — and a whole SDK build over a fake Xcode tree with
+the toolset and macro server served from local directories.
 
 ## Acknowledgements
 

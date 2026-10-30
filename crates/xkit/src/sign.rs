@@ -35,16 +35,30 @@ pub fn save_identity(team_id: &str, cert_pem: &str, key_pem: &str) -> Result<std
 
 /// Every identity stored under `$XTOOL_HOME/identities`.
 pub fn load_identities() -> Vec<Identity> {
-    let Ok(root) = paths::identities_dir() else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(&root) else { return Vec::new() };
+    let Ok(root) = paths::identities_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let cert_path = entry.path().join("cert.pem");
         let key_path = entry.path().join("key.pem");
-        let Ok(cert) = Certificate::from_path(&cert_path) else { continue };
-        let Ok(key_pem) = std::fs::read_to_string(&key_path) else { continue };
-        let Some(team_id) = cert.team_id().map(str::to_owned) else { continue };
-        out.push(Identity { team_id, certificate: cert, key_pem });
+        let Ok(cert) = Certificate::from_path(&cert_path) else {
+            continue;
+        };
+        let Ok(key_pem) = std::fs::read_to_string(&key_path) else {
+            continue;
+        };
+        let Some(team_id) = cert.team_id().map(str::to_owned) else {
+            continue;
+        };
+        out.push(Identity {
+            team_id,
+            certificate: cert,
+            key_pem,
+        });
     }
     out
 }
@@ -131,12 +145,20 @@ pub fn entitlements_for_bundle(
 
 /// Point the App ID and team at one bundle, and set `get-task-allow` to match
 /// the configuration. Shared by the profile-derived and file-based entitlements.
-fn retarget(mut entitlements: Dictionary, bundle_id: &str, team_id: &str, debug: bool) -> Dictionary {
+fn retarget(
+    mut entitlements: Dictionary,
+    bundle_id: &str,
+    team_id: &str,
+    debug: bool,
+) -> Dictionary {
     entitlements.insert(
         "application-identifier".to_owned(),
         Value::from(format!("{team_id}.{bundle_id}")),
     );
-    entitlements.insert("com.apple.developer.team-identifier".to_owned(), Value::from(team_id));
+    entitlements.insert(
+        "com.apple.developer.team-identifier".to_owned(),
+        Value::from(team_id),
+    );
     // Development signing has to let the debugger attach; distribution must not.
     entitlements.insert("get-task-allow".to_owned(), Value::from(debug));
     entitlements
@@ -146,7 +168,12 @@ fn retarget(mut entitlements: Dictionary, bundle_id: &str, team_id: &str, debug:
 /// inside it wins -- that is what the manifest's `entitlementsPath` becomes once
 /// assembly copies it in, and it carries the capability grants an app asks for,
 /// which a profile alone cannot know. Everything else falls back to the profile.
-fn bundle_entitlements(dir: &Path, recipe: &Recipe, bundle_id: &str, executable: &str) -> Result<Vec<u8>> {
+fn bundle_entitlements(
+    dir: &Path,
+    recipe: &Recipe,
+    bundle_id: &str,
+    executable: &str,
+) -> Result<Vec<u8>> {
     let path = dir.join(format!("{executable}.entitlements"));
     if path.is_file() {
         let value = plist::Value::from_file(&path)
@@ -174,8 +201,11 @@ pub fn sign_app(app_dir: &Path, selection: &Selection, debug: bool) -> Result<()
     };
     sign_bundle(app_dir, &recipe)?;
 
-    std::fs::write(app_dir.join("embedded.mobileprovision"), recipe.profile.der())
-        .map_err(|e| Error::msg(format!("cannot write embedded.mobileprovision: {e}")))?;
+    std::fs::write(
+        app_dir.join("embedded.mobileprovision"),
+        recipe.profile.der(),
+    )
+    .map_err(|e| Error::msg(format!("cannot write embedded.mobileprovision: {e}")))?;
     // The file records what the signature carries, so it is written from the
     // entitlements that were actually used, not recomputed from the profile.
     let name = executable_of(app_dir)?;
@@ -185,8 +215,14 @@ pub fn sign_app(app_dir: &Path, selection: &Selection, debug: bool) -> Result<()
 }
 
 /// Subdirectories that hold code, in the layout iOS expects.
-const CODE_DIRS: [&str; 6] =
-    ["PlugIns", "Extensions", "Watch", "XPCServices", "AppClips", "Frameworks"];
+const CODE_DIRS: [&str; 6] = [
+    "PlugIns",
+    "Extensions",
+    "Watch",
+    "XPCServices",
+    "AppClips",
+    "Frameworks",
+];
 /// Directory suffixes that are bundles with their own Info.plist.
 const BUNDLE_SUFFIXES: [&str; 4] = [".appex", ".app", ".appclip", ".xpc"];
 
@@ -214,17 +250,27 @@ impl Recipe<'_> {
             identity: Some((self.der, self.key_pem)),
             page_size: 0,
         };
-        macho::sign_file(path, &signing)
-            .map_err(|e| Error::msg(format!("cannot sign {identifier} ({}): {e}", path.display())))
+        macho::sign_file(path, &signing).map_err(|e| {
+            Error::msg(format!(
+                "cannot sign {identifier} ({}): {e}",
+                path.display()
+            ))
+        })
     }
 }
 
 /// The profile a bundle carries, when it parses; the caller's otherwise.
-fn bundle_profile<'a>(dir: &Path, fallback: &'a Mobileprovision) -> std::borrow::Cow<'a, Mobileprovision> {
+fn bundle_profile<'a>(
+    dir: &Path,
+    fallback: &'a Mobileprovision,
+) -> std::borrow::Cow<'a, Mobileprovision> {
     std::fs::read(dir.join("embedded.mobileprovision"))
         .ok()
         .and_then(|bytes| Mobileprovision::from_der(&bytes).ok())
-        .map_or(std::borrow::Cow::Borrowed(fallback), std::borrow::Cow::Owned)
+        .map_or(
+            std::borrow::Cow::Borrowed(fallback),
+            std::borrow::Cow::Owned,
+        )
 }
 
 fn sign_bundle(dir: &Path, recipe: &Recipe) -> Result<()> {
@@ -236,9 +282,16 @@ fn sign_bundle(dir: &Path, recipe: &Recipe) -> Result<()> {
 }
 
 /// Sign the code a bundle contains before the bundle's own binary is hashed.
-fn sign_nested(dir: &Path, bundle_id: &str, recipe: &Recipe, entitlements: Option<&[u8]>) -> Result<()> {
+fn sign_nested(
+    dir: &Path,
+    bundle_id: &str,
+    recipe: &Recipe,
+    entitlements: Option<&[u8]>,
+) -> Result<()> {
     for subdir in CODE_DIRS {
-        let Ok(entries) = std::fs::read_dir(dir.join(subdir)) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir.join(subdir)) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -255,8 +308,17 @@ fn sign_nested(dir: &Path, bundle_id: &str, recipe: &Recipe, entitlements: Optio
 }
 
 /// A framework is a bundle: sign what it nests, then its own executable.
-fn sign_framework(dir: &Path, container: &str, recipe: &Recipe, entitlements: Option<&[u8]>) -> Result<()> {
-    let stem = dir.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+fn sign_framework(
+    dir: &Path,
+    container: &str,
+    recipe: &Recipe,
+    entitlements: Option<&[u8]>,
+) -> Result<()> {
+    let stem = dir
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
     sign_nested(dir, container, recipe, entitlements)?;
     let identifier = framework_id(dir, container, &stem);
     let executable = executable_of(dir).unwrap_or_else(|_| stem.clone());
@@ -275,13 +337,27 @@ fn framework_id(dir: &Path, container: &str, stem: &str) -> String {
 /// A loose Mach-O in `Frameworks`: a dylib, a Swift runtime library. Xcode
 /// signs these as `<bundle-id>/Frameworks/<name>` with the container's
 /// entitlements, which is what a device expects.
-fn sign_dylib(path: &Path, container: &str, recipe: &Recipe, entitlements: Option<&[u8]>) -> Result<()> {
-    let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
+fn sign_dylib(
+    path: &Path,
+    container: &str,
+    recipe: &Recipe,
+    entitlements: Option<&[u8]>,
+) -> Result<()> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(());
+    };
     if !macho::is_macho(&bytes) {
         return Ok(()); // resources, plists, bundles of files
     }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    recipe.sign(path, &format!("{container}/Frameworks/{name}"), entitlements)
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    recipe.sign(
+        path,
+        &format!("{container}/Frameworks/{name}"),
+        entitlements,
+    )
 }
 
 /// True if `app_dir`'s Mach-O already carries a code signature load command.
@@ -290,7 +366,10 @@ pub fn is_signed(app_dir: &Path, executable: &str) -> Result<bool> {
     let bytes = std::fs::read(&path)
         .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
     check_signed(&bytes).ok_or_else(|| {
-        Error::msg(format!("{} is not a Mach-O binary (bad magic)", path.display()))
+        Error::msg(format!(
+            "{} is not a Mach-O binary (bad magic)",
+            path.display()
+        ))
     })
 }
 

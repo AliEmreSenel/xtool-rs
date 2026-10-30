@@ -102,10 +102,16 @@ impl AnisetteData {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(Error::Api { status: status.as_u16(), url, body });
+            return Err(Error::Api {
+                status: status.as_u16(),
+                url,
+                body,
+            });
         }
         let json: Json = response.json().await.map_err(|e| {
-            Error::msg(format!("anisette server at {base} returned a non-JSON response: {e}"))
+            Error::msg(format!(
+                "anisette server at {base} returned a non-JSON response: {e}"
+            ))
         })?;
 
         let field = |key: &str| -> Option<String> {
@@ -140,9 +146,8 @@ impl AnisetteData {
         let routing_info = required("X-Apple-I-MD-RINFO")?;
         // X-Apple-I-MD-LU is SHA-256 of the provisioning user's UUID; fall back
         // to our own device ID when the server keeps provisioning state locally.
-        let local_user_id = field("X-Apple-I-MD-LU").unwrap_or_else(|| {
-            hex_upper(&Sha256::digest(device.device_id.as_bytes()))
-        });
+        let local_user_id = field("X-Apple-I-MD-LU")
+            .unwrap_or_else(|| hex_upper(&Sha256::digest(device.device_id.as_bytes())));
 
         Ok(Self {
             locale: "en_US".to_owned(),

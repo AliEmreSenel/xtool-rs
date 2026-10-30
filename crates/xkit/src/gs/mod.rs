@@ -36,7 +36,8 @@ pub struct LoginData {
 impl LoginData {
     /// `X-Apple-Identity-Token` for 2FA requests.
     pub fn identity_token(&self) -> String {
-        base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", self.adsid, self.idms_token))
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", self.adsid, self.idms_token))
     }
 }
 
@@ -71,7 +72,10 @@ pub async fn login(
 
 enum LoginResult {
     Success(LoginData),
-    TwoFactor { login: LoginData, mode: Option<String> },
+    TwoFactor {
+        login: LoginData,
+        mode: Option<String>,
+    },
 }
 
 async fn authenticate(
@@ -92,15 +96,21 @@ async fn authenticate(
     });
     let init = client.operation("init", username, parameters).await?;
 
-    let protocol = init.str("sp").ok_or_else(|| Error::msg("init response has no `sp`"))?;
+    let protocol = init
+        .str("sp")
+        .ok_or_else(|| Error::msg("init response has no `sp`"))?;
     srp.add_str("|");
     srp.add_str(protocol);
 
-    let salt = init.data("s").ok_or_else(|| Error::msg("init response has no `s`"))?;
+    let salt = init
+        .data("s")
+        .ok_or_else(|| Error::msg("init response has no `s`"))?;
     let iterations = init
         .int("i")
         .ok_or_else(|| Error::msg("init response has no `i`"))? as u32;
-    let server_public = init.data("B").ok_or_else(|| Error::msg("init response has no `B`"))?;
+    let server_public = init
+        .data("B")
+        .ok_or_else(|| Error::msg("init response has no `B`"))?;
 
     let m1 = srp.process_challenge(
         username,
@@ -120,9 +130,15 @@ async fn authenticate(
     });
     let complete = client.operation("complete", username, parameters).await?;
 
-    let m2 = complete.data("M2").ok_or_else(|| Error::msg("complete response has no `M2`"))?;
-    let spd = complete.data("spd").ok_or_else(|| Error::msg("complete response has no `spd`"))?;
-    let np = complete.data("np").ok_or_else(|| Error::msg("complete response has no `np`"))?;
+    let m2 = complete
+        .data("M2")
+        .ok_or_else(|| Error::msg("complete response has no `M2`"))?;
+    let spd = complete
+        .data("spd")
+        .ok_or_else(|| Error::msg("complete response has no `spd`"))?;
+    let np = complete
+        .data("np")
+        .ok_or_else(|| Error::msg("complete response has no `np`"))?;
 
     srp.add_str("|");
     srp.add_data(spd);
@@ -133,26 +149,42 @@ async fn authenticate(
     srp.add_str("|");
 
     if !srp.verify_hamk(m2) {
-        return Err(Error::msg("the server's session proof did not match (check your password)"));
+        return Err(Error::msg(
+            "the server's session proof did not match (check your password)",
+        ));
     }
     if !srp.verify_neg_proto(np)? {
-        return Err(Error::msg("the login response failed its integrity check; refusing to continue"));
+        return Err(Error::msg(
+            "the login response failed its integrity check; refusing to continue",
+        ));
     }
 
     let plaintext = srp.decrypt_cbc(spd)?;
     let dict = plistx::expect_dict(plistx::decode(&plaintext)?)?;
     let login = LoginData {
-        adsid: dict.str("adsid").ok_or_else(|| Error::msg("`spd` has no adsid"))?.to_owned(),
+        adsid: dict
+            .str("adsid")
+            .ok_or_else(|| Error::msg("`spd` has no adsid"))?
+            .to_owned(),
         idms_token: dict
             .str("GsIdmsToken")
             .ok_or_else(|| Error::msg("`spd` has no GsIdmsToken"))?
             .to_owned(),
-        sk: dict.data("sk").ok_or_else(|| Error::msg("`spd` has no sk"))?.to_vec(),
-        cookie: dict.data("c").ok_or_else(|| Error::msg("`spd` has no cookie"))?.to_vec(),
+        sk: dict
+            .data("sk")
+            .ok_or_else(|| Error::msg("`spd` has no sk"))?
+            .to_vec(),
+        cookie: dict
+            .data("c")
+            .ok_or_else(|| Error::msg("`spd` has no cookie"))?
+            .to_vec(),
     };
 
     if dict.int("status-code").unwrap_or_default() == 409 {
-        return Ok(LoginResult::TwoFactor { login, mode: dict.str("url").map(str::to_owned) });
+        return Ok(LoginResult::TwoFactor {
+            login,
+            mode: dict.str("url").map(str::to_owned),
+        });
     }
     Ok(LoginResult::Success(login))
 }

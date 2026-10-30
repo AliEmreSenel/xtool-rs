@@ -59,8 +59,14 @@ pub struct AscProfile {
 }
 
 enum Mode {
-    Key { signer: JwtSigner },
-    Session { token: String, adsid: String, device: DeviceInfo },
+    Key {
+        signer: JwtSigner,
+    },
+    Session {
+        token: String,
+        adsid: String,
+        device: DeviceInfo,
+    },
 }
 
 pub struct AscClient {
@@ -71,16 +77,28 @@ pub struct AscClient {
 impl AscClient {
     pub fn from_token(token: &AuthToken) -> Result<Self> {
         let mode = match token {
-            AuthToken::Key { key_id, issuer_id, private_key_pem, .. } => Mode::Key {
+            AuthToken::Key {
+                key_id,
+                issuer_id,
+                private_key_pem,
+                ..
+            } => Mode::Key {
                 signer: JwtSigner::from_pem(private_key_pem, key_id, issuer_id)?,
             },
-            AuthToken::XcodeSession { token: session, adsid, .. } => Mode::Session {
+            AuthToken::XcodeSession {
+                token: session,
+                adsid,
+                ..
+            } => Mode::Session {
                 token: session.clone(),
                 adsid: adsid.clone(),
                 device: DeviceInfo::load()?,
             },
         };
-        Ok(Self { http: reqwest::Client::new(), mode })
+        Ok(Self {
+            http: reqwest::Client::new(),
+            mode,
+        })
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -93,7 +111,11 @@ impl AscClient {
                 "Authorization".to_owned(),
                 format!("Bearer {}", signer.token(AUDIENCE, DEFAULT_TTL)?),
             )]),
-            Mode::Session { token, adsid, device } => {
+            Mode::Session {
+                token,
+                adsid,
+                device,
+            } => {
                 let mut headers = vec![
                     ("X-Apple-GS-Token".to_owned(), token.clone()),
                     ("X-Apple-I-Identity-Id".to_owned(), adsid.clone()),
@@ -138,11 +160,17 @@ impl AscClient {
     ) -> Result<Json> {
         let url = format!("{}{}", self.base(), path);
         let query_string = serde_json::to_string(&query)
-            .map(|_| url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(query.iter().map(|(k, v)| (*k, *v)))
-                .finish())
+            .map(|_| {
+                url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(query.iter().map(|(k, v)| (*k, *v)))
+                    .finish()
+            })
             .unwrap_or_default();
-        let full = if query_string.is_empty() { url.clone() } else { format!("{url}?{query_string}") };
+        let full = if query_string.is_empty() {
+            url.clone()
+        } else {
+            format!("{url}?{query_string}")
+        };
         let mut builder = self.http.request(
             reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|e| Error::msg(format!("invalid HTTP method: {e}")))?,
@@ -158,10 +186,15 @@ impl AscClient {
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
-            return Err(Error::Api { status: status.as_u16(), url, body: text });
+            return Err(Error::Api {
+                status: status.as_u16(),
+                url,
+                body: text,
+            });
         }
-        let value: Json = serde_json::from_str(&text)
-            .map_err(|e| Error::msg(format!("developer services returned non-JSON: {e}\n{text}")))?;
+        let value: Json = serde_json::from_str(&text).map_err(|e| {
+            Error::msg(format!("developer services returned non-JSON: {e}\n{text}"))
+        })?;
         if let Some(errors) = value.get("errors").and_then(Json::as_array) {
             let first = errors
                 .first()
@@ -188,7 +221,11 @@ impl AscClient {
                     let status = response.status();
                     let text = response.text().await?;
                     if !status.is_success() {
-                        return Err(Error::Api { status: status.as_u16(), url, body: text });
+                        return Err(Error::Api {
+                            status: status.as_u16(),
+                            url,
+                            body: text,
+                        });
                     }
                     serde_json::from_str(&text)?
                 }
@@ -234,20 +271,25 @@ impl AscClient {
                 }
             }
         });
-        let value = self.request("POST", "/v1/certificates", &[], Some(body)).await?;
+        let value = self
+            .request("POST", "/v1/certificates", &[], Some(body))
+            .await?;
         Ok(certificate_of(value.get("data").unwrap_or(&Json::Null)))
     }
 
     pub async fn revoke_certificate(&self, id: &str) -> Result<()> {
         self.reject_write("revoke a certificate")?;
-        self.request("DELETE", &format!("/v1/certificates/{id}"), &[], None).await?;
+        self.request("DELETE", &format!("/v1/certificates/{id}"), &[], None)
+            .await?;
         Ok(())
     }
 
     // ---- devices ----
 
     pub async fn devices(&self) -> Result<Vec<AscDevice>> {
-        let items = self.paginate("/v1/devices", &[("filter[platform]", "IOS")]).await?;
+        let items = self
+            .paginate("/v1/devices", &[("filter[platform]", "IOS")])
+            .await?;
         Ok(items.iter().map(device_of).collect())
     }
 
@@ -266,7 +308,9 @@ impl AscClient {
     // ---- bundle identifiers ----
 
     pub async fn bundle_ids(&self) -> Result<Vec<AscBundleId>> {
-        let items = self.paginate("/v1/bundleIds", &[("filter[platform]", "IOS")]).await?;
+        let items = self
+            .paginate("/v1/bundleIds", &[("filter[platform]", "IOS")])
+            .await?;
         Ok(items.iter().map(bundle_id_of).collect())
     }
 
@@ -284,7 +328,9 @@ impl AscClient {
                 }
             }
         });
-        let value = self.request("POST", "/v1/bundleIds", &[], Some(body)).await?;
+        let value = self
+            .request("POST", "/v1/bundleIds", &[], Some(body))
+            .await?;
         Ok(bundle_id_of(value.get("data").unwrap_or(&Json::Null)))
     }
 
@@ -294,7 +340,10 @@ impl AscClient {
         let items = self
             .paginate(
                 "/v1/profiles",
-                &[("filter[profileType]", "IOS_APP_DEVELOPMENT"), ("include", "bundleId")],
+                &[
+                    ("filter[profileType]", "IOS_APP_DEVELOPMENT"),
+                    ("include", "bundleId"),
+                ],
             )
             .await?;
         let mut out = Vec::new();
@@ -315,7 +364,9 @@ impl AscClient {
 
     /// Download a profile's `.mobileprovision` bytes.
     pub async fn profile(&self, id: &str) -> Result<Mobileprovision> {
-        let value = self.request("GET", &format!("/v1/profiles/{id}"), &[], None).await?;
+        let value = self
+            .request("GET", &format!("/v1/profiles/{id}"), &[], None)
+            .await?;
         let der = profile_der(&value)?;
         Mobileprovision::from_der(&der)
     }
@@ -324,7 +375,8 @@ impl AscClient {
     /// small quota, so provisioning deletes the one it is superseding.
     pub async fn delete_profile(&self, id: &str) -> Result<()> {
         self.reject_write("delete a provisioning profile")?;
-        self.request("DELETE", &format!("/v1/profiles/{id}"), &[], None).await?;
+        self.request("DELETE", &format!("/v1/profiles/{id}"), &[], None)
+            .await?;
         Ok(())
     }
 
@@ -359,7 +411,9 @@ impl AscClient {
                 }
             }
         });
-        let value = self.request("POST", "/v1/profiles", &[], Some(body)).await?;
+        let value = self
+            .request("POST", "/v1/profiles", &[], Some(body))
+            .await?;
         let mut profile = profile_of(value.get("data").unwrap_or(&Json::Null));
         profile.der = profile_der(&value).ok();
         Ok(profile)
@@ -375,7 +429,10 @@ fn string(item: &Json, key: &str) -> String {
 }
 
 fn id(item: &Json) -> String {
-    item.get("id").and_then(Json::as_str).unwrap_or_default().to_owned()
+    item.get("id")
+        .and_then(Json::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn der_field(item: &Json, key: &str) -> Option<Vec<u8>> {

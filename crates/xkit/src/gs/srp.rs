@@ -191,7 +191,15 @@ impl SrpClient {
         let n_hash = h(&serialize(&n));
         let xor_hash: Vec<u8> = g_hash.iter().zip(&n_hash).map(|(x, y)| x ^ y).collect();
         let hi = h(username.as_bytes());
-        let m = h(&[xor_hash, hi, salt.to_vec(), a_data.clone(), raw_b.to_vec(), client_key.clone()].concat());
+        let m = h(&[
+            xor_hash,
+            hi,
+            salt.to_vec(),
+            a_data.clone(),
+            raw_b.to_vec(),
+            client_key.clone(),
+        ]
+        .concat());
         self.hamk = Some(h(&[a_data, m.clone(), client_key].concat()));
         Ok(m)
     }

@@ -80,14 +80,18 @@ pub struct Signing<'a> {
 
 impl Signing<'_> {
     fn page_size(&self) -> u32 {
-        if self.page_size == 0 { DEFAULT_PAGE_SIZE } else { self.page_size }
+        if self.page_size == 0 {
+            DEFAULT_PAGE_SIZE
+        } else {
+            self.page_size
+        }
     }
 }
 
 /// Sign the Mach-O at `path` in place.
 pub fn sign_file(path: &Path, signing: &Signing) -> Result<()> {
-    let mut bytes =
-        std::fs::read(path).map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+    let mut bytes = std::fs::read(path)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
     sign_bytes(&mut bytes, signing)?;
     std::fs::write(path, &bytes)
         .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
@@ -99,7 +103,10 @@ pub fn sign_bytes(bytes: &mut Vec<u8>, signing: &Signing) -> Result<()> {
     let image = MachO::parse(bytes)?;
     // The hash covers the file up to where the old signature started, so drop
     // it first and reuse the space.
-    let limit = image.signature_range(bytes).map(|(off, _)| off).unwrap_or(bytes.len());
+    let limit = image
+        .signature_range(bytes)
+        .map(|(off, _)| off)
+        .unwrap_or(bytes.len());
     bytes.truncate(limit);
     // Adding a load command moves file content, so it has to happen before the
     // signed bytes are final.
@@ -129,7 +136,9 @@ pub fn is_macho(bytes: &[u8]) -> bool {
 /// True when the image carries a code signature; `None` when it is not a Mach-O.
 pub fn check_signed(bytes: &[u8]) -> Option<bool> {
     if u32le(bytes, 0)? == MH_MAGIC_64 {
-        return MachO::parse(bytes).ok().map(|image| image.signature_range(bytes).is_some());
+        return MachO::parse(bytes)
+            .ok()
+            .map(|image| image.signature_range(bytes).is_some());
     }
     check_other_arch(bytes)
 }
@@ -159,7 +168,11 @@ fn check_other_arch(bytes: &[u8]) -> Option<bool> {
         // offsets, 32 for the (…bf) variant.
         0xcafe_babe | 0xbeba_feca | 0xcafe_babf | 0xbfeb_afec => {
             let nfat = u32be(bytes, 4)? as usize;
-            let stride = if magic == 0xcafe_babf || magic == 0xbfeb_afec { 32 } else { 20 };
+            let stride = if magic == 0xcafe_babf || magic == 0xbfeb_afec {
+                32
+            } else {
+                20
+            };
             let off = u32be(bytes, 8 + nfat.checked_mul(stride)? + 4)? as usize;
             check_signed(bytes.get(off..)?)
         }
@@ -221,7 +234,11 @@ pub fn code_directory(blob: &[u8]) -> Option<CodeDirectory<'_>> {
     let hash_size = *blob.get(36)? as usize;
     let hash_type = *blob.get(37)?;
     let page_size = *blob.get(39)?;
-    let team_offset = if version >= 0x20200 { u32be(blob, 48)? } else { 0 };
+    let team_offset = if version >= 0x20200 {
+        u32be(blob, 48)?
+    } else {
+        0
+    };
     if version >= 0x20300 {
         code_limit = u64be(blob, 56).unwrap_or(code_limit);
     }
@@ -266,7 +283,12 @@ impl MachO {
         }
         let ncmds = u32le(bytes, 16).ok_or_else(bad)? as usize;
         let sizeofcmds = u32le(bytes, 20).ok_or_else(bad)? as usize;
-        let mut image = MachO { ncmds, sizeofcmds, signature_cmd: None, linkedit_cmd: None };
+        let mut image = MachO {
+            ncmds,
+            sizeofcmds,
+            signature_cmd: None,
+            linkedit_cmd: None,
+        };
         let mut off = HEADER;
         for _ in 0..ncmds {
             let cmd = u32le(bytes, off).ok_or_else(bad)?;
@@ -276,9 +298,7 @@ impl MachO {
             }
             match cmd {
                 LC_CODE_SIGNATURE => image.signature_cmd = Some(off),
-                LC_SEGMENT_64
-                    if segment_name(bytes, off).as_deref() == Some("__LINKEDIT") =>
-                {
+                LC_SEGMENT_64 if segment_name(bytes, off).as_deref() == Some("__LINKEDIT") => {
                     image.linkedit_cmd = Some(off);
                 }
                 _ => {}
@@ -307,7 +327,9 @@ impl MachO {
         }
         let at = HEADER + self.sizeofcmds;
         if at > bytes.len() {
-            return Err(Error::msg("Mach-O load commands run past the end of the file"));
+            return Err(Error::msg(
+                "Mach-O load commands run past the end of the file",
+            ));
         }
         bytes.splice(at..at, std::iter::repeat_n(0, SIGNATURE_CMD_SIZE));
         put_u32(bytes, 16, (self.ncmds + 1) as u32);
@@ -422,7 +444,10 @@ fn build_signature(code: &[u8], signing: &Signing) -> Result<Vec<u8>> {
         code_directory_blob(code, signing, HashAlg::Sha1, entitlements.as_deref()),
     ));
     if let Some((der, key_pem)) = signing.identity {
-        parts.push((SLOT_CMS, blob(CSMAGIC_BLOBWRAPPER, &cms(&directory, der, key_pem)?)));
+        parts.push((
+            SLOT_CMS,
+            blob(CSMAGIC_BLOBWRAPPER, &cms(&directory, der, key_pem)?),
+        ));
     }
     Ok(super_blob(&parts))
 }
@@ -438,8 +463,7 @@ fn code_directory_blob(
     let ident_offset = align(CD_HEADER, 16);
     let after_ident = align(ident_offset + ident.len() + 1, 16);
     let team_offset = (!team.is_empty()).then_some(after_ident);
-    let after_team =
-        team_offset.map_or(after_ident, |at| align(at + team.len() + 1, 16));
+    let after_team = team_offset.map_or(after_ident, |at| align(at + team.len() + 1, 16));
     let hash_size = alg.size();
     let hash_offset = align(after_team + CD_SPECIAL_SLOTS * hash_size, 16);
 
@@ -452,7 +476,12 @@ fn code_directory_blob(
     put_be_u32(&mut out, 0, CSMAGIC_CODEDIRECTORY);
     put_be_u32(&mut out, 4, total as u32);
     put_be_u32(&mut out, 8, CD_VERSION);
-    let flags = CS_KILL | if signing.identity.is_none() { CS_ADHOC } else { 0 };
+    let flags = CS_KILL
+        | if signing.identity.is_none() {
+            CS_ADHOC
+        } else {
+            0
+        };
     put_be_u32(&mut out, 12, flags);
     put_be_u32(&mut out, 16, hash_offset as u32);
     put_be_u32(&mut out, 20, ident_offset as u32);
@@ -542,7 +571,11 @@ fn apple_content_type(der: &mut [u8]) -> Result<()> {
     if tag != 0x06 || len != OID_PKCS7.len() + 1 {
         return Err(Error::msg("encapContentInfo has no pkcs7 OID"));
     }
-    if der.get(oid..end - 1).map(|prefix| *prefix != OID_PKCS7).unwrap_or(true) {
+    if der
+        .get(oid..end - 1)
+        .map(|prefix| *prefix != OID_PKCS7)
+        .unwrap_or(true)
+    {
         return Err(Error::msg("encapContentInfo is not a pkcs7 type"));
     }
     der[end - 1] = 2;

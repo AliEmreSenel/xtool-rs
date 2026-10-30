@@ -54,11 +54,7 @@ impl JwtSigner {
             aud: audience,
         })?;
 
-        let signing_input = format!(
-            "{}.{}",
-            URL_SAFE.encode(&header),
-            URL_SAFE.encode(&payload)
-        );
+        let signing_input = format!("{}.{}", URL_SAFE.encode(&header), URL_SAFE.encode(&payload));
         let signature: Signature = self.key.sign(signing_input.as_bytes());
         Ok(format!(
             "{signing_input}.{}",

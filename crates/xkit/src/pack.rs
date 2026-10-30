@@ -82,7 +82,9 @@ impl PackSchema {
             )));
         }
         if self.org_id.is_none() && self.bundle_id.is_none() {
-            return Err(Error::msg("xtool.yml: must specify either orgID or bundleID"));
+            return Err(Error::msg(
+                "xtool.yml: must specify either orgID or bundleID",
+            ));
         }
         if let Some(icon) = &self.icon_path {
             if !is_png(icon) {
@@ -229,7 +231,9 @@ pub fn assemble_app(
     let icon = info.icon.unwrap_or("");
     if !icon.is_empty() {
         if let Some(src) = resources.iter().find(|r| {
-            r.file_name().map(|n| n.to_string_lossy() == icon).unwrap_or(false)
+            r.file_name()
+                .map(|n| n.to_string_lossy() == icon)
+                .unwrap_or(false)
         }) {
             std::fs::copy(src, dir.join(icon))?;
         }
@@ -272,7 +276,11 @@ pub fn assemble_app(
         }
     }
 
-    Ok(AppBundle { dir, name: product.to_owned(), bundle_id: info.bundle_id.to_owned() })
+    Ok(AppBundle {
+        dir,
+        name: product.to_owned(),
+        bundle_id: info.bundle_id.to_owned(),
+    })
 }
 
 /// Assemble `<out_dir>/<product>.appex` for an app extension: the project's own
@@ -330,12 +338,22 @@ pub fn assemble_extension(
             .map_err(|e| Error::msg(format!("cannot read entitlements {path}: {e}")))?;
     }
 
-    Ok(AppBundle { dir, name: extension.product.clone(), bundle_id })
+    Ok(AppBundle {
+        dir,
+        name: extension.product.clone(),
+        bundle_id,
+    })
 }
 
 /// Keys every iOS bundle needs, added only where the project's own plist did not
 /// set them, so a hand-written Info.plist keeps the values it declares.
-fn fill_ios_defaults(d: &mut Dictionary, bundle_id: &str, executable: &str, min_os: &str, build: &str) {
+fn fill_ios_defaults(
+    d: &mut Dictionary,
+    bundle_id: &str,
+    executable: &str,
+    min_os: &str,
+    build: &str,
+) {
     let defaults = [
         ("CFBundleIdentifier", Value::from(bundle_id)),
         ("CFBundleExecutable", Value::from(executable)),
@@ -347,7 +365,10 @@ fn fill_ios_defaults(d: &mut Dictionary, bundle_id: &str, executable: &str, min_
         ("DTPlatformName", Value::from("iphoneos")),
         ("MinimumOSVersion", Value::from(min_os)),
         ("LSRequiresIPhoneOS", Value::from(true)),
-        ("CFBundleSupportedPlatforms", Value::from(vec![Value::from("iPhoneOS")])),
+        (
+            "CFBundleSupportedPlatforms",
+            Value::from(vec![Value::from("iPhoneOS")]),
+        ),
     ];
     for (key, value) in defaults {
         if !d.contains_key(key) {
@@ -377,7 +398,11 @@ pub fn swift_build_products(bin_dir: &Path) -> Result<BuildProducts> {
     let mut out = BuildProducts::default();
     for entry in std::fs::read_dir(bin_dir)? {
         let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if path.is_dir() {
             if name.ends_with(".bundle") {
                 out.bundles.push(path);
@@ -405,14 +430,19 @@ fn is_static_archive(binary: &Path) -> bool {
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)?;
+    copy_item(from, to)
+}
+
+/// Copy a file, or a whole tree with symlinks resolved (the shell's `cp -L`).
+pub(crate) fn copy_item(from: &Path, to: &Path) -> Result<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_item(&entry.path(), &to.join(entry.file_name()))?;
         }
+    } else {
+        std::fs::copy(from, to)?;
     }
     Ok(())
 }
@@ -565,7 +595,11 @@ pub fn build_number() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default();
-    Date::from_xml_format(&chrono::DateTime::from_timestamp(now as i64, 0).unwrap_or_default().to_rfc3339())
-        .map(|_| format!("{now}"))
-        .unwrap_or_default()
+    Date::from_xml_format(
+        &chrono::DateTime::from_timestamp(now as i64, 0)
+            .unwrap_or_default()
+            .to_rfc3339(),
+    )
+    .map(|_| format!("{now}"))
+    .unwrap_or_default()
 }

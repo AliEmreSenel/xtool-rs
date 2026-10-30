@@ -33,12 +33,17 @@ pub struct LegacyClient {
 
 impl LegacyClient {
     pub fn new() -> Result<Self> {
-        Ok(Self { http: reqwest::Client::new(), device: DeviceInfo::load()? })
+        Ok(Self {
+            http: reqwest::Client::new(),
+            device: DeviceInfo::load()?,
+        })
     }
 
     /// Teams the session's Apple ID belongs to.
     pub async fn list_teams(&self, adsid: &str, token: &str) -> Result<Vec<Team>> {
-        let response = self.action(adsid, token, "listTeams", Dictionary::new()).await?;
+        let response = self
+            .action(adsid, token, "listTeams", Dictionary::new())
+            .await?;
         let teams = response
             .array("teams")
             .ok_or_else(|| Error::msg("listTeams returned no `teams` array"))?;
@@ -58,7 +63,9 @@ impl LegacyClient {
 
     /// The developer record, used to check enrolment status.
     pub async fn view_developer(&self, adsid: &str, token: &str) -> Result<Dictionary> {
-        let response = self.action(adsid, token, "viewDeveloper", Dictionary::new()).await?;
+        let response = self
+            .action(adsid, token, "viewDeveloper", Dictionary::new())
+            .await?;
         response
             .dict("developerInfo")
             .cloned()
@@ -75,7 +82,10 @@ impl LegacyClient {
         let anisette = AnisetteData::fetch(&self.http).await?;
         let url = format!("{BASE}/{action}.action?clientId={CLIENT_ID}");
 
-        parameters.insert("requestId".to_owned(), Value::from(uuid::Uuid::new_v4().to_string()));
+        parameters.insert(
+            "requestId".to_owned(),
+            Value::from(uuid::Uuid::new_v4().to_string()),
+        );
         parameters.insert("clientId".to_owned(), Value::from(CLIENT_ID));
         parameters.insert("protocolVersion".to_owned(), Value::from("QH65B2"));
         parameters.insert(
@@ -87,7 +97,10 @@ impl LegacyClient {
             }),
         );
 
-        let mut builder = self.http.post(&url).header(reqwest::header::USER_AGENT, "Xcode");
+        let mut builder = self
+            .http
+            .post(&url)
+            .header(reqwest::header::USER_AGENT, "Xcode");
         for (key, value) in [
             ("X-Apple-I-Identity-Id".to_owned(), adsid.to_owned()),
             ("X-Apple-GS-Token".to_owned(), token.to_owned()),

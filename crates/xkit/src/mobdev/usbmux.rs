@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use plist::{Dictionary, Value};
 
-use crate::plistx::{self, DictExt};
 use crate::paths;
+use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
 const MSG_PLIST: u32 = 8;
@@ -115,9 +115,15 @@ impl Mux {
         }))?;
         let mut out = Vec::new();
         for item in reply.array("DeviceList").unwrap_or(&[]) {
-            let Some(entry) = item.as_dictionary() else { continue };
-            let Some(props) = entry.dict("Properties") else { continue };
-            let Some(udid) = props.str("SerialNumber") else { continue };
+            let Some(entry) = item.as_dictionary() else {
+                continue;
+            };
+            let Some(props) = entry.dict("Properties") else {
+                continue;
+            };
+            let Some(udid) = props.str("SerialNumber") else {
+                continue;
+            };
             out.push(Device {
                 device_id: entry.int("DeviceID").unwrap_or(0) as u32,
                 udid: udid.to_owned(),

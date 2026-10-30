@@ -54,11 +54,7 @@ pub fn ensure(dir: &Path, triple: &str, bsp: bool, skip: bool) -> Result<Option<
     crate::paths::write_atomic(&primary_path, bsp_text_for(bsp, triple).as_bytes())?;
 
     // Retire the obsolete file only if it is exactly what xtool wrote.
-    let obsolete = if bsp {
-        lsp_text(triple)
-    } else {
-        bsp_text()
-    };
+    let obsolete = if bsp { lsp_text(triple) } else { bsp_text() };
     let secondary_path = dir.join(secondary);
     if let Ok(existing) = std::fs::read_to_string(&secondary_path) {
         if existing.trim() == obsolete.trim() {

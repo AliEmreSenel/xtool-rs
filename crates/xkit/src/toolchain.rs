@@ -43,7 +43,9 @@ pub fn swift_version() -> Result<(u32, u32, u32)> {
                 .split('-')
                 .next()
                 .unwrap_or_default();
-            let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or_default());
+            let mut parts = version
+                .split('.')
+                .map(|p| p.parse::<u32>().unwrap_or_default());
             return Ok((
                 parts.next().unwrap_or_default(),
                 parts.next().unwrap_or_default(),
@@ -51,7 +53,9 @@ pub fn swift_version() -> Result<(u32, u32, u32)> {
             ));
         }
     }
-    Err(Error::msg(format!("cannot parse swift version from: {text}")))
+    Err(Error::msg(format!(
+        "cannot parse swift version from: {text}"
+    )))
 }
 
 /// Swift SDKs registered with SwiftPM (`swift sdk list`).
@@ -103,7 +107,12 @@ impl Configuration {
 }
 
 /// Build arguments for a `swift build` of an iOS product.
-pub fn build_args(package: &Path, sdk: &str, config: Configuration, extra: &[String]) -> Vec<String> {
+pub fn build_args(
+    package: &Path,
+    sdk: &str,
+    config: Configuration,
+    extra: &[String],
+) -> Vec<String> {
     let mut args = vec![
         "build".to_owned(),
         "--swift-sdk".to_owned(),
@@ -132,7 +141,12 @@ pub fn build(
 }
 
 /// Where SwiftPM places a product built for a given Swift SDK.
-pub fn binary_path(package: &Path, sdk: &str, config: Configuration, product: &str) -> Result<PathBuf> {
+pub fn binary_path(
+    package: &Path,
+    sdk: &str,
+    config: Configuration,
+    product: &str,
+) -> Result<PathBuf> {
     let build_dir = package.join(".build");
     if !build_dir.exists() {
         return Err(Error::msg(format!(
@@ -143,21 +157,29 @@ pub fn binary_path(package: &Path, sdk: &str, config: Configuration, product: &s
     // name when a Swift SDK is selected by name.
     let mut candidates = vec![
         build_dir.join(sdk).join(config.as_str()).join(product),
-        build_dir.join(IOS_TRIPLE).join(config.as_str()).join(product),
+        build_dir
+            .join(IOS_TRIPLE)
+            .join(config.as_str())
+            .join(product),
         build_dir.join(config.as_str()).join(product),
     ];
     // Directory names are unstable across SwiftPM versions: scan for one that
     // matches the triple.
-    for entry in std::fs::read_dir(&build_dir).into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(&build_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let name = entry.file_name().to_string_lossy().to_lowercase();
         if name.contains("apple-ios") {
             candidates.push(entry.path().join(config.as_str()).join(product));
         }
     }
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| Error::msg(format!("cannot find built product '{product}' under {build_dir:?}")))
+    candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        Error::msg(format!(
+            "cannot find built product '{product}' under {build_dir:?}"
+        ))
+    })
 }
 
 /// The package manifest: `Package.swift`, or the version-specific
@@ -196,9 +218,7 @@ fn manifest_names_in(package: &Path) -> Vec<PathBuf> {
 
 /// True when the directory holds a package manifest.
 pub fn has_manifest(package: &Path) -> bool {
-    manifest_names_in(package)
-        .iter()
-        .any(|p| p.is_file())
+    manifest_names_in(package).iter().any(|p| p.is_file())
 }
 
 /// The `name:` of every entry written as `marker("…")` in the manifest. The
@@ -206,7 +226,10 @@ pub fn has_manifest(package: &Path) -> bool {
 /// own closing paren, not the text after it.
 fn manifest_names(text: &str, marker: &str) -> Vec<String> {
     text.match_indices(marker)
-        .filter_map(|(i, m)| text.get(i + m.len()..).and_then(|tail| tail.split_once(')')))
+        .filter_map(|(i, m)| {
+            text.get(i + m.len()..)
+                .and_then(|tail| tail.split_once(')'))
+        })
         .filter_map(|(rest, _)| {
             rest.split("name:")
                 .nth(1)
@@ -218,7 +241,10 @@ fn manifest_names(text: &str, marker: &str) -> Vec<String> {
 
 /// `.executableTarget` names.
 pub fn swift_executables(package: &Path) -> Result<Vec<String>> {
-    Ok(manifest_names(&manifest_text(package)?, ".executableTarget("))
+    Ok(manifest_names(
+        &manifest_text(package)?,
+        ".executableTarget(",
+    ))
 }
 
 /// `.library` product names. SwiftPM has no iOS app product type, so an xtool
@@ -252,7 +278,10 @@ pub fn swift_deployment_target(package: &Path) -> Result<String> {
     else {
         return Ok(default);
     };
-    let version = head.trim_start_matches(".v").trim_matches('"').replace('_', ".");
+    let version = head
+        .trim_start_matches(".v")
+        .trim_matches('"')
+        .replace('_', ".");
     match version.split_once('.') {
         Some((major, minor)) if major.chars().all(|c| c.is_ascii_digit()) => {
             Ok(format!("{major}.{minor}"))
@@ -277,7 +306,9 @@ pub fn sdk_remove(name: &str) -> Result<()> {
         .args(["sdk", "remove", name])
         .status()?;
     if !status.success() {
-        return Err(Error::msg(format!("swift sdk remove {name} failed: {status}")));
+        return Err(Error::msg(format!(
+            "swift sdk remove {name} failed: {status}"
+        )));
     }
     Ok(())
 }

@@ -35,7 +35,11 @@ pub fn sanitize(identifier: &str) -> String {
 /// `identity_id` identifies the token in use — an API key's issuer id, or the
 /// team id of an Xcode session.
 pub fn identifier(from_sanitized: &str, identity_id: &str) -> String {
-    let uuid = identity_id.split('-').next().unwrap_or_default().to_uppercase();
+    let uuid = identity_id
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .to_uppercase();
     format!("{ID_PREFIX}{uuid}.{from_sanitized}")
 }
 
@@ -62,7 +66,12 @@ pub struct Provisioned {
 /// Register `udid` unless the portal already knows it. Registering twice answers
 /// 409; checking first keeps that case out of the error path.
 pub async fn ensure_device(client: &AscClient, name: &str, udid: &str) -> Result<()> {
-    if client.devices().await?.iter().any(|device| device.udid == udid) {
+    if client
+        .devices()
+        .await?
+        .iter()
+        .any(|device| device.udid == udid)
+    {
         return Ok(());
     }
     client.register_device(name, udid).await?;
@@ -82,17 +91,20 @@ pub async fn ensure_certificate(
     let mut identities = sign::load_identities();
     if let Some(index) = identities.iter().position(|identity| {
         team_id.is_none_or(|team| identity.team_id == team)
-            && certificates
-            .iter()
-            .any(|certificate| identity.certificate.has_serial_number(&certificate.serial_number))
+            && certificates.iter().any(|certificate| {
+                identity
+                    .certificate
+                    .has_serial_number(&certificate.serial_number)
+            })
     }) {
         let identity = identities.remove(index);
         // The portal's record is what makes a certificate usable: a saved key
         // whose certificate was revoked, renamed, or expired signs nothing.
-        if let Some(portal) = certificates
-            .iter()
-            .find(|certificate| identity.certificate.has_serial_number(&certificate.serial_number))
-        {
+        if let Some(portal) = certificates.iter().find(|certificate| {
+            identity
+                .certificate
+                .has_serial_number(&certificate.serial_number)
+        }) {
             if !expired(&portal.expiration_date) {
                 return Ok(identity);
             }
@@ -132,17 +144,33 @@ async fn create_certificate(client: &AscClient, team_id: Option<&str>) -> Result
         .or_else(|| team_id.map(str::to_owned))
         .ok_or_else(|| Error::msg("the certificate carries no team identifier"))?;
     sign::save_identity(&team, &certificate.pem(), &key_pem)?;
-    Ok(Identity { team_id: team, certificate, key_pem })
+    Ok(Identity {
+        team_id: team,
+        certificate,
+        key_pem,
+    })
 }
 
 /// Register the app's App ID, if it is missing, and return its portal id.
-async fn ensure_bundle_id(client: &AscClient, bundle_id: &str, identity_id: &str) -> Result<String> {
+async fn ensure_bundle_id(
+    client: &AscClient,
+    bundle_id: &str,
+    identity_id: &str,
+) -> Result<String> {
     let sanitized = sanitize(bundle_id);
     let new_id = identifier(&sanitized, identity_id);
-    if let Some(existing) = client.bundle_ids().await?.into_iter().find(|id| id.bundle_id == new_id) {
+    if let Some(existing) = client
+        .bundle_ids()
+        .await?
+        .into_iter()
+        .find(|id| id.bundle_id == new_id)
+    {
         return Ok(existing.id);
     }
-    Ok(client.create_bundle_id(&app_name(&sanitized), &new_id).await?.id)
+    Ok(client
+        .create_bundle_id(&app_name(&sanitized), &new_id)
+        .await?
+        .id)
 }
 
 /// Give one bundle an App ID and a development profile. The profile covers every
@@ -175,19 +203,31 @@ pub async fn ensure_profile(
     let certificates = client.certificates().await?;
     let certificate_ids: Vec<&str> = certificates
         .iter()
-        .filter(|certificate| identity.certificate.has_serial_number(&certificate.serial_number))
+        .filter(|certificate| {
+            identity
+                .certificate
+                .has_serial_number(&certificate.serial_number)
+        })
         .map(|certificate| certificate.id.as_str())
         .collect();
     let devices = client.devices().await?;
     let device_ids: Vec<&str> = devices.iter().map(|device| device.id.as_str()).collect();
 
     let created = client
-        .create_profile(&format!("XTL profile {app_id_id}"), &app_id_id, &certificate_ids, &device_ids)
+        .create_profile(
+            &format!("XTL profile {app_id_id}"),
+            &app_id_id,
+            &certificate_ids,
+            &device_ids,
+        )
         .await?;
     let der = created
         .der
         .ok_or_else(|| Error::msg("Apple returned a profile with no content"))?;
-    Ok(Provisioned { bundle_id: identifier(&sanitize(bundle_id), identity_id), profile: Mobileprovision::from_der(&der)? })
+    Ok(Provisioned {
+        bundle_id: identifier(&sanitize(bundle_id), identity_id),
+        profile: Mobileprovision::from_der(&der)?,
+    })
 }
 
 /// Provision a built bundle and its app extensions: register the device, secure a
@@ -212,7 +252,9 @@ pub async fn provision_app(
 
     let mut bundles = vec![app_dir.to_path_buf()];
     for dir in ["PlugIns", "Extensions"] {
-        let Ok(entries) = std::fs::read_dir(app_dir.join(dir)) else { continue };
+        let Ok(entries) = std::fs::read_dir(app_dir.join(dir)) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("appex") {
@@ -223,7 +265,8 @@ pub async fn provision_app(
 
     let mut app = None;
     for dir in &bundles {
-        let provisioned = ensure_profile(client, &identity, &sign::bundle_id_of(dir)?, identity_id).await?;
+        let provisioned =
+            ensure_profile(client, &identity, &sign::bundle_id_of(dir)?, identity_id).await?;
         retarget_bundle(dir, &provisioned)?;
         if app.is_none() {
             app = Some(provisioned);
@@ -241,9 +284,15 @@ pub fn retarget_bundle(dir: &Path, provisioned: &Provisioned) -> Result<()> {
     let dict = value
         .as_dictionary_mut()
         .ok_or_else(|| Error::msg(format!("{} is not a plist dictionary", path.display())))?;
-    dict.insert("CFBundleIdentifier".to_owned(), Value::from(provisioned.bundle_id.as_str()));
+    dict.insert(
+        "CFBundleIdentifier".to_owned(),
+        Value::from(provisioned.bundle_id.as_str()),
+    );
     value.to_file_xml(&path)?;
-    std::fs::write(dir.join("embedded.mobileprovision"), provisioned.profile.der())?;
+    std::fs::write(
+        dir.join("embedded.mobileprovision"),
+        provisioned.profile.der(),
+    )?;
     Ok(())
 }
 

@@ -39,7 +39,9 @@ impl GrandSlamClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
             // GSA dislikes reused keep-alive connections.
-            http: reqwest::Client::builder().pool_max_idle_per_host(0).build()?,
+            http: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .build()?,
             device: DeviceInfo::load()?,
             endpoints: Mutex::new(None),
         })
@@ -58,18 +60,16 @@ impl GrandSlamClient {
         if let Some(endpoints) = self.endpoints.lock().unwrap().clone() {
             return Ok(endpoints);
         }
-        let mut request = self.http.get(LOOKUP_URL).header(reqwest::header::USER_AGENT, &self.device.user_agent);
-        for (key, value) in self
-            .device
-            .dictionary()
-            .into_iter()
-            .chain([
-                ("X-Apple-I-Locale".to_owned(), "en_US".to_owned()),
-                ("X-Apple-I-TimeZone".to_owned(), "UTC".to_owned()),
-                ("X-Apple-I-TimeZone-Offset".to_owned(), "0".to_owned()),
-                ("X-MMe-Country".to_owned(), "US".to_owned()),
-            ])
-        {
+        let mut request = self
+            .http
+            .get(LOOKUP_URL)
+            .header(reqwest::header::USER_AGENT, &self.device.user_agent);
+        for (key, value) in self.device.dictionary().into_iter().chain([
+            ("X-Apple-I-Locale".to_owned(), "en_US".to_owned()),
+            ("X-Apple-I-TimeZone".to_owned(), "UTC".to_owned()),
+            ("X-Apple-I-TimeZone-Offset".to_owned(), "0".to_owned()),
+            ("X-MMe-Country".to_owned(), "US".to_owned()),
+        ]) {
             request = request.header(header_name(&key)?, value);
         }
         let body = request.send().await?.error_for_status()?.bytes().await?;
@@ -90,7 +90,11 @@ impl GrandSlamClient {
         Ok(endpoints)
     }
 
-    fn headers(&self, anisette: &AnisetteData, mut extra: Vec<(String, String)>) -> Result<HeaderMap> {
+    fn headers(
+        &self,
+        anisette: &AnisetteData,
+        mut extra: Vec<(String, String)>,
+    ) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
         headers.insert(
@@ -171,7 +175,8 @@ impl GrandSlamClient {
         }
 
         let value = plistx::expect_dict(plistx::decode(&bytes)?)?;
-        let status_dict = envelope_dict(&value, "Status").unwrap_or_default();        let code = status_dict.int("ec").unwrap_or(0);
+        let status_dict = envelope_dict(&value, "Status").unwrap_or_default();
+        let code = status_dict.int("ec").unwrap_or(0);
         if code != 0 {
             return Err(Error::Auth {
                 code,
@@ -179,7 +184,9 @@ impl GrandSlamClient {
             });
         }
         envelope_dict(&value, "Response").ok_or_else(|| {
-            Error::msg(format!("{operation}: response has no `Response` dictionary"))
+            Error::msg(format!(
+                "{operation}: response has no `Response` dictionary"
+            ))
         })
     }
 
@@ -211,13 +218,18 @@ impl GrandSlamClient {
                 d.insert("Request".to_owned(), Value::Dictionary(body));
             });
             builder = builder.body(plistx::encode_xml(&envelope)?);
-        }        let response = builder.send().await?;
+        }
+        let response = builder.send().await?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
         }
         let body = response.text().await.unwrap_or_default();
-        Err(Error::Api { status: status.as_u16(), url: url.to_owned(), body })
+        Err(Error::Api {
+            status: status.as_u16(),
+            url: url.to_owned(),
+            body,
+        })
     }
 
     pub async fn get_two_factor(
@@ -226,7 +238,8 @@ impl GrandSlamClient {
         login: &LoginData,
         extra: Vec<(String, String)>,
     ) -> Result<()> {
-        self.two_factor(reqwest::Method::GET, url, login, None, extra).await
+        self.two_factor(reqwest::Method::GET, url, login, None, extra)
+            .await
     }
 
     pub async fn post_two_factor(
@@ -236,7 +249,8 @@ impl GrandSlamClient {
         body: Dictionary,
         extra: Vec<(String, String)>,
     ) -> Result<()> {
-        self.two_factor(reqwest::Method::POST, url, login, Some(body), extra).await
+        self.two_factor(reqwest::Method::POST, url, login, Some(body), extra)
+            .await
     }
 }
 
@@ -247,7 +261,8 @@ impl Default for GrandSlamClient {
 }
 
 fn header_name(key: &str) -> Result<HeaderName> {
-    HeaderName::from_bytes(key.as_bytes()).map_err(|e| Error::msg(format!("invalid header name {key}: {e}")))
+    HeaderName::from_bytes(key.as_bytes())
+        .map_err(|e| Error::msg(format!("invalid header name {key}: {e}")))
 }
 
 fn header_value(value: &str) -> Result<HeaderValue> {

@@ -21,11 +21,11 @@ use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::rsa::Rsa;
 use openssl::x509::extension::{BasicConstraints, KeyUsage};
-use openssl::x509::{X509Builder, X509NameBuilder, X509Name, X509};
+use openssl::x509::{X509Builder, X509Name, X509NameBuilder, X509};
 use plist::{Dictionary, Value};
 
-use crate::plistx::{self, DictExt};
 use crate::paths;
+use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
 /// Ten years, like the reference library.
@@ -176,13 +176,17 @@ impl PairRecord {
 
     fn data(&self, key: &str) -> Result<&[u8]> {
         self.dict.data(key).ok_or_else(|| {
-            Error::msg(format!("pair record is missing the {key} entry; unpair and pair again"))
+            Error::msg(format!(
+                "pair record is missing the {key} entry; unpair and pair again"
+            ))
         })
     }
 
     fn string(&self, key: &str) -> Result<&str> {
         self.dict.str(key).ok_or_else(|| {
-            Error::msg(format!("pair record is missing the {key} entry; unpair and pair again"))
+            Error::msg(format!(
+                "pair record is missing the {key} entry; unpair and pair again"
+            ))
         })
     }
 
@@ -255,7 +259,10 @@ impl PairRecord {
                         .unwrap_or_default(),
                 ),
             );
-            d.insert(KEY_HOST_ID.into(), Value::from(uuid::Uuid::new_v4().to_string()));
+            d.insert(
+                KEY_HOST_ID.into(),
+                Value::from(uuid::Uuid::new_v4().to_string()),
+            );
             d.insert(
                 KEY_SYSTEM_BUID.into(),
                 Value::from(system_buid().unwrap_or_default()),
@@ -273,7 +280,6 @@ impl PairRecord {
     }
 
     pub fn with_wifi_address(&mut self, address: &str) {
-        self.dict
-            .insert(KEY_WIFI_MAC.into(), Value::from(address));
+        self.dict.insert(KEY_WIFI_MAC.into(), Value::from(address));
     }
 }

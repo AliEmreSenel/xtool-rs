@@ -22,8 +22,8 @@ pub const XCODE_APP: &str = "com.apple.gs.xcode.auth";
 
 /// `HMAC-SHA256(sk, "apptokens" || adsid || app…)`.
 pub fn checksum(sk: &[u8], adsid: &str, apps: &[&str]) -> Result<Vec<u8>> {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(sk).map_err(|e| Error::msg(format!("invalid HMAC key: {e}")))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(sk)
+        .map_err(|e| Error::msg(format!("invalid HMAC key: {e}")))?;
     mac.update(b"apptokens");
     mac.update(adsid.as_bytes());
     for app in apps {
@@ -40,8 +40,8 @@ pub fn decrypt(encrypted: &[u8], sk: &[u8]) -> Result<Vec<u8>> {
     }
     let (aad, rest) = encrypted.split_at(3);
     let (nonce_bytes, body) = rest.split_at(16);
-    let cipher = Aes256Gcm::new_from_slice(sk)
-        .map_err(|e| Error::msg(format!("invalid AES key: {e}")))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(sk).map_err(|e| Error::msg(format!("invalid AES key: {e}")))?;
     let nonce = Nonce::<Aes256Gcm>::try_from(nonce_bytes)
         .map_err(|e| Error::msg(format!("invalid GCM nonce: {e}")))?;
     cipher
@@ -72,7 +72,9 @@ pub async fn fetch(
         d.insert("t".to_owned(), Value::from(login.idms_token.clone()));
         d.insert("checksum".to_owned(), Value::Data(checksum));
     });
-    let response = client.operation("apptokens", &login.adsid, parameters).await?;
+    let response = client
+        .operation("apptokens", &login.adsid, parameters)
+        .await?;
     let encrypted = response
         .data("et")
         .ok_or_else(|| Error::msg("apptokens response has no `et`"))?;
@@ -86,13 +88,20 @@ pub async fn fetch(
 
     let mut out = HashMap::new();
     for (app, value) in &tokens {
-        let Some(dict) = value.as_dictionary() else { continue };
-        let Some(value) = dict.str("token") else { continue };
+        let Some(dict) = value.as_dictionary() else {
+            continue;
+        };
+        let Some(value) = dict.str("token") else {
+            continue;
+        };
         // `expiry` is milliseconds since the epoch.
         let expiry = dict.int("expiry").unwrap_or_default() / 1000;
         out.insert(
             app.clone(),
-            AppToken { value: value.to_owned(), expiry },
+            AppToken {
+                value: value.to_owned(),
+                expiry,
+            },
         );
     }
     Ok(out)

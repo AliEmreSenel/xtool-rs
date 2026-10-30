@@ -57,7 +57,11 @@ pub enum AuthToken {
 }
 
 impl AuthToken {
-    pub fn key(key_id: impl Into<String>, issuer_id: impl Into<String>, private_key_pem: impl Into<String>) -> Self {
+    pub fn key(
+        key_id: impl Into<String>,
+        issuer_id: impl Into<String>,
+        private_key_pem: impl Into<String>,
+    ) -> Self {
         Self::Key {
             key_id: key_id.into(),
             issuer_id: issuer_id.into(),
@@ -127,7 +131,9 @@ impl AuthToken {
     pub fn identity_id(&self) -> String {
         match self {
             Self::Key { issuer_id, .. } => issuer_id.clone(),
-            Self::XcodeSession { team_id, adsid, .. } => team_id.clone().unwrap_or_else(|| adsid.clone()),
+            Self::XcodeSession { team_id, adsid, .. } => {
+                team_id.clone().unwrap_or_else(|| adsid.clone())
+            }
         }
     }
 
@@ -150,13 +156,29 @@ impl AuthToken {
 
     pub fn describe(&self) -> String {
         match self {
-            Self::Key { key_id, issuer_id, team_id, .. } => format!(
+            Self::Key {
+                key_id,
+                issuer_id,
+                team_id,
+                ..
+            } => format!(
                 "App Store Connect API key {key_id} (issuer {issuer_id}){}",
-                team_id.as_deref().map(|t| format!(" team {t}")).unwrap_or_default()
+                team_id
+                    .as_deref()
+                    .map(|t| format!(" team {t}"))
+                    .unwrap_or_default()
             ),
-            Self::XcodeSession { apple_id, team_id, expiry, .. } => format!(
+            Self::XcodeSession {
+                apple_id,
+                team_id,
+                expiry,
+                ..
+            } => format!(
                 "Xcode session for {apple_id}{} (expires {})",
-                team_id.as_deref().map(|t| format!(" team {t}")).unwrap_or_default(),
+                team_id
+                    .as_deref()
+                    .map(|t| format!(" team {t}"))
+                    .unwrap_or_default(),
                 chrono::DateTime::from_timestamp(*expiry, 0)
                     .map(|d| d.to_rfc3339())
                     .unwrap_or_else(|| expiry.to_string()),

@@ -1,0 +1,1085 @@
+//! Building the Darwin Swift SDK that makes iOS builds work on Linux.
+//!
+//! A Darwin SDK is a SwiftPM *artifact bundle*: `info.json` describes it,
+//! `swift-sdk.json` maps target triples to SDK roots inside a copy of Xcode's
+//! `Contents/Developer`, and `toolset.json` names the LLVM linker and librarian
+//! that stand in for Apple's. [`Builder`] assembles one from an `Xcode.app`
+//! (plus the published toolset and macro server), and [`DarwinSDK`] locates and
+//! installs the bundle in the directory SwiftPM scans.
+//!
+//! The Xcode installer (`.xip`, a `pbzx`-compressed `xar`) is not unpacked
+//! here; pass an unpacked `Xcode.app` instead.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::pack::copy_item;
+use crate::plistx;
+use crate::{Error, Result};
+
+/// Bumped whenever the builder's layout changes, so an installed SDK knows it
+/// has to be rebuilt.
+pub const SDK_EPOCH: u32 = 4;
+/// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
+pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
+/// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
+pub const OAM_VERSION: &str = "1.4.1";
+
+/// The version string written to `darwin-sdk-version.txt`, and the version an
+/// installed SDK is compared against.
+pub fn current_sdk_version() -> String {
+    format!("epoch={SDK_EPOCH},darwinTools={DARWIN_TOOLS_VERSION},oam={OAM_VERSION}")
+}
+
+/// The Linux host architecture the toolset is downloaded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    /// The architecture name used in the download URLs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    pub fn from_host() -> Result<Arch> {
+        match std::env::consts::ARCH {
+            "x86_64" => Ok(Self::X86_64),
+            "aarch64" => Ok(Self::Aarch64),
+            _ => Err(Error::msg(
+                "Could not auto-detect target architecture. Please specify one with '--arch'.",
+            )),
+        }
+    }
+}
+
+/// What the SDK is built from.
+#[derive(Debug)]
+pub enum Input {
+    /// An Xcode installer. Recognised, but not unpacked; see the module docs.
+    Xip(PathBuf),
+    /// An unpacked `Xcode.app`.
+    App(PathBuf),
+}
+
+impl Input {
+    /// Classify `path`, checking that it is what it claims to be.
+    pub fn detect(path: &Path) -> Result<Input> {
+        if !path.exists() {
+            return Err(Error::msg(format!(
+                "Could not read file or directory at path '{}'.\n  See 'xtool help sdk' for usage.",
+                path.display()
+            )));
+        }
+        if path.is_dir() {
+            let dev_dir = path.join("Contents/Developer");
+            if !dev_dir.is_dir() {
+                return Err(Error::msg(format!(
+                    "The provided directory at '{}' does not appear to be a version of Xcode: could not read '{}'.",
+                    path.display(),
+                    dev_dir.display()
+                )));
+            }
+            return Ok(Self::App(path.to_path_buf()));
+        }
+
+        let magic = {
+            use std::io::Read;
+            let mut head = [0u8; 4];
+            let mut file = std::fs::File::open(path)?;
+            let read = file.read(&mut head)?;
+            head[..read].to_vec()
+        };
+        if !magic.starts_with(b"xar!") {
+            return Err(Error::msg(format!(
+                "The file at '{}' does not appear to be a valid XIP file.",
+                path.display()
+            )));
+        }
+        Ok(Self::Xip(path.to_path_buf()))
+    }
+}
+
+/// How much of Xcode the SDK keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Only the files xtool uses. Smallest, and cannot be updated in place.
+    BuildSlim,
+    /// Keeps a copy of `Xcode.app/Contents/Developer` inside the bundle.
+    BuildNormal,
+    /// Refreshes a normal SDK in place, hard-linking to the Xcode copy it owns.
+    Update,
+}
+
+impl Mode {
+    /// Normal and update SDKs retain Xcode's developer directory, so their
+    /// developer files are linked instead of stored twice.
+    fn uses_hard_links(self) -> bool {
+        matches!(self, Self::BuildNormal | Self::Update)
+    }
+}
+
+/// The children of `Xcode.app/Contents` an SDK's own Xcode copy needs.
+const EXPECTED_XCODE_CHILDREN: [&str; 3] = ["Info.plist", "version.plist", "Developer"];
+
+/// A node of the path filter that decides which files of Xcode the SDK keeps.
+///
+/// An empty `names` is a wildcard and an empty `values` accepts everything
+/// below, so `Platforms` with no children would keep the whole platform tree.
+struct SdkEntry {
+    names: Vec<&'static str>,
+    values: Vec<SdkEntry>,
+}
+
+impl SdkEntry {
+    fn matches(&self, path: &[&str]) -> bool {
+        let Some((first, rest)) = path.split_first() else {
+            return true;
+        };
+        if !self.names.is_empty() && !self.names.iter().any(|name| name == first) {
+            return false;
+        }
+        if self.values.is_empty() {
+            return true;
+        }
+        self.values.iter().any(|value| value.matches(rest))
+    }
+}
+
+/// Build a node from a `/`-separated path, nesting one node per component.
+fn entry(name: Option<&'static str>, values: Vec<SdkEntry>) -> SdkEntry {
+    let Some(name) = name else {
+        return SdkEntry {
+            names: Vec::new(),
+            values,
+        };
+    };
+    let mut parts = name.split('/').collect::<Vec<_>>();
+    parts.reverse();
+    let mut node = SdkEntry {
+        names: vec![parts[0]],
+        values,
+    };
+    for part in &parts[1..] {
+        node = SdkEntry {
+            names: vec![part],
+            values: vec![node],
+        };
+    }
+    node
+}
+
+/// One `*.platform` subtree: its manifest, SDKs, testing frameworks and libs.
+fn platform(name: &'static str) -> SdkEntry {
+    entry(
+        Some(name),
+        vec![
+            entry(Some("Info.plist"), Vec::new()),
+            entry(
+                Some("Developer"),
+                vec![
+                    entry(Some("SDKs"), Vec::new()),
+                    entry(
+                        Some("Library"),
+                        vec![
+                            entry(Some("Frameworks"), Vec::new()),
+                            entry(Some("PrivateFrameworks"), Vec::new()),
+                        ],
+                    ),
+                    entry(Some("usr/lib"), Vec::new()),
+                ],
+            ),
+        ],
+    )
+}
+
+fn wanted_tree() -> &'static SdkEntry {
+    static WANTED: OnceLock<SdkEntry> = OnceLock::new();
+    WANTED.get_or_init(|| {
+        entry(
+            Some("Contents/Developer"),
+            vec![
+                entry(
+                    Some("Toolchains/XcodeDefault.xctoolchain/usr/lib"),
+                    vec![
+                        entry(Some("swift"), Vec::new()),
+                        entry(Some("swift_static"), Vec::new()),
+                        entry(Some("clang"), Vec::new()),
+                    ],
+                ),
+                entry(
+                    Some("Platforms"),
+                    vec![
+                        platform("iPhoneOS.platform"),
+                        platform("MacOSX.platform"),
+                        platform("iPhoneSimulator.platform"),
+                    ],
+                ),
+            ],
+        )
+    })
+}
+
+/// The toolchain subtree whose prebuilt modules are dropped.
+const PREBUILT_PREFIX: [&str; 7] = [
+    "Contents",
+    "Developer",
+    "Toolchains",
+    "XcodeDefault.xctoolchain",
+    "usr",
+    "lib",
+    "swift",
+];
+
+/// Whether a file inside Xcode (given as a `/`-separated path relative to the
+/// app bundle, as an installer reports it) belongs in the SDK.
+pub fn is_wanted(path: &str) -> bool {
+    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.first() == Some(&".") {
+        parts.remove(0);
+    }
+    if parts.first().is_some_and(|p| p.ends_with(".app")) {
+        parts.remove(0);
+    }
+    if !wanted_tree().matches(&parts) {
+        return false;
+    }
+
+    // Prebuilt swiftmodules are big, toolchain-specific and not needed to
+    // compile: the compiler builds the interfaces it uses.
+    if parts.len() >= 10
+        && parts[9] == "prebuilt-modules"
+        && parts.len() > PREBUILT_PREFIX.len()
+        && parts[..PREBUILT_PREFIX.len()] == PREBUILT_PREFIX
+    {
+        return false;
+    }
+    true
+}
+
+/// `^<prefix>\d+\.\d+\.sdk$`, without a regex dependency.
+pub fn is_sdk_name(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(prefix)
+        .and_then(|n| n.strip_suffix(".sdk"))
+    else {
+        return false;
+    };
+    let Some((major, minor)) = rest.split_once('.') else {
+        return false;
+    };
+    [major, minor]
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The versioned SDK directory of a platform, e.g. `iPhoneOS18.2.sdk`.
+pub fn sdk_name(dev: &Path, platform: &str, prefix: &str) -> Result<String> {
+    let dir = dev.join(format!("Platforms/{platform}.platform/Developer/SDKs"));
+    for entry in std::fs::read_dir(&dir)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if is_sdk_name(&name, prefix) {
+            return Ok(name.into_owned());
+        }
+    }
+    Err(Error::msg(format!(
+        "Could not find SDK for {platform}/{prefix}"
+    )))
+}
+
+/// The `swift-sdk.json` payload: one SDK root per target triple.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Triple {
+    sdk_root_path: String,
+    include_search_paths: Vec<String>,
+    library_search_paths: Vec<String>,
+    swift_resources_path: String,
+    swift_static_resources_path: String,
+    toolset_paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SdkDefinition {
+    schema_version: String,
+    target_triples: BTreeMap<String, Triple>,
+}
+
+/// `info.json`, verbatim: declares the artifact bundle and the hosts it works on.
+const INFO_JSON: &str = r#"{
+    "schemaVersion": "1.0",
+    "artifacts": {
+        "darwin": {
+            "type": "swiftSDK",
+            "version": "0.0.1",
+            "variants": [
+                {
+                    "path": ".",
+                    "supportedTriples": ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+                }
+            ]
+        }
+    }
+}"#;
+
+/// `toolset.json`: the LLVM linker and librarian, and the flags Swift needs.
+///
+/// Swift's swift-build backend assumes an Apple-flavoured librarian for Apple
+/// platforms, and accepts `llvm-lib` when it is named explicitly.
+const TOOLSET_JSON: &str = r#"{
+    "schemaVersion": "1.0",
+    "rootPath": "toolset/bin",
+    "linker": {
+        "path": "ld64.lld"
+    },
+    "librarian": {
+        "path": "llvm-lib"
+    },
+    "swiftCompiler": {
+        "extraCLIOptions": [
+            "-Xfrontend", "-enable-cross-import-overlays",
+            "-use-ld=lld"
+        ]
+    }
+}"#;
+
+/// The same toolset for the swift-build system, which resolves `-use-ld` itself
+/// (and gets it wrong before Swift 6.4).
+const TOOLSET_SWB_JSON: &str = r#"{
+    "schemaVersion": "1.0",
+    "rootPath": "toolset/bin",
+    "linker": {
+        "path": "ld64.lld"
+    },
+    "librarian": {
+        "path": "llvm-lib"
+    },
+    "swiftCompiler": {
+        "extraCLIOptions": [
+            "-Xfrontend", "-enable-cross-import-overlays"
+        ]
+    }
+}"#;
+
+/// `bin/ld64.lld`.
+///
+/// `lld` has no `-r` (merge object files into one), which Swift's swift-build
+/// backend uses to combine per-file Mach-Os into a module, so this trampoline
+/// intercepts `-r` and builds a static archive with `llvm-lib` instead.
+const LD64_TRAMPOLINE: &str = r#"#!/bin/sh
+
+set -eu
+
+case "$0" in
+    */*) script_path="$0" ;;
+    *) script_path="$(command -v "$0")" ;;
+esac
+case "$script_path" in
+    /*) script_dir="${script_path%/*}"; [ -n "$script_dir" ] || script_dir="/" ;;
+    */*) script_dir="${script_path%/*}" ;;
+    *) script_dir="." ;;
+esac
+bin_dir="$(CDPATH= cd -P "$script_dir" && pwd -P)"
+
+find_argument_value() {
+    argument_name="$1"
+    shift
+
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "$argument_name" ]; then
+            shift
+            if [ "$#" -gt 0 ]; then
+                argument_value="$1"
+                return 0
+            fi
+            return 1
+        fi
+        shift
+    done
+
+    return 1
+}
+
+relocatable=
+for argument do
+    if [ "$argument" = "-r" ]; then
+        relocatable=1
+    fi
+done
+
+if [ -n "$relocatable" ]; then
+    missing_argument=
+
+    if find_argument_value -filelist "$@"; then
+        filelist="$argument_value"
+    else
+        missing_argument=1
+    fi
+    if find_argument_value -dependency_info "$@"; then
+        dependency_info="$argument_value"
+    else
+        missing_argument=1
+    fi
+    if find_argument_value -o "$@"; then
+        output="$argument_value"
+    else
+        missing_argument=1
+    fi
+
+    if [ -n "$missing_argument" ]; then
+        echo "ld64.lld trampoline could not process arguments." >&2
+        echo "Please file an issue at https://github.com/xtool-org/xtool/issues" >&2
+        echo "  Arguments: $@" >&2
+        exit 2
+    fi
+
+    exec "$bin_dir/llvm-lib" -static \
+        -filelist "$filelist" \
+        -dependency_info "$dependency_info" \
+        -o "$output"
+fi
+
+exec "$bin_dir/orig/ld64.lld" "$@"
+"#;
+
+/// The platform manifests get these so that Swift's build system finds the
+/// toolchain resources, links with `lld`, and skips its own codesign step.
+fn patch_platform_manifest(path: &Path) -> Result<()> {
+    let mut value = plistx::decode(&std::fs::read(path)?)?;
+    let mut defaults = value
+        .as_dictionary()
+        .and_then(|d| d.get("DefaultProperties"))
+        .and_then(|v| v.as_dictionary())
+        .cloned()
+        .unwrap_or_default();
+    defaults.insert(
+        "SWIFT_RESOURCE_DIR".into(),
+        plist::Value::from(
+            "$(PLATFORM_DIR)/../../Toolchains/XcodeDefault.xctoolchain/usr/lib/swift",
+        ),
+    );
+    defaults.insert(
+        "CLANG_RESOURCE_DIR".into(),
+        plist::Value::from("$(SWIFT_RESOURCE_DIR)/clang"),
+    );
+    defaults.insert("ALTERNATE_LINKER".into(), plist::Value::from("lld"));
+    // Stub out codesign as /bin/true: SwiftBuild emits CodeSign tasks (for
+    // example when building for the simulator) and xtool signs after building.
+    defaults.insert("CODESIGN".into(), plist::Value::from("true"));
+
+    let dict = value
+        .as_dictionary_mut()
+        .ok_or_else(|| Error::msg(format!("Could not read '{}'", path.display())))?;
+    dict.insert(
+        "DefaultProperties".into(),
+        plist::Value::Dictionary(defaults),
+    );
+
+    // A non-atomic write would rewrite the inode a normal SDK hard-links into
+    // the Xcode copy it owns.
+    crate::paths::write_atomic(path, &plistx::encode_xml(&value)?)
+}
+
+/// Local stand-ins for the two downloads, so a build can run offline or be
+/// served from a mirror. A directory is copied, a file is unpacked with `tar`.
+#[derive(Debug, Default, Clone)]
+pub struct Overrides {
+    pub toolset: Option<PathBuf>,
+    pub macros: Option<PathBuf>,
+}
+
+impl Overrides {
+    /// `XTL_TOOLSET_TARBALL` and `XTL_OAM_TARBALL`.
+    pub fn from_env() -> Overrides {
+        Overrides {
+            toolset: std::env::var_os("XTL_TOOLSET_TARBALL").map(PathBuf::from),
+            macros: std::env::var_os("XTL_OAM_TARBALL").map(PathBuf::from),
+        }
+    }
+}
+
+/// Assembles a Darwin SDK bundle: the macro server, the LLVM toolset, a filtered
+/// copy of Xcode's developer directory, and the metadata that ties them together.
+pub struct Builder {
+    pub input: Input,
+    pub output: PathBuf,
+    pub arch: Arch,
+    pub mode: Mode,
+    /// Injected, not read from the environment inside the builder: a build is
+    /// then reproducible, and tests do not share one process environment.
+    pub overrides: Overrides,
+}
+
+impl Builder {
+    pub async fn build(&self) -> Result<()> {
+        let sdk_version = current_sdk_version();
+
+        let _ = std::fs::remove_dir_all(&self.output);
+        std::fs::create_dir_all(&self.output)?;
+
+        self.install_macros(&self.output).await?;
+        self.install_toolset(&self.output).await?;
+        let dev = self.install_developer(&self.output)?;
+
+        let iphone_os = sdk_name(&dev, "iPhoneOS", "iPhoneOS")?;
+        let iphone_sim = sdk_name(&dev, "iPhoneSimulator", "iPhoneSimulator")?;
+        let mac_os = sdk_name(&dev, "MacOSX", "MacOSX")?;
+        println!("- {iphone_os}\n- {iphone_sim}\n- {mac_os}");
+
+        println!("[Writing metadata]");
+        std::fs::write(self.output.join("info.json"), INFO_JSON)?;
+        std::fs::write(self.output.join("toolset.json"), TOOLSET_JSON)?;
+        std::fs::write(self.output.join("toolset-swb.json"), TOOLSET_SWB_JSON)?;
+
+        let triple = |platform: &str, sdk: &str| Triple {
+            sdk_root_path: format!("Developer/Platforms/{platform}.platform/Developer/SDKs/{sdk}"),
+            include_search_paths: vec![format!(
+                "Developer/Platforms/{platform}.platform/Developer/usr/lib"
+            )],
+            library_search_paths: vec![format!(
+                "Developer/Platforms/{platform}.platform/Developer/usr/lib"
+            )],
+            swift_resources_path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
+                .to_owned(),
+            swift_static_resources_path:
+                "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift_static".to_owned(),
+            toolset_paths: vec!["toolset.json".to_owned()],
+        };
+        let definition = SdkDefinition {
+            schema_version: "4.0".to_owned(),
+            target_triples: BTreeMap::from([
+                ("arm64-apple-ios".to_owned(), triple("iPhoneOS", &iphone_os)),
+                (
+                    "arm64-apple-ios-simulator".to_owned(),
+                    triple("iPhoneSimulator", &iphone_sim),
+                ),
+                (
+                    "x86_64-apple-ios-simulator".to_owned(),
+                    triple("iPhoneSimulator", &iphone_sim),
+                ),
+                ("arm64-apple-macosx".to_owned(), triple("MacOSX", &mac_os)),
+                ("x86_64-apple-macosx".to_owned(), triple("MacOSX", &mac_os)),
+            ]),
+        };
+        std::fs::write(
+            self.output.join("swift-sdk.json"),
+            serde_json::to_vec(&definition).expect("SDK definition is serialisable"),
+        )?;
+        std::fs::write(
+            self.output.join("darwin-sdk-version.txt"),
+            format!("{sdk_version}\n"),
+        )?;
+        Ok(())
+    }
+
+    /// Unpack a `.tar.gz` into `dir`, which must not exist yet.
+    ///
+    /// `source` is a local stand-in for `url`, from [`Overrides`]: a directory
+    /// is copied, a file is unpacked.
+    async fn fetch_tarball(
+        &self,
+        url: &str,
+        dir: &Path,
+        display: &str,
+        source: Option<&Path>,
+    ) -> Result<()> {
+        std::fs::create_dir(dir)?;
+
+        if let Some(source) = source {
+            if source.is_dir() {
+                println!("[Copying {display}] {}", source.display());
+                copy_item(source, dir)?;
+                // Later steps write into the copy, and a mirror may be read-only.
+                make_writable(dir)?;
+                return Ok(());
+            }
+
+            println!("[Extracting {display}] {}", source.display());
+            spawn_tar(source, dir)?;
+            return Ok(());
+        }
+
+        println!("[Downloading {display}] {url}");
+        let response = reqwest::get(url).await?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(Error::msg(format!("Could not fetch tarball at {url}")));
+        }
+        let bytes = response.bytes().await?;
+        let archive = dir.join("download.tar.gz");
+        std::fs::write(&archive, &bytes)?;
+        let result = spawn_tar(&archive, dir);
+        let _ = std::fs::remove_file(&archive);
+        result
+    }
+
+    async fn install_toolset(&self, output: &Path) -> Result<()> {
+        let toolset = output.join("toolset");
+        let url = format!(
+            "https://github.com/xtool-org/darwin-tools-linux-llvm/releases/download/v{DARWIN_TOOLS_VERSION}/toolset-{}.tar.gz",
+            self.arch.as_str()
+        );
+        self.fetch_tarball(&url, &toolset, "toolset", self.overrides.toolset.as_deref())
+            .await?;
+
+        // Swift's swift-build backend expects an Apple-flavoured librarian for
+        // Apple platforms; it accepts `llvm-lib` when it is named explicitly.
+        std::fs::rename(toolset.join("bin/libtool"), toolset.join("bin/llvm-lib"))?;
+
+        let ld64 = toolset.join("bin/ld64.lld");
+        let orig = toolset.join("bin/orig");
+        std::fs::create_dir(&orig)?;
+        std::fs::rename(&ld64, orig.join("ld64.lld"))?;
+        std::fs::write(&ld64, LD64_TRAMPOLINE)?;
+        set_mode(&ld64, 0o755)
+    }
+
+    async fn install_macros(&self, output: &Path) -> Result<()> {
+        let url = format!(
+            "https://github.com/xtool-org/OpenAppleMacros/releases/download/v{OAM_VERSION}/OpenAppleMacrosServer-{}.tar.gz",
+            self.arch.as_str()
+        );
+        let macros = output.join("OpenAppleMacros");
+        self.fetch_tarball(
+            &url,
+            &macros,
+            "OpenAppleMacros",
+            self.overrides.macros.as_deref(),
+        )
+        .await?;
+
+        #[derive(Deserialize)]
+        struct MacrosInfo {
+            plugins: Vec<String>,
+        }
+        let info: MacrosInfo = serde_json::from_slice(&std::fs::read(macros.join("info.json"))?)?;
+
+        std::fs::rename(
+            macros.join("OpenAppleMacrosServer"),
+            output.join("OpenAppleMacrosServer"),
+        )?;
+        std::fs::remove_dir_all(&macros)?;
+
+        // One empty `lib<plugin>.so` per macro library: the files only have to
+        // exist so that swiftc believes it can load those plugins. The logic
+        // lives in the OpenAppleMacros server.
+        let plugins = output.join("OpenAppleMacrosPlugins");
+        std::fs::create_dir(&plugins)?;
+        for library in info.plugins {
+            std::fs::write(plugins.join(format!("lib{library}.so")), b"")?;
+        }
+        Ok(())
+    }
+
+    /// The filtered `Contents/Developer` tree, as `output/Developer`.
+    fn install_developer(&self, output: &Path) -> Result<PathBuf> {
+        let dev = output.join("Developer");
+        let app_dir: PathBuf;
+
+        match (&self.input, self.mode) {
+            (Input::Xip(path), _) => return Err(Error::msg(format!(
+                "Cannot build an SDK from the installer at '{}': unpack Xcode.app from the .xip and pass that directory.\n  \
+                 See 'xtool help sdk' for usage.",
+                path.display()
+            ))),
+            (Input::App(app), Mode::BuildSlim) => app_dir = app.clone(),
+            (Input::App(app), Mode::Update) => {
+                app_dir = app.clone();
+                // We own this copy, so drop what the SDK bundle does not need.
+                clean_up_xcode(&app_dir)?;
+            }
+            (Input::App(app), Mode::BuildNormal) => {
+                let expected = output.join("Xcode.app/Contents");
+                std::fs::create_dir_all(&expected)?;
+                println!("[Copying Xcode.app] This might take a minute...");
+                for child in EXPECTED_XCODE_CHILDREN {
+                    let source = app.join("Contents").join(child);
+                    if !source.exists() {
+                        return Err(Error::msg(format!(
+                            "The provided directory at '{}' does not appear to be a known version of Xcode: could not read '{}'",
+                            app.display(),
+                            source.display()
+                        )));
+                    }
+                    copy_item(&source, &expected.join(child))?;
+                }
+                app_dir = output.join("Xcode.app");
+            }
+        }
+
+        std::fs::create_dir(&dev)?;
+        let mut to_do = vec!["Contents/Developer".to_string()];
+        let mut count = 0usize;
+        while let Some(next) = to_do.pop() {
+            for child in std::fs::read_dir(app_dir.join(&next))? {
+                let child = child?;
+                let path = format!("{next}/{}", child.file_name().to_string_lossy());
+                if !is_wanted(&path) {
+                    continue;
+                }
+                count += 1;
+                if count % 100 == 0 {
+                    print!("\r[Installing SDKs] Installed {count} files");
+                }
+
+                let Some(inside) = path.strip_prefix("Contents/Developer/") else {
+                    continue;
+                };
+                if inside.is_empty() {
+                    continue;
+                }
+                let dest = dev.join(inside);
+                if child.path().metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                    to_do.push(path);
+                    std::fs::create_dir(&dest)?;
+                } else if self.mode.uses_hard_links() {
+                    // The bundle keeps Xcode.app, so don't store these files twice.
+                    std::fs::hard_link(child.path(), &dest)?;
+                } else {
+                    // A slim bundle has no Xcode.app, so its copies stand alone.
+                    std::fs::copy(child.path(), &dest)?;
+                }
+            }
+        }
+        println!("\r[Installing SDKs] Installed {count} files");
+
+        println!("[Finalizing SDKs]");
+        for platform in ["iPhoneOS", "MacOSX", "iPhoneSimulator"] {
+            let platform_dir = dev.join(format!("Platforms/{platform}.platform"));
+            patch_platform_manifest(&platform_dir.join("Info.plist"))?;
+
+            // XCTest and Testing live in the *.platform directory rather than in
+            // the SDK, and Xcode adds those paths only when building tests.
+            // SwiftPM has no framework search paths outside macOS, so the
+            // frameworks are symlinked into the SDK and the platform's `usr/lib`
+            // is listed as an include/library path in `swift-sdk.json`.
+            let lib = "../../../../../Library";
+            let frameworks = platform_dir.join(format!(
+                "Developer/SDKs/{platform}.sdk/System/Library/Frameworks"
+            ));
+            for (name, target) in [
+                (
+                    "Testing.framework",
+                    format!("{lib}/Frameworks/Testing.framework"),
+                ),
+                (
+                    "XCTest.framework",
+                    format!("{lib}/Frameworks/XCTest.framework"),
+                ),
+                (
+                    "XCUIAutomation.framework",
+                    format!("{lib}/Frameworks/XCUIAutomation.framework"),
+                ),
+                (
+                    "XCTestCore.framework",
+                    format!("{lib}/PrivateFrameworks/XCTestCore.framework"),
+                ),
+            ] {
+                symlink(&frameworks.join(name), &target)?;
+            }
+
+            // Point swiftc's plugin server and plugin directory at OpenAppleMacros.
+            let bin = platform_dir.join("Developer/usr/bin");
+            std::fs::create_dir_all(&bin)?;
+            symlink(
+                &bin.join("swift-plugin-server"),
+                "../../../../../../OpenAppleMacrosServer",
+            )?;
+
+            let host = platform_dir.join("Developer/usr/lib/swift/host");
+            std::fs::create_dir_all(&host)?;
+            symlink(
+                &host.join("plugins"),
+                "../../../../../../../../OpenAppleMacrosPlugins",
+            )?;
+        }
+
+        // The intrinsics in here depend on the host's LLVM version, so the
+        // installer replaces them with the host's own clang resource directory.
+        let _ = std::fs::remove_dir_all(
+            dev.join("Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/include"),
+        );
+
+        Ok(dev)
+    }
+}
+
+/// Unrecognised children of `Xcode.app/Contents`, for a copy we own.
+///
+/// Conservative on purpose: anything that a future xtool might need is kept, so
+/// that in-place SDK updates keep working.
+fn clean_up_xcode(app_dir: &Path) -> Result<()> {
+    let contents = app_dir.join("Contents");
+    let names: Vec<String> = std::fs::read_dir(&contents)?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::result::Result<_, Error>>()?;
+    let missing: Vec<&str> = EXPECTED_XCODE_CHILDREN
+        .iter()
+        .copied()
+        .filter(|child| !names.iter().any(|n| n == child))
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::msg(format!(
+            "Unrecognized xip layout: missing {}",
+            missing.join(", ")
+        )));
+    }
+    for name in names {
+        if !EXPECTED_XCODE_CHILDREN.contains(&name.as_str()) {
+            let path = contents.join(&name);
+            if path.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn spawn_tar(archive: &Path, dir: &Path) -> Result<()> {
+    let status = Command::new("tar")
+        .args(["xzf", &archive.to_string_lossy()])
+        .current_dir(dir)
+        .status()?;
+    if !status.success() {
+        return Err(Error::msg(format!(
+            "`tar xzf {}` failed",
+            archive.display()
+        )));
+    }
+    Ok(())
+}
+
+fn make_writable(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            make_writable(&path)?;
+        }
+        let mode = std::fs::metadata(&path)?.permissions().mode() | 0o200;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Create `link` pointing at `target`, replacing anything already there.
+fn symlink(link: &Path, target: &str) -> Result<()> {
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(link);
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(())
+}
+
+/// Where SwiftPM keeps its configuration, following Swift's own rule:
+/// `$XDG_CONFIG_HOME/swiftpm`, else `~/.swiftpm`.
+pub fn swiftpm_dir(
+    environment: &BTreeMap<String, String>,
+    home_directory: &Path,
+) -> Result<PathBuf> {
+    if let Some(config) = environment.get("XDG_CONFIG_HOME") {
+        let path = Path::new(config);
+        if !path.is_absolute() {
+            return Err(Error::msg(format!(
+                "XDG_CONFIG_HOME must be an absolute path: '{config}'"
+            )));
+        }
+        return Ok(path.join("swiftpm"));
+    }
+    Ok(home_directory.join(".swiftpm"))
+}
+
+/// The directory SwiftPM scans for artifact bundles; installing here is what
+/// makes `--swift-sdk darwin` resolve without registering anything.
+pub fn swift_sdks_dir(
+    environment: &BTreeMap<String, String>,
+    home_directory: &Path,
+) -> Result<PathBuf> {
+    Ok(swiftpm_dir(environment, home_directory)?.join("swift-sdks"))
+}
+
+fn current_environment() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+fn current_home() -> Result<PathBuf> {
+    dirs::home_dir().ok_or_else(|| Error::msg("cannot find your home directory; set $HOME"))
+}
+
+/// How much of Xcode an installed bundle retains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// Too old to update: built before the slim/normal split.
+    Legacy,
+    /// Only the files xtool uses; cannot be updated in place.
+    Slim,
+    /// Retains a copy of Xcode.app, so it can be updated in place.
+    Normal,
+}
+
+impl std::fmt::Display for Flavor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Legacy => "legacy",
+            Self::Slim => "slim",
+            Self::Normal => "normal",
+        })
+    }
+}
+
+/// An installed Darwin SDK bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DarwinSDK {
+    pub bundle: PathBuf,
+    pub version: String,
+    pub flavor: Flavor,
+}
+
+impl DarwinSDK {
+    /// Read a bundle, or `None` when the directory is not a Darwin SDK.
+    pub fn new(bundle: &Path) -> Option<DarwinSDK> {
+        let version = match std::fs::read(bundle.join("darwin-sdk-version.txt")) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+            Err(_) => {
+                let name = bundle.file_name().map(|n| n.to_string_lossy().into_owned());
+                match name.as_deref() {
+                    Some("darwin.xtoolsdk")
+                    | Some("darwin.artifactbundle")
+                    | Some("darwin.artifactbundle.tmp") => "develop".to_owned(),
+                    _ => return None,
+                }
+            }
+        };
+        let flavor = if version == "develop" {
+            Flavor::Legacy
+        } else if bundle.join("Xcode.app").is_dir() {
+            Flavor::Normal
+        } else {
+            Flavor::Slim
+        };
+        Some(DarwinSDK {
+            bundle: bundle.to_path_buf(),
+            version,
+            flavor,
+        })
+    }
+
+    /// The bundle SwiftPM sees, when it exists.
+    pub fn current() -> Result<Option<DarwinSDK>> {
+        let bundle =
+            swift_sdks_dir(&current_environment(), &current_home()?)?.join("darwin.artifactbundle");
+        Ok(bundle.is_dir().then(|| DarwinSDK::new(&bundle)).flatten())
+    }
+
+    pub fn is_up_to_date(&self) -> bool {
+        self.version == current_sdk_version()
+    }
+
+    pub fn remove(&self) -> Result<()> {
+        Ok(std::fs::remove_dir_all(&self.bundle)?)
+    }
+}
+
+/// A bundle being built in SwiftPM's SDKs directory, moved into place by
+/// [`TemporaryBundle::install`]. Removed on drop if installation never ran.
+pub struct TemporaryBundle {
+    pub url: PathBuf,
+}
+
+impl TemporaryBundle {
+    pub fn prepare() -> Result<TemporaryBundle> {
+        let sdks = swift_sdks_dir(&current_environment(), &current_home()?)?;
+        std::fs::create_dir_all(&sdks)?;
+        let bundle = sdks.join("darwin.artifactbundle.tmp");
+        let _ = std::fs::remove_dir_all(&bundle);
+        Ok(TemporaryBundle { url: bundle })
+    }
+
+    /// Take a prebuilt `darwin.xtoolsdk` bundle, as `xtool sdk build` writes it.
+    pub fn adopt(&self, prebuilt: &Path) -> Result<()> {
+        copy_item(prebuilt, &self.url)
+    }
+
+    /// Copy the host's clang resource headers in, because the intrinsics differ
+    /// by LLVM version, then move the bundle onto its final path.
+    pub async fn install(self) -> Result<()> {
+        if DarwinSDK::new(&self.url).is_none() {
+            return Err(Error::msg(format!(
+                "Invalid Darwin SDK at '{}'",
+                self.url.display()
+            )));
+        }
+        add_host_clang_resource_dir(&self.url)?;
+        let destination = self
+            .url
+            .parent()
+            .ok_or_else(|| Error::msg("SDK path has no parent"))?
+            .join("darwin.artifactbundle");
+        let _ = std::fs::remove_dir_all(&destination);
+        std::fs::rename(&self.url, &destination)?;
+        Ok(())
+    }
+}
+
+impl Drop for TemporaryBundle {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.url);
+    }
+}
+
+fn swiftc_binary() -> Result<PathBuf> {
+    if let Some(swiftc) = crate::toolchain::which("swiftc") {
+        return Ok(swiftc);
+    }
+    let swift = crate::toolchain::swift_binary()?;
+    swift
+        .parent()
+        .map(|dir| dir.join("swiftc"))
+        .filter(|cand| cand.is_file())
+        .ok_or_else(|| Error::msg("cannot find `swiftc` next to the `swift` driver"))
+}
+
+fn add_host_clang_resource_dir(sdk: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct SwiftTargetInfo {
+        paths: Paths,
+    }
+    #[derive(Deserialize)]
+    struct Paths {
+        #[serde(rename = "runtimeResourcePath")]
+        runtime_resource_path: String,
+    }
+
+    let output = Command::new(swiftc_binary()?)
+        .arg("-print-target-info")
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::msg("`swiftc -print-target-info` failed"));
+    }
+    let info: SwiftTargetInfo = serde_json::from_slice(&output.stdout)?;
+    let host_include = Path::new(&info.paths.runtime_resource_path).join("clang/include");
+    copy_item(
+        &host_include,
+        &sdk.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/include"),
+    )
+}
