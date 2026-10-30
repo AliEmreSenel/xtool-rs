@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 use plist::{Dictionary, Value};
 use serde::Deserialize;
@@ -346,10 +347,20 @@ struct Icon {
 /// Targets already built: project file and target id, to the product path.
 type Built = BTreeMap<(PathBuf, String), Option<PathBuf>>;
 
+/// Which project file and target id produce a product file name, so a build can
+/// find the target behind a library it links.
+type Producers = BTreeMap<String, (PathBuf, String)>;
+
 /// One build: the toolchain and SDK, the directories, and what is already built.
 struct Context<'a> {
     tools: &'a Tools,
     sdk: &'a SdkPaths,
+    /// The project the requested target belongs to.
+    root: &'a Project,
+    /// Nested `.xcodeproj` files the build has opened, keyed by path.
+    projects: BTreeMap<PathBuf, Rc<Project>>,
+    /// Every target's product file name, so a linked file finds its producer.
+    producers: Producers,
     /// `BUILT_PRODUCTS_DIR`: every target's product lands here, the way Xcode's
     /// `Release-iphoneos` directory holds the whole build's.
     products: PathBuf,
@@ -397,9 +408,12 @@ impl<'a> Context<'a> {
             .to_owned();
         let sdk_version: String = stem.chars().skip_while(|c| !c.is_ascii_digit()).collect();
 
-        let context = Context {
+        let mut context = Context {
             tools: request.tools,
             sdk: request.sdk,
+            root: request.target.project(),
+            projects: BTreeMap::new(),
+            producers: Producers::new(),
             products,
             work,
             bin: request.out_dir.join("bin"),
@@ -411,8 +425,88 @@ impl<'a> Context<'a> {
             built: Built::new(),
             scripts: 0,
         };
+        context.register(request.target.project());
         context.write_shims()?;
         Ok(context)
+    }
+
+    /// Every product name one target of `project` builds. Xcode's implicit
+    /// dependencies come from these: a framework phase that names a file the
+    /// build produces gets that target built first, dependency edge or not.
+    fn register(&mut self, project: &Project) {
+        for target in project.targets() {
+            if let Some(file) = target.product_file_name() {
+                self.producers
+                    .entry(file)
+                    .or_insert_with(|| (project.path().to_path_buf(), target.id().to_owned()));
+            }
+        }
+    }
+
+    /// A nested project, opened once and registered once.
+    fn opened(&mut self, path: &Path) -> Result<Rc<Project>> {
+        if let Some(known) = self.projects.get(path) {
+            return Ok(known.clone());
+        }
+        let opened = Rc::new(Project::open(path)?);
+        self.register(&opened);
+        self.projects.insert(path.to_path_buf(), opened.clone());
+        Ok(opened)
+    }
+
+    /// Build one target by project path and id. A nested project is taken out
+    /// of the registry for the duration, so the target built here does not
+    /// borrow the build it runs on.
+    fn build_target_in(
+        &mut self,
+        path: &Path,
+        id: &str,
+        configuration: Option<&str>,
+    ) -> Result<()> {
+        if path == self.root.path() {
+            if let Some(target) = self.root.target_by_id(id) {
+                self.build_target(&target, configuration)?;
+            }
+            return Ok(());
+        }
+        let Some(owned) = self.projects.remove(path) else {
+            return Ok(());
+        };
+        let result = match owned.target_by_id(id) {
+            Some(target) => self.build_target(&target, configuration).map(|_| ()),
+            None => Ok(()),
+        };
+        self.projects.insert(path.to_path_buf(), owned);
+        result
+    }
+
+    /// Build the targets behind the libraries a link reads from the build's own
+    /// products directory, which is how an app links a library its project
+    /// never declared a dependency on.
+    fn build_implicit(&mut self, links: &[Link], configuration: &str) -> Result<()> {
+        let mut wanted = Vec::new();
+        for link in links {
+            if let Link::StaticLibrary(path) | Link::Dylib(path) = link {
+                if path.parent() != Some(self.products.as_path()) {
+                    continue;
+                }
+                let Some(name) = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                if let Some(owner) = self.producers.get(&name) {
+                    if !self.built.contains_key(owner) {
+                        wanted.push(owner.clone());
+                    }
+                }
+            }
+        }
+        for (path, id) in wanted {
+            self.build_target_in(&path, &id, Some(configuration))?;
+        }
+        Ok(())
     }
 
     fn warn(&mut self, message: String) {
@@ -518,7 +612,7 @@ impl<'a> Context<'a> {
                 Ok(())
             }
             Dependency::Project { project, target } => {
-                let sub = Project::open(project)?;
+                let sub = self.opened(project)?;
                 match sub.target(target) {
                     Some(sub_target) => {
                         self.build_target(&sub_target, configuration)?;
@@ -601,6 +695,9 @@ impl<'a> Context<'a> {
             }
         }
 
+        // A library the build itself produces is built before the link reads
+        // it, which is Xcode's implicit dependency at work.
+        self.build_implicit(&links, settings.configuration())?;
         let binary = dir.join(&executable);
         if swift.is_empty() {
             let job = self.job(settings, work);
