@@ -989,15 +989,25 @@ exec "$BIN/$tool" "$@"
         );
         write_script(&self.bin.join("xcrun"), &xcrun)?;
 
+        // A build tool that runs a plain `clang` gets this build's compiler:
+        // the triple, the SDK and the linker. Meson asks the compiler which
+        // linker it links with, and the host's GNU ld cannot answer for a
+        // Mach-O target, so the shim names the toolset's, the way a link job
+        // does when it drives clang itself.
+        let ld = match &self.sdk.linker {
+            Some(ld) => format!(" -fuse-ld={}", quote(ld)),
+            None => String::new(),
+        };
         for name in ["clang", "clang++"] {
             let real = quote(&self.tools.toolchain_bin.join(name));
             write_script(
                 &self.bin.join(name),
                 &format!(
-                    "#!/bin/sh\nexec {real} -target {triple} -isysroot {sdk} \"$@\"\n",
+                    "#!/bin/sh\nexec {real} -target {triple} -isysroot {sdk}{ld} \"$@\"\n",
                     real = real,
                     triple = self.triple,
                     sdk = sdk,
+                    ld = ld,
                 ),
             )?;
         }
