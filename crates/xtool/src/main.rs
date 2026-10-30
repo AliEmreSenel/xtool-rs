@@ -1458,9 +1458,6 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 out_dir: &out,
                 tools: &tools,
             })?;
-            for warning in &build.warnings {
-                println!("warning: {warning}");
-            }
 
             // Only signing and install need a device, so a plain build runs
             // with no iPhone plugged in.

@@ -564,8 +564,10 @@ impl<'a> Target<'a> {
                 .map(str::to_owned)
                 .collect(),
             working_directory: normalize(&working_directory),
+            // The tool gets the settings table, as `xcodebuild` passes it;
+            // only an explicit no keeps it out.
             pass_settings_in_environment: self.dict.int("passBuildSettingsInEnvironment")
-                == Some(1),
+                != Some(0),
         })
     }
 
@@ -600,19 +602,35 @@ impl<'a> Target<'a> {
             .or_else(|| self.project.default_configuration());
         let name = name.as_deref();
 
-        let project_settings = settings_of(pick_configuration(&project_list, name));
+        let project_config = pick_configuration(&project_list, name);
         let target_config = pick_configuration(&target_list, name);
+        let project_settings = settings_of(project_config);
         let target_settings = settings_of(target_config);
 
-        // An xcconfig sits between the project and the target, so the target
-        // overrides the file and the file overrides the project.
-        let mut xcconfig = Dictionary::new();
-        if let Some(path) = base_configuration(target_config, self.project) {
-            let mut visited = Vec::new();
-            parse_xcconfig(&path, &mut xcconfig, &mut visited)?;
-        }
+        // Each configuration can draw its settings from an xcconfig file.
+        let file = |config: Option<&Dictionary>| -> Result<Dictionary> {
+            let mut map = Dictionary::new();
+            if let Some(path) = base_configuration(config, self.project) {
+                let mut visited = Vec::new();
+                parse_xcconfig(&path, &mut map, &mut visited)?;
+            }
+            Ok(map)
+        };
+        let project_xcconfig = file(project_config)?;
+        let target_xcconfig = file(target_config)?;
 
-        let map = merge_layers([&project_settings, &xcconfig, &target_settings]);
+        // An xcconfig sits under the settings that name it and the project
+        // under the target, which is the order a build reads them in: the
+        // project's file, the target's file, the project, the target. A
+        // project that keeps shared settings in the project's own xcconfig —
+        // where `MESON_BUILD_DIR` and friends live — is invisible without the
+        // first layer.
+        let map = merge_layers([
+            &project_xcconfig,
+            &target_xcconfig,
+            &project_settings,
+            &target_settings,
+        ]);
 
         let configuration = target_config
             .and_then(|c| c.str("name"))
@@ -1137,9 +1155,15 @@ impl Settings {
             .unwrap_or_else(|| crate::pack::MIN_OS_VERSION.to_owned())
     }
 
-    /// The `SDKROOT` setting: the SDK *name*, e.g. `iphoneos`.
+    /// The SDKROOT *setting*: a name like `iphoneos`, `iphoneos18.2` or
+    /// `macosx`. The built-in variable of the same name is the SDK directory,
+    /// so this reads the settings table alone; a target declaring no SDKROOT
+    /// builds for the device, the way Xcode's own default does.
     pub fn sdk_setting(&self) -> String {
-        self.get("SDKROOT").unwrap_or_else(|| "iphoneos".to_owned())
+        self.map
+            .str("SDKROOT")
+            .map(|value| self.expand(value, 0))
+            .unwrap_or_else(|| "iphoneos".to_owned())
     }
 
     pub fn archs(&self) -> Vec<String> {
@@ -1629,9 +1653,15 @@ pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathB
         if key.contains('[') {
             continue;
         }
+        // A trailing `;` ends the line; it is punctuation, not part of the
+        // value. `GCC_C_LANGUAGE_STANDARD = gnu11;` means `gnu11`, and passing
+        // the semicolon through asks the compiler for a `-std=gnu11` it does
+        // not have.
+        //
         // An empty value clears the setting; recording it as empty is what a
         // merge needs.
-        out.insert(key.to_owned(), Value::from(value.trim()));
+        let value = value.trim().trim_end_matches(';').trim_end();
+        out.insert(key.to_owned(), Value::from(value));
     }
     Ok(())
 }
@@ -1849,7 +1879,7 @@ mod tests {
         let file = dir.join("a.xcconfig");
         std::fs::write(
             &file,
-            "ENABLE_BITCODE = NO // no idea why\n#include \"b.xcconfig\" // from here\nOTHER_CFLAGS = -DA\n",
+            "ENABLE_BITCODE = NO // no idea why\n#include \"b.xcconfig\" // from here\nOTHER_CFLAGS = -DA\nGCC_C_LANGUAGE_STANDARD = gnu11;\n",
         )
         .expect("write");
         std::fs::write(dir.join("b.xcconfig"), "SDKROOT = iphoneos // sdk\n").expect("write");
@@ -1858,6 +1888,7 @@ mod tests {
         assert_eq!(out.str("ENABLE_BITCODE"), Some("NO"));
         assert_eq!(out.str("OTHER_CFLAGS"), Some("-DA"));
         assert_eq!(out.str("SDKROOT"), Some("iphoneos"), "included through");
+        assert_eq!(out.str("GCC_C_LANGUAGE_STANDARD"), Some("gnu11"), "no ;");
         std::fs::remove_dir_all(&dir).expect("clean");
     }
 
@@ -1915,6 +1946,17 @@ mod tests {
             built_products: None,
             configuration: "Debug".to_owned(),
         }
+    }
+
+    #[test]
+    fn sdk_setting_reads_the_setting_not_the_sdk_directory() {
+        // `$(SDKROOT)` expands to the SDK directory while the SDKROOT setting
+        // names the SDK. Reading the built-in skipped every target that leaves
+        // SDKROOT to the default.
+        assert_eq!(settings(Dictionary::new()).sdk_setting(), "iphoneos");
+        let mut map = Dictionary::new();
+        map.insert("SDKROOT".to_owned(), Value::from("macosx"));
+        assert_eq!(settings(map).sdk_setting(), "macosx");
     }
 
     #[test]

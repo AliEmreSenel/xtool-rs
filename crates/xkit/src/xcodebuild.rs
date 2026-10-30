@@ -509,7 +509,10 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
+    /// Report a warning as it happens. A build that stops on an error has no
+    /// end to report them at, and the reason it stopped is usually one of them.
     fn warn(&mut self, message: String) {
+        println!("warning: {message}");
         self.warnings.push(message);
     }
 
@@ -552,11 +555,13 @@ impl<'a> Context<'a> {
             self.warn(format!("{} is a test target: not built", target.name()));
             return Ok(Product::Nothing);
         }
-        if settings.sdk_setting() != "iphoneos" {
+        // SDKROOT is a name, and a versioned one counts: iphoneos18.2 is a
+        // device SDK as much as plain iphoneos is.
+        let sdk = settings.sdk_setting();
+        if !sdk.starts_with("iphoneos") {
             self.warn(format!(
-                "{} builds for {}; only iphoneos is built here",
-                target.name(),
-                settings.sdk_setting()
+                "{} builds for {sdk}; only iphoneos is built here",
+                target.name()
             ));
             return Ok(Product::Nothing);
         }
@@ -802,7 +807,7 @@ impl<'a> Context<'a> {
                 work,
                 tool.pass_settings_in_environment,
             ));
-        tracing::info!(
+        println!(
             "running {} {}",
             tool.program.display(),
             tool.arguments.join(" ")
