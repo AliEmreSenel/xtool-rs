@@ -228,15 +228,17 @@ fn the_layout_of_a_real_installer_unpacks() {
     );
 }
 
-/// Apple's archive names some paths twice, and a link refuses a name that is
-/// already taken: the later member has to win, the way `xip --extract` does.
+/// Apple's archive stores every member's data, the one that repeats an inode
+/// included, so a reader that links a repeated name has to consume its bytes.
+/// Skipping them leaves the next header mid-file, where the bytes are data and
+/// not a cpio header.
 #[test]
 fn a_path_named_twice_is_written_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = member("a/file", 0o100644, b"payload");
     first.ino = 5;
     first.nlink = 2;
-    let mut second = member("a/file", 0o100644, b"");
+    let mut second = member("a/file", 0o100644, b"payload");
     second.ino = 5;
     second.nlink = 2;
     let archive = dir.path().join("twice.xip");
@@ -246,6 +248,7 @@ fn a_path_named_twice_is_written_once() {
             member("a", 0o040755, b""),
             first,
             second,
+            member("a/next", 0o100644, b"next"),
             trailer(),
         ])),
     )
@@ -256,6 +259,11 @@ fn a_path_named_twice_is_written_once() {
     xip::extract(&archive, &out, |_, _| {}).unwrap();
 
     assert_eq!(read(&out.join("a/file")), "payload");
+    assert_eq!(
+        read(&out.join("a/next")),
+        "next",
+        "the repeated member's data is consumed, not parsed"
+    );
 }
 
 #[test]

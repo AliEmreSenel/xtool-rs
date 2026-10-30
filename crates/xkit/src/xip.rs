@@ -285,7 +285,8 @@ fn lzma_decompress(segment: &[u8], expected: u64) -> Result<Vec<u8>> {
 /// written in the order they arrive; a file's contents are streamed to disk
 /// rather than buffered, because Xcode ships multi-gigabyte files.
 fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>) -> Result<()> {
-    // cpio keeps one copy of a hard-linked file's data, at its first member.
+    // The first member to use an inode writes the file; the members that
+    // repeat it link to it, and carry their own copy of its data.
     let mut inodes: HashMap<(usize, usize), PathBuf> = HashMap::new();
     let mut header = [0u8; CPIO_HEADER];
 
@@ -336,6 +337,11 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
         // Xcode.app links one copy of a framework into several platforms, so
         // copying these would triple the size of an SDK.
         if let Some(original) = inodes.get(&(dev, ino)) {
+            // Every member carries its own copy of the data, a repeated inode
+            // included, so its bytes have to be consumed even when the name
+            // only gains a link; skipping them desynchronises every header
+            // that follows.
+            io::copy(&mut stream.take(filesize), &mut io::sink())?;
             // A path named twice by one inode is already the data this member
             // describes, so there is nothing left to write.
             if original != &dest {
