@@ -305,6 +305,119 @@ pub fn iphoneos_sdk(bundle: &Path) -> Result<PathBuf> {
     Ok(dev.join(format!("Platforms/iPhoneOS.platform/Developer/SDKs/{name}")))
 }
 
+/// What a build reads from an installed Darwin SDK bundle for one triple: the
+/// SDK directory, the Swift resources and the search paths the bundle's
+/// `swift-sdk.json` declares, plus the linker its `toolset.json` names. SwiftPM
+/// reads the same files for `--swift-sdk`; a build that drives the compilers by
+/// hand has to read them too.
+pub struct SdkPaths {
+    /// The bundle directory.
+    pub bundle: PathBuf,
+    /// The SDK directory, for `-sdk` and `-isysroot`.
+    pub sdk: PathBuf,
+    /// The bundle's Swift resources, for `-resource-dir`.
+    pub swift_resources: PathBuf,
+    /// Include directories the bundle declares, for `-I`.
+    pub includes: Vec<PathBuf>,
+    /// Library directories the bundle declares, for `-L`.
+    pub libraries: Vec<PathBuf>,
+    /// The toolset's binaries, for `-tools-directory`.
+    pub tools_dir: PathBuf,
+    /// The toolset's linker, for swiftc's `-ld-path`.
+    pub linker: Option<PathBuf>,
+}
+
+impl SdkPaths {
+    /// Read the bundle's `swift-sdk.json` for one target triple. The bundle
+    /// registers an SDK per platform (`arm64-apple-ios`); a build's triple
+    /// carries the deployment target on the end, which the bundle does not know.
+    pub fn for_triple(bundle: &Path, triple: &str) -> Result<SdkPaths> {
+        let file = bundle.join("swift-sdk.json");
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
+        let key = sdk_key(triple);
+        let entry = value
+            .get("targetTriples")
+            .and_then(|triples| triples.get(key.as_str()))
+            .ok_or_else(|| Error::msg(format!("{} has no SDK for {key}", bundle.display())))?;
+        let joined = |name: &str| {
+            entry
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(|path| bundle.join(path))
+        };
+        let list = |name: &str| {
+            entry
+                .get(name)
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(|path| bundle.join(path))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let sdk = joined("sdkRootPath")
+            .ok_or_else(|| Error::msg(format!("{} names no sdkRootPath", file.display())))?;
+        let swift_resources = joined("swiftResourcesPath")
+            .ok_or_else(|| Error::msg(format!("{} names no swiftResourcesPath", file.display())))?;
+        let toolset = entry
+            .get("toolsetPaths")
+            .and_then(|v| v.as_array())
+            .and_then(|items| items.first())
+            .and_then(|item| item.as_str())
+            .map(|path| bundle.join(path));
+        let (tools_dir, linker) = match toolset {
+            Some(toolset) => toolset_paths(&toolset),
+            None => (bundle.join("toolset/bin"), None),
+        };
+        Ok(SdkPaths {
+            bundle: bundle.to_path_buf(),
+            sdk,
+            swift_resources,
+            includes: list("includeSearchPaths"),
+            libraries: list("librarySearchPaths"),
+            tools_dir,
+            linker,
+        })
+    }
+}
+
+/// The bundle key a target triple is registered under. The OS version is a
+/// per-build choice, so `arm64-apple-ios17.0` reads the `arm64-apple-ios` SDK.
+fn sdk_key(triple: &str) -> String {
+    let mut parts: Vec<&str> = triple.split('-').collect();
+    if let Some(os) = parts.get_mut(2) {
+        let cut = os.find(|c: char| c.is_ascii_digit()).unwrap_or(os.len());
+        *os = &os[..cut];
+    }
+    parts.join("-")
+}
+
+/// The toolset's binary directory and linker, from its JSON. A toolset that
+/// cannot be read names no linker; the driver's own default then links the build.
+fn toolset_paths(toolset: &Path) -> (PathBuf, Option<PathBuf>) {
+    let text = std::fs::read_to_string(toolset).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let dir = toolset.parent().unwrap_or(Path::new(""));
+    let root = value
+        .get("rootPath")
+        .and_then(|v| v.as_str())
+        .map(|path| dir.join(path))
+        .unwrap_or_else(|| dir.join("bin"));
+    let linker = value
+        .get("linker")
+        .and_then(|linker| linker.get("path"))
+        .and_then(|path| path.as_str())
+        .map(|path| root.join(path))
+        .filter(|path| path.is_file());
+    (root, linker)
+}
+
 /// The `swift-sdk.json` payload: one SDK root per target triple.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1172,4 +1285,72 @@ fn add_host_clang_resource_dir(sdk: &Path) -> Result<()> {
         &host_include,
         &sdk.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/include"),
     )
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn triples_find_the_platform_sdk() {
+        assert_eq!(sdk_key("arm64-apple-ios17.0"), "arm64-apple-ios");
+        assert_eq!(sdk_key("arm64-apple-ios"), "arm64-apple-ios");
+        assert_eq!(
+            sdk_key("x86_64-apple-ios17.0-simulator"),
+            "x86_64-apple-ios-simulator"
+        );
+        assert_eq!(sdk_key("arm64-apple-macosx15.0"), "arm64-apple-macosx");
+    }
+
+    /// A bundle written by the builder's own JSON, read back for a triple.
+    #[test]
+    fn a_bundle_names_its_sdk_resources_and_linker() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path();
+        std::fs::write(
+            bundle.join("swift-sdk.json"),
+            r#"{"schemaVersion":"4.0","targetTriples":{"arm64-apple-ios":{
+                "sdkRootPath":"Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk",
+                "includeSearchPaths":["Developer/Platforms/iPhoneOS.platform/Developer/usr/lib"],
+                "librarySearchPaths":["Developer/Platforms/iPhoneOS.platform/Developer/usr/lib"],
+                "swiftResourcesPath":"Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift",
+                "swiftStaticResourcesPath":"Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift_static",
+                "toolsetPaths":["toolset.json"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(bundle.join("toolset.json"), TOOLSET_JSON).unwrap();
+        let bin = bundle.join("toolset/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("ld64.lld"), "#!/bin/sh\n").unwrap();
+
+        let paths = SdkPaths::for_triple(bundle, "arm64-apple-ios17.0").unwrap();
+        assert_eq!(
+            paths.sdk,
+            bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk")
+        );
+        assert_eq!(
+            paths.swift_resources,
+            bundle.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift")
+        );
+        assert_eq!(
+            paths.includes,
+            vec![bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/usr/lib")]
+        );
+        assert_eq!(paths.libraries, paths.includes);
+        assert_eq!(paths.tools_dir, bin);
+        assert_eq!(paths.linker, Some(bin.join("ld64.lld")));
+
+        // A triple the bundle has no SDK for is an error, not a guess.
+        assert!(SdkPaths::for_triple(bundle, "arm64-apple-tvos1.0").is_err());
+    }
+
+    #[test]
+    fn a_broken_toolset_names_no_linker() {
+        let root = tempfile::tempdir().unwrap();
+        let toolset = root.path().join("toolset.json");
+        std::fs::write(&toolset, "not json").unwrap();
+        let (dir, linker) = toolset_paths(&toolset);
+        assert_eq!(dir, root.path().join("bin"));
+        assert_eq!(linker, None);
+    }
 }

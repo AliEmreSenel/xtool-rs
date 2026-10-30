@@ -94,7 +94,7 @@ xtool sdk install|update|remove|build|status|list
 xtool new [name]                  create a SwiftPM iOS project
 xtool dev build|run|build-server  build (and package) / build+install / editor build server
 xtool dev generate-xcode-project  write the Xcode project an editor opens
-xtool project list|info [path]    read a real .xcodeproj: targets, files, settings
+xtool project list|info|build [path]   read and build a real .xcodeproj
 xtool devices [--usb|--network] [--no-wait]
 xtool install <path.ipa|.app>     upload through AFC and install
 xtool uninstall <bundleID>
@@ -125,8 +125,20 @@ as a build would see them — the project settings, the configuration's xcconfig
 and the target's own settings merged in that order, `$(inherited)` pulling each
 layer into the one above it, `$(VAR)` expanded against the result. Targets,
 phases, build files and file references are walked the way Xcode walks them, so
-`SOURCE_ROOT`, `SDKROOT` and group-relative paths resolve to real files. It is a
-read: building a pbxproj target is not implemented yet.
+`SOURCE_ROOT`, `SDKROOT` and group-relative paths resolve to real files.
+
+`project build` compiles and links the app target and assembles its `.app`:
+clang compiles the C-family sources, swiftc compiles every Swift source as one
+module and links the binary together with those objects and the target's
+frameworks, and the bundle carries the project's own Info.plist (its `$(VAR)`
+settings expanded), its resources and its entitlements. `--sign` provisions and
+signs the bundle and `--install` puts it on a device, as `dev` does for SwiftPM
+projects.
+
+Two Xcode build tools have no Linux equivalent, so a bundle that needs them
+hears it as a build warning, never as a silent gap: an asset catalog is not
+compiled (there is no `actool`; the app icon is extracted as a PNG) and
+`.metal` sources are not compiled.
 
 Project settings come from `xtool.yml` in the working directory (`version`,
 `orgID`/`orgId`, `bundleID`/`bundleId`, `product`, `iconPath`, `resources`,

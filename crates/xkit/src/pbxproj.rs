@@ -57,9 +57,9 @@ impl Project {
         } else {
             path.to_path_buf()
         };
-        let file = file.canonicalize().map_err(|e| {
-            Error::msg(format!("cannot read {}: {e}", file.display()))
-        })?;
+        let file = file
+            .canonicalize()
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
         let text = std::fs::read_to_string(&file)
             .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
         Self::parse(&text, &file)

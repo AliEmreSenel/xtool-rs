@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use xkit::{
-    ds, gs, lsp, mobdev, model, pack, paths, pbxproj, provision, sdk, sign, toolchain,
+    ds, gs, lsp, mobdev, model, pack, paths, pbxproj, provision, sdk, sign, toolchain, xcodebuild,
     xcodeproject, Error, Result as XResult,
 };
 
@@ -245,6 +245,31 @@ enum ProjectCmd {
         #[arg(short, long)]
         configuration: Option<String>,
     },
+    /// Compile, link and bundle the app target
+    Build {
+        /// The .xcodeproj to build; the one in this directory when omitted
+        path: Option<PathBuf>,
+        /// The target to build; the app target when omitted
+        #[arg(short, long)]
+        target: Option<String>,
+        /// The configuration to build; the project's default when omitted
+        #[arg(short, long)]
+        configuration: Option<String>,
+        /// Where the built bundle goes
+        #[arg(long, default_value = "xtool")]
+        out: PathBuf,
+        /// Zip the bundle as an .ipa as well
+        #[arg(long)]
+        ipa: bool,
+        /// Select a provisioning profile and identity, then sign the bundle
+        #[arg(short, long)]
+        sign: bool,
+        /// Install on the device after building
+        #[arg(short, long)]
+        install: bool,
+        #[command(flatten)]
+        conn: Connection,
+    },
 }
 
 #[derive(Subcommand)]
@@ -416,7 +441,7 @@ async fn main() -> Result<()> {
             }))
             .await
         }
-        Command::Project { cmd } => project(cmd.unwrap_or(ProjectCmd::List { path: None })),
+        Command::Project { cmd } => project(cmd.unwrap_or(ProjectCmd::List { path: None })).await,
         Command::Ds { cmd } => ds(cmd).await,
         Command::Devices {
             conn,
@@ -1047,7 +1072,7 @@ async fn build_app(
         .map_err(|e| anyhow::anyhow!("cannot read entitlements {path}: {e}"))?;
     }
     if sign {
-        sign_the_app(&app.dir, &target, None).await?;
+        sign_the_app(&app.dir, &target.bundle_id, None).await?;
     }
     let mut out = app.dir.clone();
     if ipa {
@@ -1076,7 +1101,7 @@ fn stage_ipa(app_dir: &Path) -> Result<PathBuf> {
 
 /// Sign a built bundle with the profile and identity that cover it, pulling the
 /// profiles from the developer account the caller signed in to.
-async fn sign_the_app(app_dir: &Path, target: &Target, udid: Option<&str>) -> Result<()> {
+async fn sign_the_app(app_dir: &Path, bundle_id: &str, udid: Option<&str>) -> Result<()> {
     let token = ds::AuthToken::require()?;
     let client = ds::AscClient::from_token(&token)?;
     let mut profiles = Vec::new();
@@ -1090,7 +1115,7 @@ async fn sign_the_app(app_dir: &Path, target: &Target, udid: Option<&str>) -> Re
     let identities = sign::load_identities();
     // Debug signing, because a signed app that a debugger cannot attach to is
     // useless for `dev run`; distribution signing is a release-build concern.
-    let selection = match sign::select(&target.bundle_id, udid, &profiles, &identities) {
+    let selection = match sign::select(bundle_id, udid, &profiles, &identities) {
         Ok(selection) => selection,
         // Nothing on the account matches the app. Register what it needs and sign
         // with that, the way installing from Xcode provisions on the fly.
@@ -1225,7 +1250,7 @@ async fn dev(cmd: DevCmd) -> Result<()> {
             if !sign::is_signed(&app.dir, &target.product)? {
                 // An unsigned bundle is refused at install, so sign it. A failure
                 // is a warning, not a stop: a bundle signed elsewhere installs.
-                if let Err(e) = sign_the_app(&app.dir, &target, udid.as_deref()).await {
+                if let Err(e) = sign_the_app(&app.dir, &target.bundle_id, udid.as_deref()).await {
                     println!("warning: the app is unsigned: {e}");
                 }
             }
@@ -1299,7 +1324,7 @@ fn installed_sdk() -> Option<PathBuf> {
         .and_then(|installed| sdk::iphoneos_sdk(&installed.bundle).ok())
 }
 
-fn project(cmd: ProjectCmd) -> Result<()> {
+async fn project(cmd: ProjectCmd) -> Result<()> {
     match cmd {
         ProjectCmd::List { path } => {
             let project = open_project(path)?;
@@ -1393,6 +1418,73 @@ fn project(cmd: ProjectCmd) -> Result<()> {
             }
             for path in settings.library_search_paths() {
                 println!("  library path: {path}");
+            }
+        }
+        ProjectCmd::Build {
+            path,
+            target,
+            configuration,
+            out,
+            ipa,
+            sign,
+            install,
+            conn,
+        } => {
+            let project = open_project(path)?;
+            let target = match &target {
+                Some(name) => project
+                    .target(name)
+                    .ok_or_else(|| anyhow::anyhow!("{} has no target {name}", project.name()))?,
+                None => project.app_target()?,
+            };
+            let installed = sdk::DarwinSDK::current()?.ok_or_else(|| {
+                anyhow::anyhow!("no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`")
+            })?;
+            let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE)?;
+            let settings = target.settings(configuration.as_deref(), Some(&paths.sdk))?;
+            let executable = settings.executable_name();
+            let tools = xcodebuild::Tools::find()?;
+            println!(
+                "building {} ({}) for {}",
+                target.name(),
+                settings.configuration(),
+                toolchain::IOS_TRIPLE
+            );
+            let build = xcodebuild::build(&xcodebuild::Request {
+                target,
+                settings,
+                sdk: &paths,
+                out_dir: &out,
+                tools: &tools,
+            })?;
+            for warning in &build.warnings {
+                println!("warning: {warning}");
+            }
+
+            let udid = conn.target()?;
+            if sign {
+                sign_the_app(&build.app.dir, &build.app.bundle_id, udid.as_deref()).await?;
+            } else if install && !sign::is_signed(&build.app.dir, &executable)? {
+                // An unsigned bundle is refused at install, so sign it. A failure
+                // is a warning, not a stop: a bundle signed elsewhere installs.
+                if let Err(e) =
+                    sign_the_app(&build.app.dir, &build.app.bundle_id, udid.as_deref()).await
+                {
+                    println!("warning: the app is unsigned: {e}");
+                }
+            }
+
+            let mut written = build.app.dir.clone();
+            if ipa {
+                written = out.join(format!("{}.ipa", build.app.name));
+                pack::write_ipa(&build.app, &written)?;
+            }
+            println!("Wrote to {}", written.display());
+            if install {
+                let staged = stage_ipa(&build.app.dir)?;
+                let result = install_ipa(staged.clone(), udid).await;
+                let _ = std::fs::remove_file(&staged);
+                return result;
             }
         }
     }

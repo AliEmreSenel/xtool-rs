@@ -174,30 +174,37 @@ pub fn info_plist(info: &AppInfo) -> Value {
         // Required since iOS 14: apps without a launch screen are killed at boot.
         insert(d, "UILaunchScreen", dict_with(|_| {}));
         if let Some(icon) = info.icon {
-            insert(d, "CFBundleIconName", icon);
-            insert(d, "CFBundleIconFile", icon);
-            insert(
-                d,
-                "CFBundleIcons",
-                dict_with(|icons| {
-                    icons.insert(
-                        "CFBundlePrimaryIcon".to_owned(),
-                        dict_with(|primary| {
-                            primary.insert(
-                                "CFBundleIconFiles".to_owned(),
-                                Value::from(vec![Value::from(icon)]),
-                            );
-                            primary.insert("CFBundleIconName".to_owned(), Value::from(icon));
-                        }),
-                    );
-                }),
-            );
+            icon_keys(d, icon, icon);
         }
     })
 }
 
 fn insert(d: &mut Dictionary, key: &str, value: impl Into<Value>) {
     d.insert(key.to_owned(), value.into());
+}
+
+/// The icon keys of a bundle, as iOS reads them: the asset-catalog name and the
+/// PNG file the bundle carries. A generated plist has no catalog, so it uses
+/// the file's own name for both.
+pub(crate) fn icon_keys(d: &mut Dictionary, name: &str, file: &str) {
+    insert(d, "CFBundleIconName", name);
+    insert(d, "CFBundleIconFile", file);
+    insert(
+        d,
+        "CFBundleIcons",
+        dict_with(|icons| {
+            icons.insert(
+                "CFBundlePrimaryIcon".to_owned(),
+                dict_with(|primary| {
+                    primary.insert(
+                        "CFBundleIconFiles".to_owned(),
+                        Value::from(vec![Value::from(file)]),
+                    );
+                    primary.insert("CFBundleIconName".to_owned(), Value::from(name));
+                }),
+            );
+        }),
+    );
 }
 
 /// An `.app` bundle laid out on disk, ready to be zipped.
@@ -313,7 +320,7 @@ pub fn assemble_extension(
         .bundle_id
         .clone()
         .unwrap_or_else(|| format!("{app_bundle_id}.{}", extension.product));
-    fill_ios_defaults(&mut plist, &bundle_id, &executable, min_os, build);
+    fill_ios_defaults(&mut plist, &bundle_id, &executable, min_os, build, "XPC!");
     Value::Dictionary(plist).to_file_xml(dir.join("Info.plist"))?;
 
     let target = dir.join(&executable);
@@ -347,19 +354,22 @@ pub fn assemble_extension(
 
 /// Keys every iOS bundle needs, added only where the project's own plist did not
 /// set them, so a hand-written Info.plist keeps the values it declares.
-fn fill_ios_defaults(
+/// `package_type` is the bundle's `CFBundlePackageType`: `APPL` for an app,
+/// `XPC!` for an extension, which is what a generated plist declares.
+pub(crate) fn fill_ios_defaults(
     d: &mut Dictionary,
     bundle_id: &str,
     executable: &str,
     min_os: &str,
     build: &str,
+    package_type: &str,
 ) {
     let defaults = [
         ("CFBundleIdentifier", Value::from(bundle_id)),
         ("CFBundleExecutable", Value::from(executable)),
         ("CFBundleInfoDictionaryVersion", Value::from("6.0")),
         ("CFBundleName", Value::from(executable)),
-        ("CFBundlePackageType", Value::from("XPC!")),
+        ("CFBundlePackageType", Value::from(package_type)),
         ("CFBundleShortVersionString", Value::from("1.0")),
         ("CFBundleVersion", Value::from(build)),
         ("DTPlatformName", Value::from("iphoneos")),

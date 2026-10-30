@@ -10,6 +10,7 @@
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`openstep`]: the plain-text plist format pbxproj files are written in
 //! - [`pbxproj`]: reading a real `.xcodeproj` — targets, phases, files, settings
+//! - [`xcodebuild`]: building a `.xcodeproj` target: compile, link, bundle
 //! - [`lsp`]: the build-server configuration editors read
 //! - [`xcodeproject`]: the Xcode project editors open
 //! - [`gs`]: Grand Slam (Apple ID) authentication, SRP-6a, anisette data
@@ -33,6 +34,7 @@ pub mod sdk;
 pub mod sign;
 mod tls;
 pub mod toolchain;
+pub mod xcodebuild;
 pub mod xcodeproject;
 pub mod xip;
 
