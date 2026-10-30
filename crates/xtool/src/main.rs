@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use xkit::{
-    ds, gs, lsp, mobdev, model, pack, paths, provision, sdk, sign, toolchain, Error,
+    ds, gs, lsp, mobdev, model, pack, paths, provision, sdk, sign, toolchain, xcodeproject, Error,
     Result as XResult,
 };
 
@@ -213,6 +213,12 @@ enum DevCmd {
         /// The target triple / Swift SDK to serve
         #[arg(long, default_value = toolchain::IOS_TRIPLE)]
         triple: String,
+    },
+    /// Generate the Xcode project an editor opens
+    GenerateXcodeProject {
+        /// Skip writing the build-server configuration
+        #[arg(long)]
+        skip_lsp: bool,
     },
 }
 
@@ -888,6 +894,20 @@ fn parse_configuration(text: &str) -> Result<toolchain::Configuration> {
     }
 }
 
+/// Write the build-server configuration editors read, announcing it once.
+fn ensure_lsp(root: &Path, triple: &str, skip: bool) -> Result<()> {
+    let bsp = toolchain::swift_supports_bsp().unwrap_or(false);
+    if let Some(path) = lsp::ensure(root, triple, bsp, skip)? {
+        println!(
+            "[LSP] Created {} for enhanced IDE support. You may need to restart \
+             your editor for the change to take effect.\n\
+             \x20     You can disable this with `skipLSP: true` in xtool.yml.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Build, sign on request, and package into `./xtool`. Signing happens before
 /// the `.ipa` is written, so the archive carries the signature, not the bytes
 /// underneath it.
@@ -902,17 +922,7 @@ async fn build_app(
 
     // Editors read the iOS build settings from the build server, so the config
     // that points at it belongs to the build, not to a one-time setup step.
-    if !target.schema.skip_lsp.unwrap_or(false) {
-        let bsp = toolchain::swift_supports_bsp().unwrap_or(false);
-        if let Some(path) = lsp::ensure(root, triple, bsp, false)? {
-            println!(
-                "[LSP] Created {} for enhanced IDE support. You may need to restart \
-                 your editor for the change to take effect.\n\
-                 \x20     You can disable this with `skipLSP: true` in xtool.yml.",
-                path.display()
-            );
-        }
-    }
+    ensure_lsp(root, triple, target.schema.skip_lsp.unwrap_or(false))?;
 
     println!(
         "building {} ({}) for {}",
@@ -1196,6 +1206,21 @@ async fn dev(cmd: DevCmd) -> Result<()> {
                 anyhow::bail!("`xtool dev build-server` requires Swift 6.4 or later");
             }
             toolchain::build_server(Path::new("."), &triple, toolchain::Configuration::Debug)?;
+            Ok(())
+        }
+        DevCmd::GenerateXcodeProject { skip_lsp } => {
+            let target = target()?;
+            let root = Path::new(".");
+            ensure_lsp(
+                root,
+                toolchain::IOS_TRIPLE,
+                target.schema.skip_lsp.unwrap_or(false) || skip_lsp,
+            )?;
+            println!("planning {}...", target.product);
+            let plan =
+                xcodeproject::plan_products(root, &target.schema, &target.product, &target.min_os)?;
+            let workspace = xcodeproject::generate(root, &plan)?;
+            println!("Wrote to {}", workspace.display());
             Ok(())
         }
     }

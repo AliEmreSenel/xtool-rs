@@ -84,6 +84,7 @@ xtool sdk install|update|remove|build|status|list
                                   build and manage the Darwin Swift SDK
 xtool new [name]                  create a SwiftPM iOS project
 xtool dev build|run|build-server  build (and package) / build+install / editor build server
+xtool dev generate-xcode-project  write the Xcode project an editor opens
 xtool devices [--usb|--network] [--no-wait]
 xtool install <path.ipa|.app>     upload through AFC and install
 xtool uninstall <bundleID>
@@ -100,6 +101,13 @@ and `run` when the subcommand is left off.
 `dev build` writes `./xtool/<Product>.app`, and `--ipa` writes
 `./xtool/<Product>.ipa` beside it, matching upstream's layout. `dev run` zips to
 a scratch file that the install consumes, so nothing extra lands in the project.
+`dev generate-xcode-project` writes the project an editor opens: the plan's
+products get one target each, with the schema's `xtool:` ids, under
+`xtool/.xtool-tmp`, and the `.xcworkspace` lands beside the package. Object ids
+come from XcodeProj's reference generator, so the same plan writes the same
+bytes. It is an editor's view of the plan, not a build recipe: the build stays
+SwiftPM's.
+
 Project settings come from `xtool.yml` in the working directory (`version`,
 `orgID`/`orgId`, `bundleID`/`bundleId`, `product`, `iconPath`, `resources`,
 `extensions`, `skipLSP`); the bundle id defaults to `<orgID>.<product>`.
@@ -153,8 +161,6 @@ a device paired by `xtool` is usable by other tools and vice versa.
 - **Personalized developer disk images (iOS 17+)**. Only the classic
   `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
   request-based TSS personalised DDI flow is not.
-- **`dev generate-xcode-project`.** Upstream can emit a `.xcodeproj` for the
-  plan; the generated `.bsp` build server covers editor integration here.
 - No simulator support (upstream's simulator path is macOS-only). The syslog and
   notification relays upstream declares as services are never used by its code,
   and its heartbeat runs only when the *host* is iOS, so a Linux host has no
@@ -164,8 +170,7 @@ Upstream's groups take `list` as a default subcommand (`ds devices list`), and
 `auth login` takes `--mode key|password`; both work here, with `--key` selecting
 key mode when `--mode` is absent.
 
-Commands upstream has that this port does not, in one list: `dev
-generate-xcode-project`. Commands this port has that
+Commands upstream has that this port does not: none. Commands this port has that
 upstream does not: `ddi status|mount|unmount`, `profile
 list|install|remove`, `unpair`, `ds register` — the device work upstream does
 internally during an install is exposed as commands here.
@@ -178,6 +183,7 @@ crates/xkit/   the library
   ds/          developer services: ES256 JWT, modern + legacy portals
   model.rs     certificates, keypairs, .mobileprovision
   pack.rs      xtool.yml, Info.plist, .app assembly, .ipa, builder package
+  xcodeproject.rs  the .xcodeproj/.xcworkspace an editor opens
   toolchain.rs Swift toolchain discovery and cross-compilation
   sdk.rs       the Darwin Swift SDK: toolset, macros, Xcode layout, artifact bundle
   macho.rs     Mach-O images: load commands, code signatures

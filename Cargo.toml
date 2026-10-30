@@ -38,6 +38,8 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "7"
 hex = "0.4"
 hmac = "0.13"
+# XcodeProj's reference ids are MD5s, not a hash to choose.
+md-5 = "0.11"
 num-bigint = "0.5"
 openssl = "0.10"
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }

@@ -9,6 +9,7 @@
 //! - [`macho`]: Mach-O parsing and Apple code signatures
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`lsp`]: the build-server configuration editors read
+//! - [`xcodeproject`]: the Xcode project editors open
 //! - [`gs`]: Grand Slam (Apple ID) authentication, SRP-6a, anisette data
 //! - [`ds`]: Apple developer services (App Store Connect API + developer.apple.com session)
 //! - [`mobdev`]: usbmuxd / lockdownd / device services (install, launch, DDI)
@@ -27,6 +28,7 @@ pub mod provision;
 pub mod sdk;
 pub mod sign;
 pub mod toolchain;
+pub mod xcodeproject;
 pub mod xip;
 
 pub use error::{Error, Result};
