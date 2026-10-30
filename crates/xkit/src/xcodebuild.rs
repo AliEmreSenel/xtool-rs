@@ -1398,15 +1398,15 @@ impl Job<'_> {
         }
         for path in self.search(self.settings.header_search_paths()) {
             cmd.arg("-I").arg(&path);
-            cmd.arg("-Xcc").arg("-I").arg(&path);
+            clang_flag(&mut cmd, "-I", &path);
         }
         for dir in self.header_dirs() {
             cmd.arg("-I").arg(&dir);
-            cmd.arg("-Xcc").arg("-I").arg(&dir);
+            clang_flag(&mut cmd, "-I", &dir);
         }
         for path in self.search(self.settings.framework_search_paths()) {
             cmd.arg("-F").arg(&path);
-            cmd.arg("-Xcc").arg("-F").arg(&path);
+            clang_flag(&mut cmd, "-F", &path);
         }
         for path in self.search(self.settings.library_search_paths()) {
             cmd.arg("-L").arg(path);
@@ -1732,6 +1732,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One clang flag for the importer. swiftc's `-Xcc` carries a single argument,
+/// so the value needs `-Xcc` too: passed bare it is a positional input, which
+/// swiftc hands to the linker - and the linker tries to open the directory.
+fn clang_flag(cmd: &mut Command, flag: &str, value: &Path) {
+    cmd.arg("-Xcc").arg(flag).arg("-Xcc").arg(value);
 }
 
 /// Run one compiler and report its failure by name; diagnostics are its own.

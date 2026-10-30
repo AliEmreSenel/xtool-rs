@@ -31,7 +31,14 @@ pub fn which(name: &str) -> Option<PathBuf> {
 }
 
 /// The toolchain's own binary named `name`: the one beside `swift`, else PATH's.
+///
+/// `swift` is usually a link into the toolchain, and the drivers belong beside
+/// the toolchain, not beside the link: `/usr/bin/swift` is the same compiler as
+/// `/usr/lib/swift/usr/bin/swift`, but the `clang` that sits next to it in
+/// `/usr/bin` is the host's - free to be a newer LLVM than the one compiled
+/// into swiftc, with builtins swiftc's importer will not parse.
 pub fn driver(swift: &Path, name: &str) -> Result<PathBuf> {
+    let swift = std::fs::canonicalize(swift).unwrap_or_else(|_| swift.to_path_buf());
     let sibling = swift.parent().unwrap_or(Path::new("")).join(name);
     if sibling.is_file() {
         return Ok(sibling);
