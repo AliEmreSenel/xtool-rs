@@ -19,6 +19,37 @@ use super::LoginData;
 
 const LOOKUP_URL: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 
+/// The service URLs the Grand Slam lookup publishes. The client caches these
+/// per process; the built-in anisette provider calls this one directly.
+pub async fn lookup_endpoints(http: &reqwest::Client) -> Result<Endpoints> {
+    let device = DeviceInfo::load()?;
+    let mut request = http
+        .get(LOOKUP_URL)
+        .header(reqwest::header::USER_AGENT, &device.user_agent);
+    for (key, value) in device.dictionary().into_iter().chain([
+        ("X-Apple-I-Locale".to_owned(), "en_US".to_owned()),
+        ("X-Apple-I-TimeZone".to_owned(), "UTC".to_owned()),
+        ("X-Apple-I-TimeZone-Offset".to_owned(), "0".to_owned()),
+        ("X-MMe-Country".to_owned(), "US".to_owned()),
+    ]) {
+        request = request.header(header_name(&key)?, value);
+    }
+    let body = request.send().await?.error_for_status()?.bytes().await?;
+    let value = plistx::decode(&body)?;
+    let urls = value
+        .as_dictionary()
+        .and_then(|d| d.dict("urls"))
+        .ok_or_else(|| Error::msg("endpoint lookup returned no `urls` dictionary"))?;
+    Ok(Endpoints {
+        gs_service: string(urls, "gsService")?,
+        secondary_auth: string(urls, "secondaryAuth")?,
+        trusted_device_secondary_auth: string(urls, "trustedDeviceSecondaryAuth")?,
+        validate_code: string(urls, "validateCode")?,
+        mid_start_provisioning: string(urls, "midStartProvisioning")?,
+        mid_finish_provisioning: string(urls, "midFinishProvisioning")?,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Endpoints {
     pub gs_service: String,
@@ -39,9 +70,7 @@ impl GrandSlamClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
             // GSA dislikes reused keep-alive connections.
-            http: reqwest::Client::builder()
-                .pool_max_idle_per_host(0)
-                .build()?,
+            http: crate::tls::apple()?.pool_max_idle_per_host(0).build()?,
             device: DeviceInfo::load()?,
             endpoints: Mutex::new(None),
         })
@@ -60,32 +89,7 @@ impl GrandSlamClient {
         if let Some(endpoints) = self.endpoints.lock().unwrap().clone() {
             return Ok(endpoints);
         }
-        let mut request = self
-            .http
-            .get(LOOKUP_URL)
-            .header(reqwest::header::USER_AGENT, &self.device.user_agent);
-        for (key, value) in self.device.dictionary().into_iter().chain([
-            ("X-Apple-I-Locale".to_owned(), "en_US".to_owned()),
-            ("X-Apple-I-TimeZone".to_owned(), "UTC".to_owned()),
-            ("X-Apple-I-TimeZone-Offset".to_owned(), "0".to_owned()),
-            ("X-MMe-Country".to_owned(), "US".to_owned()),
-        ]) {
-            request = request.header(header_name(&key)?, value);
-        }
-        let body = request.send().await?.error_for_status()?.bytes().await?;
-        let value = plistx::decode(&body)?;
-        let urls = value
-            .as_dictionary()
-            .and_then(|d| d.dict("urls"))
-            .ok_or_else(|| Error::msg("endpoint lookup returned no `urls` dictionary"))?;
-        let endpoints = Endpoints {
-            gs_service: string(urls, "gsService")?,
-            secondary_auth: string(urls, "secondaryAuth")?,
-            trusted_device_secondary_auth: string(urls, "trustedDeviceSecondaryAuth")?,
-            validate_code: string(urls, "validateCode")?,
-            mid_start_provisioning: string(urls, "midStartProvisioning")?,
-            mid_finish_provisioning: string(urls, "midFinishProvisioning")?,
-        };
+        let endpoints = lookup_endpoints(&self.http).await?;
         *self.endpoints.lock().unwrap() = Some(endpoints.clone());
         Ok(endpoints)
     }
@@ -175,14 +179,7 @@ impl GrandSlamClient {
         }
 
         let value = plistx::expect_dict(plistx::decode(&bytes)?)?;
-        let status_dict = envelope_dict(&value, "Status").unwrap_or_default();
-        let code = status_dict.int("ec").unwrap_or(0);
-        if code != 0 {
-            return Err(Error::Auth {
-                code,
-                message: status_dict.str("em").unwrap_or("unknown error").to_owned(),
-            });
-        }
+        check_status(&value)?;
         envelope_dict(&value, "Response").ok_or_else(|| {
             Error::msg(format!(
                 "{operation}: response has no `Response` dictionary"
@@ -272,6 +269,21 @@ fn header_value(value: &str) -> Result<HeaderValue> {
 /// The `Response` (or `Status`) sub-dictionary of a Grand Slam envelope.
 fn envelope_dict(value: &Dictionary, key: &str) -> Option<Dictionary> {
     value.dict(key).cloned()
+}
+
+/// A Grand Slam envelope's `Status.ec`, the first thing every response is
+/// checked against: `0` is success, anything else is Apple's own auth error.
+pub(crate) fn check_status(value: &Dictionary) -> Result<()> {
+    let empty = Dictionary::new();
+    let status = value.dict("Status").unwrap_or(&empty);
+    let code = status.int("ec").unwrap_or(0);
+    if code == 0 {
+        return Ok(());
+    }
+    Err(Error::Auth {
+        code,
+        message: status.str("em").unwrap_or("unknown error").to_owned(),
+    })
 }
 
 fn string(dict: &Dictionary, key: &str) -> Result<String> {

@@ -41,13 +41,22 @@ which is written in Swift.
   `XTL_TOOLSET_TARBALL` / `XTL_OAM_TARBALL`).
 - `usbmuxd` running, listening on `/var/run/usbmuxd`, and your user in the
   group that may open the socket (usually `usbmux`).
-- Optional: an anisette provider for the legacy developer portal, at the URL in
-  `XTOOL_ANISETTE_URL` (default `http://127.0.0.1:6969`). The modern,
-  JWT-authenticated portal does not need it.
+- Network access to `gsa.apple.com`, for sign-in and for the built-in anisette
+  provider: it provisions this machine once — anonymously, no Apple ID — and
+  mints the one-time passwords Grand Slam and the legacy portal ask for. It
+  runs Apple's own attestation code (`libstoreservicescore.so` +
+  `libCoreADI.so`, from Apple's public download) in-process, fetched on first
+  use. `XTOOL_ANISETTE_URL` hands the job to an anisette server instead;
+  `XTOOL_ANISETTE_LIBS` names a directory that already holds both libraries.
+  Grand Slam's certificate chain is signed with SHA-1, which rustls refuses,
+  so it is verified through the system OpenSSL with Apple's public roots added;
+  every other connection stays on rustls.
 
-No libimobiledevice, no libimobiledevice-glue, no FFI: the usbmuxd, lockdownd,
-AFC, installation_proxy, mobile_image_mounter, misagent and debugserver
-protocols are implemented in Rust in `crates/xkit/src/mobdev/`.
+No libimobiledevice, no libimobiledevice-glue: the usbmuxd, lockdownd, AFC,
+installation_proxy, mobile_image_mounter, misagent and debugserver protocols are
+implemented in Rust in `crates/xkit/src/mobdev/`. The only FFI in the port is
+the built-in anisette provider, which is Apple's attestation code and exists in
+Apple's binaries alone.
 
 ## Quick start
 
@@ -140,7 +149,9 @@ touched, and `skipLSP: true` in `xtool.yml` turns this off.
 | `XTOOL_CACHE` | `$XDG_CACHE_HOME/xtool` | downloads and build artefacts |
 | `XTOOL_LOCKDOWN_DIR` | `/var/lib/lockdown` | pairing records (`<UDID>.plist`) |
 | `XTOOL_USBMUXD_SOCKET` | `/var/run/usbmuxd` | usbmuxd control socket |
-| `XTOOL_ANISETTE_URL` | `http://127.0.0.1:6969` | one-time-password provider |
+| `XTOOL_ANISETTE_URL` | unset: minted in-process | anisette server to delegate to |
+| `XTOOL_ANISETTE_LIBS` | cached from Apple | directory already holding both attestation natives |
+| `XTOOL_CLIENT_INFO` / `XTOOL_USER_AGENT` / `XTOOL_DEVICE_ID` | the built-in machine identity | `X-MMe-Client-Info` / `User-Agent` / `X-Mme-Device-Id` |
 | `XTOOL_SWIFT` | `swift` on `PATH` | the Swift driver to run |
 | `XTL_TOOLSET_TARBALL` | unset | local toolset archive or directory, used instead of the download |
 | `XTL_OAM_TARBALL` | unset | local OpenAppleMacros archive or directory, used instead of the download |
@@ -179,7 +190,9 @@ internally during an install is exposed as commands here.
 
 ```
 crates/xkit/   the library
-  gs/          Grand Slam (Apple ID): SRP-6a, 2FA, app tokens, anisette
+  gs/          Grand Slam (Apple ID): SRP-6a, 2FA, app tokens
+  gs/anisette/ the built-in provider: an ELF loader for Apple's attestation
+               natives, the ADI entry points, the provisioning handshake
   ds/          developer services: ES256 JWT, modern + legacy portals
   model.rs     certificates, keypairs, .mobileprovision
   pack.rs      xtool.yml, Info.plist, .app assembly, .ipa, builder package
@@ -214,7 +227,10 @@ chain, `.app`/`.ipa` assembly, Mach-O signature detection, provisioning
 serial-number matching, the project layout the build depends on — which
 product is the app, its deployment target, the generated builder package and the
 editor's build-server config — and a whole SDK build over a fake Xcode tree with
-the toolset and macro server served from local directories.
+the toolset and macro server served from local directories. The anisette
+provider has `#[ignore]`d tests that go further: they load Apple's real
+attestation library, recognise a provisioning record the reference tool made,
+and — against Apple — provision a machine and mint rotating passwords.
 
 ## Acknowledgements
 

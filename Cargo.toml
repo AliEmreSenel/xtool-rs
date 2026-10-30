@@ -17,8 +17,11 @@ clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 dialoguer = { version = "0.12", features = ["password"] }
 
 # Async + process
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "time", "signal"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "json", "http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "time", "signal", "sync"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "native-tls", "json", "http2"] }
+# Apple's auth chains are signed with SHA-1, which rustls refuses; the Grand
+# Slam client goes through OpenSSL, which needs to hand over its trust store.
+native-tls = "0.2"
 
 # Serialization
 plist = "1.10"
@@ -37,6 +40,8 @@ cipher = { version = "0.5", features = ["alloc", "block-padding"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7"
 hex = "0.4"
+# The C entry points the built-in anisette provider hands Apple's natives.
+libc = "0.2"
 hmac = "0.13"
 # XcodeProj's reference ids are MD5s, not a hash to choose.
 md-5 = "0.11"

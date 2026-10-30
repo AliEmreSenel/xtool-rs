@@ -446,7 +446,10 @@ async fn setup() -> Result<()> {
         Err(e) => println!("  unknown: {e}"),
     }
     println!("usbmuxd: {}", describe(mobdev::usbmux::devices()));
-    println!("anisette: {} (legacy portal only)", paths::anisette_url());
+    match paths::anisette_url() {
+        Some(url) => println!("anisette: {url} (external server, legacy portal only)"),
+        None => println!("anisette: built in (provisions this machine on first use)"),
+    }
     let token = ds::AuthToken::load()?;
     println!(
         "credentials: {}",
@@ -546,9 +549,10 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
         AuthCmd::Logout { reset_2fa } => {
             ds::AuthToken::delete()?;
             if reset_2fa {
-                // The device identity two-factor requests are signed with.
-                let path = paths::cache()?.join("anisette.json");
-                match std::fs::remove_file(&path) {
+                // The provisioning the built-in provider signs two-factor
+                // requests with; the next request reprovisions this machine.
+                let path = paths::anisette_dir()?;
+                match std::fs::remove_dir_all(&path) {
                     Ok(()) => println!("forgot the two-factor device data"),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => println!("could not clear the two-factor data: {e}"),

@@ -51,9 +51,35 @@ pub fn usbmuxd_socket() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/var/run/usbmuxd"))
 }
 
-/// Base URL of the anisette (Apple device attestation) server.
-pub fn anisette_url() -> String {
-    std::env::var("XTOOL_ANISETTE_URL").unwrap_or_else(|_| "http://127.0.0.1:6969".to_string())
+/// Base URL of an external anisette (Apple device attestation) server.
+/// Unset — the default — xtool mints the headers itself with the built-in
+/// provider; set it to delegate to a server (`anisette`, other anisette servers, …).
+pub fn anisette_url() -> Option<String> {
+    std::env::var("XTOOL_ANISETTE_URL").ok()
+}
+
+/// Where the built-in anisette provider keeps its provisioning (`adi.pb`).
+pub fn anisette_dir() -> Result<PathBuf> {
+    Ok(home()?.join("anisette"))
+}
+
+/// Where Apple's attestation natives are cached, one directory per ABI.
+pub fn anisette_lib_dir() -> Result<PathBuf> {
+    Ok(cache()?.join("anisette/lib").join(anisette_arch()?))
+}
+
+/// The directory name Apple's download uses for this machine's ABI.
+pub fn anisette_arch() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("x86_64"),
+        "aarch64" => Ok("arm64-v8a"),
+        "x86" => Ok("x86"),
+        "arm" => Ok("armeabi-v7a"),
+        other => Err(crate::Error::msg(format!(
+            "Apple ships no attestation natives for {other}; set \
+             $XTOOL_ANISETTE_URL to use an anisette server"
+        ))),
+    }
 }
 
 /// Where downloaded Swift SDKs (Darwin/iOS) are unpacked for toolset use.

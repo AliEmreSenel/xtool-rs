@@ -1,0 +1,188 @@
+//! The built-in anisette provider: the machine identity it stores, and —
+//! under `--ignored` — Apple's own attestation library, loaded for real.
+//!
+//! The library needs a directory with `libstoreservicescore.so` and
+//! `libCoreADI.so` (xtool downloads them into its cache on first use):
+//!
+//! ```text
+//! XTOOL_ANISETTE_LIBS=/path/to/natives cargo test -p xkit --test anisette -- --ignored
+//! ```
+//!
+//! The last test also needs a provisioning record made by the reference tool:
+//! point `$XTOOL_ANISETTE_STATE` at a directory holding its `adi.pb` and
+//! `device.json`.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use sha2::Digest as _;
+use xkit::gs::anisette::adi::Adi;
+use xkit::gs::anisette::AnisetteData;
+use xkit::gs::GrandSlamClient;
+
+/// The device slot every anisette provider provisions.
+const DS_ID: u64 = -2i64 as u64;
+
+/// `$XTOOL_HOME` is process-global, and these tests point it at their own
+/// temporary directories, so they take turns.
+static ENV: Mutex<()> = Mutex::new(());
+
+/// One UUID is the whole machine: it is the device id, its SHA-256 is the
+/// user id, and its bytes are what the library provisions. The reference's
+/// `ADIDataProvider` keeps exactly this one UUID; it is frozen in
+/// `device.json` after the first run.
+#[test]
+fn one_uuid_is_the_device_the_user_and_the_library_id() {
+    let _turn = ENV.lock().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("XTOOL_HOME", home.path());
+
+    let device = xkit::gs::DeviceInfo::load().unwrap();
+    let uuid = uuid::Uuid::parse_str(&device.device_id).expect("the device id is a UUID");
+    assert_eq!(
+        device.device_id,
+        uuid.to_string().to_uppercase(),
+        "the reference's device id is the upper-case UUID string"
+    );
+    let digest = sha2::Sha256::digest(device.device_id.as_bytes());
+    assert_eq!(
+        device.local_user_id,
+        digest
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<String>(),
+        "the user id is the SHA-256 of the device id, in upper-case hex"
+    );
+
+    let again = xkit::gs::DeviceInfo::load().unwrap();
+    assert_eq!(again.device_id, device.device_id, "ids are generated once");
+    assert_eq!(again.local_user_id, device.local_user_id);
+}
+
+/// Apple's library loads, initialises, and reports a fresh machine as
+/// unprovisioned — the state the provisioning handshake starts from.
+#[test]
+#[ignore = "needs Apple's natives: $XTOOL_ANISETTE_LIBS"]
+fn a_fresh_machine_reports_itself_unprovisioned() {
+    let _turn = ENV.lock().unwrap();
+    let Some(libs) = natives() else {
+        eprintln!("set $XTOOL_ANISETTE_LIBS to a directory holding both natives");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("XTOOL_HOME", home.path());
+
+    let device = xkit::gs::DeviceInfo::load().unwrap();
+    let adi = Adi::open(&libs, &device).expect("Apple's library should load");
+    assert!(!adi.is_provisioned(DS_ID).unwrap());
+    let error = adi.request_otp(DS_ID).unwrap_err().to_string();
+    assert!(error.contains("not provisioned"), "{error}");
+}
+
+/// A provisioning record made by the reference tool, opened by our library
+/// loader under the identity we derive: the record is recognised, so the
+/// identifier, the user id and the on-disk layout all agree with the tool's.
+#[test]
+#[ignore = "needs Apple's natives and a record: $XTOOL_ANISETTE_STATE"]
+fn a_record_from_the_reference_tool_mints_passwords() {
+    let _turn = ENV.lock().unwrap();
+    let (Some(libs), Some(state)) = (
+        natives(),
+        std::env::var_os("XTOOL_ANISETTE_STATE").map(PathBuf::from),
+    ) else {
+        eprintln!("set $XTOOL_ANISETTE_LIBS and $XTOOL_ANISETTE_STATE");
+        return;
+    };
+    let reference: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("device.json")).unwrap()).unwrap();
+    // The record is bound to the identifier it was provisioned with, and ours
+    // derives from the device id, so the device id is those bytes spelled as
+    // a UUID.
+    let bytes = reference["identifier"].as_str().unwrap().as_bytes();
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("XTOOL_HOME", home.path());
+    std::env::set_var(
+        "XTOOL_DEVICE_ID",
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        )
+        .to_uppercase(),
+    );
+
+    std::fs::create_dir_all(home.path().join("anisette")).unwrap();
+    std::fs::copy(state.join("adi.pb"), home.path().join("anisette/adi.pb")).unwrap();
+
+    let device = xkit::gs::DeviceInfo::load().unwrap();
+    let adi = Adi::open(&libs, &device).expect("Apple's library should load");
+    assert!(
+        adi.is_provisioned(DS_ID).unwrap(),
+        "the record should be recognised as this machine's"
+    );
+    let (otp, machine_id) = adi.request_otp(DS_ID).unwrap();
+    assert!(!otp.is_empty(), "the library mints a password");
+    assert!(
+        !machine_id.is_empty(),
+        "and the machine id that goes with it"
+    );
+}
+
+/// The full built-in flow against Apple: provision this machine (anonymously,
+/// no Apple ID) and mint a real set of attestation headers.
+#[tokio::test]
+#[ignore = "talks to Apple's provisioning service"]
+async fn the_builtin_provider_mints_real_headers() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let _turn = ENV.lock().unwrap();
+        std::env::set_var("XTOOL_HOME", home.path());
+    }
+
+    // Grand Slam's client carries the trust Apple's chain needs.
+    let client = GrandSlamClient::new().unwrap();
+    let data = AnisetteData::fetch(client.http())
+        .await
+        .expect("provisioning and one OTP request should work");
+    assert!(!data.routing_info.is_empty());
+    assert!(!data.machine_id.is_empty(), "X-Apple-I-MD-M is base64 data");
+    assert!(
+        !data.one_time_password.is_empty(),
+        "X-Apple-I-MD is base64 data"
+    );
+    assert_eq!(data.local_user_id.len(), 64);
+
+    // A password covers a 30-second window, so asking twice inside it is
+    // stable, and the machine behind it never changes.
+    let second = AnisetteData::fetch(client.http())
+        .await
+        .expect("the machine is provisioned now");
+    assert_eq!(second.machine_id, data.machine_id, "the same machine");
+    assert_eq!(
+        second.one_time_password, data.one_time_password,
+        "a password covers a time window"
+    );
+
+    // Past the window's end the same machine answers with a fresh password.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    tokio::time::sleep(std::time::Duration::from_secs(30 - now % 30 + 1)).await;
+    let rotated = AnisetteData::fetch(client.http())
+        .await
+        .expect("a password for the next window");
+    assert_eq!(rotated.machine_id, data.machine_id);
+    assert_ne!(
+        rotated.one_time_password, data.one_time_password,
+        "passwords rotate"
+    );
+}
+
+fn natives() -> Option<PathBuf> {
+    std::env::var_os("XTOOL_ANISETTE_LIBS").map(PathBuf::from)
+}

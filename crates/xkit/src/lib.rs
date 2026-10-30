@@ -27,6 +27,7 @@ pub mod plistx;
 pub mod provision;
 pub mod sdk;
 pub mod sign;
+mod tls;
 pub mod toolchain;
 pub mod xcodeproject;
 pub mod xip;

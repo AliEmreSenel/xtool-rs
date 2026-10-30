@@ -1,10 +1,21 @@
 //! Anisette data: Apple's device attestation headers.
 //!
-//! Producing them requires Apple's closed `ADIData` library, so xtool talks to
-//! an external anisette server (the `anisette` binary, other anisette servers, …)
-//! over HTTP. The base URL is `$XTOOL_ANISETTE_URL`, default
-//! `http://127.0.0.1:6969`; the server must answer `GET /anisette` with JSON
-//! carrying at least `X-Apple-I-MD`, `X-Apple-I-MD-M` and `X-Apple-I-MD-RINFO`.
+//! xtool mints them itself. Apple's own attestation library — the
+//! `libstoreservicescore.so` + `libCoreADI.so` pair Apple ships in the Apple
+//! Music APK — is mapped into this process (see [`loader`]), provisioned
+//! against Grand Slam (see [`provider`]), and asked for passwords from then
+//! on. Provisioning needs no Apple ID; its state lives in
+//! `$XTOOL_HOME/anisette`, the machine identity in `$XTOOL_HOME/device.json`.
+//!
+//! `$XTOOL_ANISETTE_URL` opts out: set it to the base URL of an external
+//! anisette server (the `anisette` binary, other anisette servers, …) answering
+//! `GET /anisette` with JSON carrying at least `X-Apple-I-MD`,
+//! `X-Apple-I-MD-M` and `X-Apple-I-MD-RINFO`, and xtool asks it instead.
+
+pub mod adi;
+mod hooks;
+pub mod loader;
+mod provider;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -20,33 +31,53 @@ pub const XCODE_VERSION: &str = "26.5 (17F42)";
 /// `X-Apple-App-Info` for the developer-services login token.
 pub const XCODE_APP_INFO: &str = "com.apple.gs.xcode.auth";
 
-/// `X-MMe-Client-Info`/`User-Agent`, used when the anisette server does not
-/// supply them. Format: `<model>:<arch>:<macOS version>`.
-pub const DEFAULT_CLIENT_INFO: &str = "MacBookPro16,2:x86_64:12.5";
+/// The Mac the built-in provider provisions as. AuthKit's own identity is
+/// what a provisioned machine reports — the reference's provider serves this
+/// pair from its client-info endpoint, and `$XTOOL_CLIENT_INFO`/
+/// `$XTOOL_USER_AGENT` override it.
+pub const DEFAULT_CLIENT_INFO: &str = "<MacBookPro13,2> <macOS;13.1;22C65> \
+                                       <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
 pub const DEFAULT_USER_AGENT: &str = "akd/1.0 CFNetwork/1410.1 Darwin/23.6.0";
 
-/// The virtual machine identity Grand Slam sees. The device ID is generated
-/// once and stored, so re-logins keep working as the same "Mac".
+/// The virtual machine identity Grand Slam sees: one UUID, stored once in
+/// `$XTOOL_HOME/device.json` so re-logins keep working as the same "Mac".
+/// Everything else derives from it, exactly as the reference's
+/// `ADIDataProvider` does — the device id is its `localUserUID.uuidString`,
+/// the user id is that string's SHA-256, and the attestation library is
+/// provisioned as the UUID's 16 bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub device_id: String,
     pub client_info: String,
     pub user_agent: String,
+    /// `X-Apple-I-MD-LU`: SHA-256 of `device_id`, in upper-case hex.
+    #[serde(default)]
+    pub local_user_id: String,
+    /// `X-Apple-I-MD-RINFO`: the routing class provisioning assigned, as
+    /// `midFinishProvisioning` reports it.
+    #[serde(default = "default_routing_info")]
+    pub routing_info: String,
+}
+
+fn default_routing_info() -> String {
+    provider::ROUTING_INFO.to_owned()
 }
 
 impl DeviceInfo {
     /// Load from `$XTOOL_HOME/device.json`, creating it on first use.
     /// `$XTOOL_CLIENT_INFO`, `$XTOOL_USER_AGENT` and `$XTOOL_DEVICE_ID` override.
     pub fn load() -> Result<Self> {
-        let path = paths::home()?.join("device.json");
+        let path = device_path()?;
         let stored: Option<Self> = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let fresh = stored.is_none();
         let mut info = stored.unwrap_or_else(|| Self {
-            device_id: uuid::Uuid::new_v4().to_string(),
+            device_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
             client_info: DEFAULT_CLIENT_INFO.to_owned(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            local_user_id: String::new(),
+            routing_info: default_routing_info(),
         });
         if let Ok(v) = std::env::var("XTOOL_CLIENT_INFO") {
             info.client_info = v;
@@ -57,10 +88,20 @@ impl DeviceInfo {
         if let Ok(v) = std::env::var("XTOOL_DEVICE_ID") {
             info.device_id = v;
         }
-        if fresh {
+        // Files written before the built-in provider have no user id.
+        let derived = info.local_user_id.is_empty();
+        if derived {
+            info.local_user_id = local_user_id(&info.device_id);
+        }
+        if fresh || derived {
             paths::write_atomic(&path, &serde_json::to_vec_pretty(&info)?)?;
         }
         Ok(info)
+    }
+
+    /// Persist to `$XTOOL_HOME/device.json`.
+    pub(crate) fn store(&self) -> Result<()> {
+        paths::write_atomic(&device_path()?, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn dictionary(&self) -> Vec<(String, String)> {
@@ -71,8 +112,30 @@ impl DeviceInfo {
     }
 }
 
-fn hex_upper(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02X}")).collect()
+fn device_path() -> Result<std::path::PathBuf> {
+    Ok(paths::home()?.join("device.json"))
+}
+
+/// `X-Apple-I-MD-LU`: SHA-256 of the device id in upper-case hex, the way
+/// `ADIDataProvider` derives the provisioning user's id from its UUID.
+fn local_user_id(device_id: &str) -> String {
+    Sha256::digest(device_id.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+
+/// `ADISetAndroidID`: the 16 bytes of the device UUID — the identifier the
+/// reference hands the library, and the one provisioning binds to, so it must
+/// be the very id `X-Mme-Device-Id` reports.
+pub(crate) fn adi_identifier(device_id: &str) -> Result<[u8; 16]> {
+    uuid::Uuid::parse_str(device_id)
+        .map(|id| *id.as_bytes())
+        .map_err(|_| {
+            Error::msg(format!(
+                "the device id {device_id} is not a UUID; $XTOOL_DEVICE_ID must be one"
+            ))
+        })
 }
 
 /// One set of attestation headers, valid for a single request.
@@ -89,9 +152,17 @@ pub struct AnisetteData {
 }
 
 impl AnisetteData {
-    /// `GET {anisette}/anisette`.
+    /// One fresh set of headers. The built-in provider mints them locally;
+    /// `$XTOOL_ANISETTE_URL` delegates to an anisette server instead.
     pub async fn fetch(http: &reqwest::Client) -> Result<Self> {
-        let base = paths::anisette_url();
+        match paths::anisette_url() {
+            Some(base) => Self::from_server(http, &base).await,
+            None => provider::fetch(http).await,
+        }
+    }
+
+    /// `GET {anisette}/anisette` on an external server.
+    async fn from_server(http: &reqwest::Client, base: &str) -> Result<Self> {
         let url = format!("{}/anisette", base.trim_end_matches('/'));
         let response = http.get(&url).send().await.map_err(|e| {
             Error::msg(format!(
@@ -144,10 +215,10 @@ impl AnisetteData {
         let one_time_password = required("X-Apple-I-MD")?;
         let machine_id = required("X-Apple-I-MD-M")?;
         let routing_info = required("X-Apple-I-MD-RINFO")?;
-        // X-Apple-I-MD-LU is SHA-256 of the provisioning user's UUID; fall back
-        // to our own device ID when the server keeps provisioning state locally.
-        let local_user_id = field("X-Apple-I-MD-LU")
-            .unwrap_or_else(|| hex_upper(&Sha256::digest(device.device_id.as_bytes())));
+        // X-Apple-I-MD-LU is SHA-256 of the provisioning user's UUID; fall
+        // back to our own derivation when the server keeps it to itself.
+        let local_user_id =
+            field("X-Apple-I-MD-LU").unwrap_or_else(|| local_user_id(&device.device_id));
 
         Ok(Self {
             locale: "en_US".to_owned(),
