@@ -54,24 +54,11 @@ impl Tools {
         let swift = toolchain::swift_binary()?;
         let bin = swift.parent().unwrap_or(Path::new("")).to_path_buf();
         Ok(Tools {
-            swiftc: driver(&swift, "swiftc")?,
-            clang: driver(&swift, "clang")?,
+            swiftc: toolchain::driver(&swift, "swiftc")?,
+            clang: toolchain::driver(&swift, "clang")?,
             toolchain_bin: bin,
         })
     }
-}
-
-/// The toolchain's own binary named `name`: the one beside `swift`, else PATH's.
-fn driver(swift: &Path, name: &str) -> Result<PathBuf> {
-    let sibling = swift.parent().unwrap_or(Path::new("")).join(name);
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    toolchain::which(name).ok_or_else(|| {
-        Error::msg(format!(
-            "cannot find {name}; it ships with the Swift toolchain"
-        ))
-    })
 }
 
 /// What a build runs on: the target to build, the configuration, the SDK it

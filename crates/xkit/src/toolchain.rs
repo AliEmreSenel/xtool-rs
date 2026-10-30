@@ -30,6 +30,19 @@ pub fn which(name: &str) -> Option<PathBuf> {
     })
 }
 
+/// The toolchain's own binary named `name`: the one beside `swift`, else PATH's.
+pub fn driver(swift: &Path, name: &str) -> Result<PathBuf> {
+    let sibling = swift.parent().unwrap_or(Path::new("")).join(name);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    which(name).ok_or_else(|| {
+        Error::msg(format!(
+            "cannot find {name}; it ships with the Swift toolchain"
+        ))
+    })
+}
+
 /// `(major, minor, patch)` from `swift --version`.
 pub fn swift_version() -> Result<(u32, u32, u32)> {
     let out = Command::new(swift_binary()?).arg("--version").output()?;

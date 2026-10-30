@@ -23,7 +23,7 @@ use crate::{Error, Result};
 
 /// Bumped whenever the builder's layout changes, so an installed SDK knows it
 /// has to be rebuilt.
-pub const SDK_EPOCH: u32 = 4;
+pub const SDK_EPOCH: u32 = 5;
 /// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
 pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
 /// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
@@ -1358,11 +1358,14 @@ impl Drop for TemporaryBundle {
 ///
 /// Swift's importer reads them from the toolchain inside the bundle, at
 /// `<swift resources>/clang/include`, so that is where they go - and they
-/// belong to the clang that will compile, which `clang -print-resource-dir`
-/// names, because Swift ships no clang of its own here. Without them the
-/// importer resolves `<stddef.h>`, `<stdint.h>` and `<float.h>` to the SDK's
-/// copies, which Apple's SDK maps to a module gated on a feature only Apple's
-/// clang defines, so no module - and no bridging header - builds at all.
+/// belong to the clang built into the Swift toolchain, because the importer
+/// parses them with the clang compiled into swiftc. The host's system clang
+/// is free to be newer and its headers then fail to parse: its `arm_neon.h`
+/// bit-casts a 4-byte `int` into a 16-byte `float32x4_t`, which breaks every
+/// module that includes `<simd/simd.h>`. Without any headers the importer
+/// resolves `<stddef.h>`, `<stdint.h>` and `<float.h>` to the SDK's copies,
+/// which Apple's SDK maps to a module gated on a feature only Apple's clang
+/// defines, so no module - and no bridging header - builds at all.
 fn add_host_clang_resource_dir(sdk: &Path) -> Result<()> {
     copy_item(
         &clang_resource_include()?,
@@ -1370,9 +1373,10 @@ fn add_host_clang_resource_dir(sdk: &Path) -> Result<()> {
     )
 }
 
-/// The include directory of the clang that will run the compile.
+/// The include directory of the clang built into the Swift toolchain.
 fn clang_resource_include() -> Result<PathBuf> {
-    let clang = crate::toolchain::which("clang").ok_or_else(|| Error::msg("cannot find `clang`"))?;
+    let swift = crate::toolchain::swift_binary()?;
+    let clang = crate::toolchain::driver(&swift, "clang")?;
     let output = Command::new(&clang).arg("-print-resource-dir").output()?;
     if !output.status.success() {
         return Err(Error::msg("`clang -print-resource-dir` failed"));

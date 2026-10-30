@@ -16,7 +16,7 @@ use xkit::sdk;
 fn the_version_string_names_the_epoch_and_pinned_releases() {
     assert_eq!(
         sdk::current_sdk_version(),
-        "epoch=4,darwinTools=1.1.0,oam=1.4.1"
+        "epoch=5,darwinTools=1.1.0,oam=1.4.1"
     );
 }
 
