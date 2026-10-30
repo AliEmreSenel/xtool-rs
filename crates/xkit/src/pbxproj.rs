@@ -236,6 +236,33 @@ impl Project {
         names
     }
 
+    /// Every header the project references, resolved to a file on disk.
+    ///
+    /// A source includes a header of its own project by its bare name -
+    /// libarchive includes `config.h`, which no search path of the target that
+    /// compiles it names - because Xcode answers the name from a headermap of
+    /// the project's files. A build reads this list to answer them the same.
+    pub fn headers(&self) -> Vec<PathBuf> {
+        let locator = self.locator(None, None, None);
+        let mut headers: Vec<PathBuf> = self
+            .objects
+            .iter()
+            .filter_map(|(id, value)| {
+                let dict = value.as_dictionary()?;
+                (dict.str("isa")? == "PBXFileReference").then_some(FileReference {
+                    id: id.clone(),
+                    dict,
+                    project: self,
+                })
+            })
+            .filter(|file| file.file_type() == FileType::Header)
+            .filter_map(|file| file.resolve(&locator))
+            .filter(|path| path.is_file())
+            .collect();
+        headers.sort();
+        headers
+    }
+
     /// Path components of the groups above `id`, outermost first. A group's
     /// `path` is on disk; its `name` is display-only, so only `path` joins.
     fn group_chain(&self, id: &str) -> Vec<String> {
@@ -2278,5 +2305,24 @@ mod tests {
         assert_eq!(out.str("LAST"), Some("$(BASE)"));
         assert_eq!(out.str("MULTI"), Some("one  two"));
         assert!(!out.contains_key("SKIPPED"));
+    }
+
+    #[test]
+    fn headers_are_the_files_a_source_names_bare() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.h"), "#define X 1\n").unwrap();
+        std::fs::write(dir.path().join("main.c"), "#include \"config.h\"\n").unwrap();
+        let text = SUBPROJECT.replace(
+            "\t\tAA20 = {isa = PBXGroup; children = (); sourceTree = \"<group>\"; };",
+            "\t\tAA20 = {isa = PBXGroup; children = (); sourceTree = \"<group>\"; };\n\
+             \t\tAA21 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = config.h; sourceTree = \"<group>\"; };\n\
+             \t\tAA22 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = main.c; sourceTree = \"<group>\"; };",
+        );
+        let project =
+            Project::parse(&text, &dir.path().join("Project.xcodeproj/project.pbxproj")).unwrap();
+
+        // The header is there for a source to name; the source is not a header,
+        // and a reference to a file that is not on disk names nothing.
+        assert_eq!(project.headers(), vec![dir.path().join("config.h")]);
     }
 }

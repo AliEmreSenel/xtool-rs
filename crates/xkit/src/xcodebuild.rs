@@ -462,6 +462,46 @@ impl<'a> Context<'a> {
         Ok(opened)
     }
 
+    /// Every header of `project`, linked into one directory under the name a
+    /// bare `#include` asks for.
+    ///
+    /// A source includes a header of its own project by its name alone:
+    /// libarchive's sources include `config.h`, which sits outside every search
+    /// path the target that compiles them declares. Xcode answers the name from
+    /// a headermap of the project's files. A directory of links searched with
+    /// `-I` answers it the same way, and clang reads it as any other path.
+    ///
+    /// A name the SDK answers for its own is left to the SDK. A project header
+    /// carrying a system header's name is not a C header the compiler should
+    /// see - one app's `math.h` is a file of assembly macros - and a `-I` directory
+    /// that shadows one breaks the SDK's own headers and the modules built
+    /// from them.
+    fn expose_headers(&self, project: &Project, work: &Path) -> Result<()> {
+        let dir = work.join("ProjectHeaders");
+        std::fs::create_dir_all(&dir)?;
+        let system = self.sdk.sdk.join("usr/include");
+        for header in project.headers() {
+            let name = header.file_name().unwrap_or_default();
+            if system.join(name).exists() {
+                continue;
+            }
+            let link = dir.join(name);
+            // The name is taken: one file answers it, the way a headermap's
+            // single entry does.
+            if std::fs::symlink_metadata(&link).is_ok() {
+                continue;
+            }
+            std::os::unix::fs::symlink(&header, &link).map_err(|e| {
+                Error::msg(format!(
+                    "cannot answer `{}` with {}: {e}",
+                    link.file_name().unwrap_or_default().to_string_lossy(),
+                    header.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Build one target by project path and id. A nested project is taken out
     /// of the registry for the duration, so the target built here does not
     /// borrow the build it runs on.
@@ -578,12 +618,16 @@ impl<'a> Context<'a> {
             ));
             return Ok(Product::Nothing);
         }
-        for dependency in target.dependencies() {
-            self.build_dependency(target, &dependency, configuration)?;
-        }
-
         let work = self.work.join(module_name(target.name()));
         std::fs::create_dir_all(&work)?;
+        // A source includes a header of its own project by its name alone, and
+        // the dependencies build with the same answers in reach, so the names
+        // are linked before anything compiles.
+        self.expose_headers(target.project(), &work)?;
+        for dependency in target.dependencies() {
+            self.build_dependency(target, &dependency, configuration, &work)?;
+        }
+
         let archs = settings.archs();
         if archs.len() > 1 {
             self.warn(format!(
@@ -615,12 +659,14 @@ impl<'a> Context<'a> {
     }
 
     /// Build one dependency: a target of the same project, or a target of a
-    /// nested `.xcodeproj` opened from disk.
+    /// nested `.xcodeproj` opened from disk. `work` is the owner's directory,
+    /// where the dependency's sources are read from as well.
     fn build_dependency(
         &mut self,
         owner: &Target,
         dependency: &Dependency,
         configuration: Option<&str>,
+        work: &Path,
     ) -> Result<()> {
         match dependency {
             Dependency::Target(id) => {
@@ -631,6 +677,10 @@ impl<'a> Context<'a> {
             }
             Dependency::Project { project, target } => {
                 let sub = self.opened(project)?;
+                // A target of a nested project reads that project's headers by
+                // name: libarchive's sources include `config.h`, and the app
+                // target compiles them as its own.
+                self.expose_headers(&sub, work)?;
                 match sub.target(target) {
                     Some(sub_target) => {
                         self.build_target(&sub_target, configuration)?;
@@ -1283,11 +1333,11 @@ impl Job<'_> {
         for path in self.search(self.settings.header_search_paths()) {
             cmd.arg("-I").arg(path);
         }
-        // Headers a build rule generated are read by name, which is what
-        // Xcode's headermap does for them; no search path says so.
-        let generated = self.work.join("Generated");
-        if generated.is_dir() {
-            cmd.arg("-I").arg(generated);
+        // The directories that answer a bare `#include "Name.h"`: what a build
+        // rule generated, and the project's own headers. Xcode answers both
+        // from a headermap, and no search path of the target says they exist.
+        for dir in self.header_dirs() {
+            cmd.arg("-I").arg(dir);
         }
         for path in &self.sdk.includes {
             cmd.arg("-I").arg(path);
@@ -1346,6 +1396,10 @@ impl Job<'_> {
         for path in self.search(self.settings.header_search_paths()) {
             cmd.arg("-I").arg(&path);
             cmd.arg("-Xcc").arg("-I").arg(&path);
+        }
+        for dir in self.header_dirs() {
+            cmd.arg("-I").arg(&dir);
+            cmd.arg("-Xcc").arg("-I").arg(&dir);
         }
         for path in self.search(self.settings.framework_search_paths()) {
             cmd.arg("-F").arg(&path);
@@ -1508,6 +1562,17 @@ impl Job<'_> {
                 }
             }
         }
+    }
+
+    /// The directories that answer a bare `#include "Name.h"`: what a build
+    /// rule generated, and the project's own headers. Xcode answers both from
+    /// a headermap, and no search path of the target says they exist.
+    fn header_dirs(&self) -> Vec<PathBuf> {
+        ["Generated", "ProjectHeaders"]
+            .into_iter()
+            .map(|dir| self.work.join(dir))
+            .filter(|dir| dir.is_dir())
+            .collect()
     }
 
     /// A search-path setting made absolute: Xcode reads a relative entry
