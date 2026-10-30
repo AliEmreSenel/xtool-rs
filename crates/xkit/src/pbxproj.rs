@@ -1182,8 +1182,18 @@ impl Settings {
             // `$(VAR:standard)` asks for the standard path form of the value;
             // paths are written in one form here, so the modifier is dropped.
             let name = tail[..end].split(':').next().unwrap_or_default();
+            // A name built out of a setting names a setting of its own. One app
+            // chooses the kernel's log handler with
+            // `APP_LOGGER = $(APP_LOGGER_$(PLATFORM_NAME))`, and the name
+            // exists only once the inner reference is read: looking the
+            // unexpanded name up finds nothing, and the setting is empty.
+            let name = if name.contains("$(") {
+                self.expand(name, depth + 1)
+            } else {
+                name.to_owned()
+            };
             if depth < MAX_DEPTH && name != "inherited" {
-                if let Some(value) = self.var(name) {
+                if let Some(value) = self.var(&name) {
                     out.push_str(&self.expand(&value, depth + 1));
                 }
             }
@@ -2237,6 +2247,29 @@ mod tests {
             settings.path_setting("INFOPLIST_FILE"),
             None,
             "absent settings resolve to nothing"
+        );
+    }
+
+    #[test]
+    fn a_name_built_from_a_setting_names_a_setting() {
+        // One app chooses the kernel's log handler per platform with
+        // `APP_LOGGER = $(APP_LOGGER_$(PLATFORM_NAME))`. The name of the
+        // setting exists only once the inner reference has been read, so an
+        // expansion that looks the raw name up finds nothing and leaves the
+        // setting empty - which is how the kernel was built with no log
+        // handler at all, and its `log_line` compiled out of the archive.
+        let map = dict_of(|d| {
+            d.insert("PLATFORM".to_owned(), Value::from("iphoneos"));
+            d.insert(
+                "ISH_LOGGER".to_owned(),
+                Value::from("$(ISH_LOGGER_$(PLATFORM))"),
+            );
+            d.insert("ISH_LOGGER_iphoneos".to_owned(), Value::from("nslog"));
+        });
+        assert_eq!(
+            settings(map).get("ISH_LOGGER"),
+            Some("nslog".to_owned()),
+            "the name is expanded before it is looked up"
         );
     }
 
