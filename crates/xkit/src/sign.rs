@@ -126,7 +126,12 @@ pub fn entitlements_for_bundle(
     team_id: &str,
     debug: bool,
 ) -> Dictionary {
-    let mut entitlements = profile.entitlements();
+    retarget(profile.entitlements(), bundle_id, team_id, debug)
+}
+
+/// Point the App ID and team at one bundle, and set `get-task-allow` to match
+/// the configuration. Shared by the profile-derived and file-based entitlements.
+fn retarget(mut entitlements: Dictionary, bundle_id: &str, team_id: &str, debug: bool) -> Dictionary {
     entitlements.insert(
         "application-identifier".to_owned(),
         Value::from(format!("{team_id}.{bundle_id}")),
@@ -135,6 +140,24 @@ pub fn entitlements_for_bundle(
     // Development signing has to let the debugger attach; distribution must not.
     entitlements.insert("get-task-allow".to_owned(), Value::from(debug));
     entitlements
+}
+
+/// Entitlements for one bundle on disk: an `<Executable>.entitlements` file
+/// inside it wins -- that is what the manifest's `entitlementsPath` becomes once
+/// assembly copies it in, and it carries the capability grants an app asks for,
+/// which a profile alone cannot know. Everything else falls back to the profile.
+fn bundle_entitlements(dir: &Path, recipe: &Recipe, bundle_id: &str, executable: &str) -> Result<Vec<u8>> {
+    let path = dir.join(format!("{executable}.entitlements"));
+    if path.is_file() {
+        let value = plist::Value::from_file(&path)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+        let dict = value
+            .as_dictionary()
+            .ok_or_else(|| Error::msg(format!("{} is not a plist dictionary", path.display())))?;
+        let dict = retarget(dict.clone(), bundle_id, recipe.team, recipe.debug);
+        return crate::plistx::encode_xml(&Value::Dictionary(dict));
+    }
+    recipe.entitlements(bundle_id)
 }
 
 /// Sign a built `.app` bundle in place: nested code, then the app's executable,
@@ -151,8 +174,10 @@ pub fn sign_app(app_dir: &Path, selection: &Selection, debug: bool) -> Result<()
 
     std::fs::write(app_dir.join("embedded.mobileprovision"), recipe.profile.der())
         .map_err(|e| Error::msg(format!("cannot write embedded.mobileprovision: {e}")))?;
+    // The file records what the signature carries, so it is written from the
+    // entitlements that were actually used, not recomputed from the profile.
     let name = executable_of(app_dir)?;
-    let xml = recipe.entitlements(&bundle_id_of(app_dir)?)?;
+    let xml = bundle_entitlements(app_dir, &recipe, &bundle_id_of(app_dir)?, &name)?;
     std::fs::write(app_dir.join(format!("{name}.entitlements")), xml)?;
     Ok(())
 }
@@ -193,9 +218,9 @@ impl Recipe<'_> {
 
 fn sign_bundle(dir: &Path, recipe: &Recipe) -> Result<()> {
     let bundle_id = bundle_id_of(dir)?;
-    let xml = recipe.entitlements(&bundle_id)?;
-    sign_nested(dir, &bundle_id, recipe, Some(&xml))?;
     let executable = executable_of(dir)?;
+    let xml = bundle_entitlements(dir, recipe, &bundle_id, &executable)?;
+    sign_nested(dir, &bundle_id, recipe, Some(&xml))?;
     recipe.sign(&dir.join(&executable), &bundle_id, Some(&xml))
 }
 

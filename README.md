@@ -24,6 +24,7 @@ which is written in Swift.
 | File transfer (AFC), install/uninstall, launch (debugserver) | works |
 | Developer disk image upload/mount, developer-mode status, profiles on device | works |
 | Mach-O code signing: SuperBlob, code directory, CMS, nested code | works |
+| App extensions: built, packed into `PlugIns/`, signed under their own ids | works |
 
 ## Requirements
 
@@ -94,6 +95,8 @@ a scratch file that the install consumes, so nothing extra lands in the project.
 Project settings come from `xtool.yml` in the working directory (`version`,
 `orgID`/`orgId`, `bundleID`/`bundleId`, `product`, `iconPath`, `resources`,
 `extensions`, `skipLSP`); the bundle id defaults to `<orgID>.<product>`.
+Each `extensions` entry names a SwiftPM product, its own Info.plist and entitlements file;
+the extension is built, packed as `PlugIns/<name>.appex`, and signed with its own id.
 
 SwiftPM has no iOS app product type, so a project declares its app as a
 *library* product — that is what `xtool new` scaffolds. `dev build` generates a

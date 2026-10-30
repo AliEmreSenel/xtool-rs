@@ -1223,3 +1223,126 @@ fn signing_a_bundle_signs_nested_code_under_the_right_identifier() {
         assert!(sign::is_signed(dir, name).unwrap(), "{name} is signed");
     }
 }
+
+// ---------- app extensions -------------------------------------------------
+
+#[test]
+fn an_app_extension_becomes_a_plug_in_under_the_app_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = root.join("Hello");
+    std::fs::write(&binary, b"\xcf\xfa\xed\xfe fake mach-o").unwrap();
+
+    // The project's own plist: keys it sets have to survive assembly.
+    let info_path = root.join("Editor-Info.plist");
+    let mut d = plist::Dictionary::new();
+    d.insert("CFBundleExecutable".into(), Value::from("EditorProcess"));
+    d.insert("CFBundleDisplayName".into(), Value::from("Editor"));
+    plist::Value::Dictionary(d).to_file_xml(&info_path).unwrap();
+    let entitlements = root.join("Editor.entitlements");
+    std::fs::write(&entitlements, entitlements_xml("com.example.Hello.Editor")).unwrap();
+
+    let extension = pack::Extension {
+        product: "Editor".to_owned(),
+        bundle_id: None,
+        info_path: info_path.to_string_lossy().into_owned(),
+        resources: None,
+        entitlements_path: Some(entitlements.to_string_lossy().into_owned()),
+    };
+    let appex =
+        pack::assemble_extension(&root.join("ext"), "com.example.Hello", &extension, &binary, "17.0", "7")
+            .unwrap();
+    assert_eq!(appex.bundle_id, "com.example.Hello.Editor", "an extension id sits under the app's");
+
+    let plist = plist::Value::from_file(appex.dir.join("Info.plist")).unwrap();
+    let d = plist.as_dictionary().unwrap();
+    assert_eq!(d.str("CFBundleIdentifier"), Some("com.example.Hello.Editor"));
+    assert_eq!(d.str("CFBundleExecutable"), Some("EditorProcess"), "the project's own executable name is kept");
+    assert_eq!(d.str("CFBundleDisplayName"), Some("Editor"), "keys the project set survive");
+    assert_eq!(d.str("DTPlatformName"), Some("iphoneos"));
+    assert_eq!(d.str("CFBundleVersion"), Some("7"));
+    assert_eq!(d.get("LSRequiresIPhoneOS").and_then(|v| v.as_boolean()), Some(true));
+    assert!(appex.dir.join("EditorProcess").is_file(), "the binary is named as Info.plist says");
+    assert!(
+        appex.dir.join("EditorProcess.entitlements").is_file(),
+        "signing reads the entitlements from the bundle"
+    );
+
+    let info = AppInfo {
+        bundle_id: "com.example.Hello",
+        name: "Hello",
+        executable: "Hello",
+        version: "1.0",
+        build: "7",
+        min_os: "17.0",
+        icon: None,
+    };
+    let app = pack::assemble_app(
+        &root.join("out"),
+        "Hello",
+        &binary,
+        &info,
+        &[],
+        &[("Editor.appex".to_owned(), appex.dir.clone())],
+        &[],
+    )
+    .unwrap();
+    assert!(app.dir.join("PlugIns/Editor.appex/EditorProcess").is_file());
+    assert!(app.dir.join("PlugIns/Editor.appex/Info.plist").is_file());
+}
+
+#[test]
+fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("Hello.app");
+    write_bundle(&app, "com.example.Hello", "Hello");
+    // A grant the profile never mentions, and a get-task-allow that is wrong for
+    // a debug build: the file supplies the capability, signing fixes the rest.
+    std::fs::write(
+        app.join("Hello.entitlements"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>keychain-access-groups</key><array><string>OLDTEAM.shared</string></array>
+<key>get-task-allow</key><false/>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let profile = Mobileprovision::from_der(&test_profile(certificate.der(), &key_pem)).unwrap();
+    let selection = sign::Selection {
+        profile,
+        identity: sign::Identity { team_id: "TEAMID1234".to_owned(), certificate, key_pem },
+    };
+    sign::sign_app(&app, &selection, true).unwrap();
+
+    // The entitlements that were signed are the ones written next to the binary.
+    // Slot -6 hashes the whole embedded blob: magic, big-endian length, payload.
+    let on_disk = std::fs::read(app.join("Hello.entitlements")).unwrap();
+    let signed = std::fs::read(app.join("Hello")).unwrap();
+    let signature = macho::signature_of(&signed).unwrap();
+    let blobs = macho::blobs(signature).unwrap();
+    let cd = macho::code_directory(blobs[0].1).unwrap();
+    let digest = sha256(&cs_blob(0xfade_7171, &on_disk));
+    assert_eq!(
+        &cd.special_hashes[..usize::from(cd.hash_size)],
+        digest.as_slice(),
+        "slot -6 is the SHA-256 of the entitlements blob on disk"
+    );
+
+    let xml = String::from_utf8(on_disk).unwrap();
+    assert!(xml.contains("keychain-access-groups"), "the file's grants survive: {xml}");
+    assert!(
+        xml.contains("<string>TEAMID1234.com.example.Hello</string>"),
+        "the App ID is retargeted to the team: {xml}"
+    );
+    let mut cursor = std::io::Cursor::new(xml.as_bytes());
+    let dict = plist::Value::from_reader(&mut cursor).unwrap().into_dictionary().unwrap();
+    assert_eq!(
+        dict.get("get-task-allow").and_then(|v| v.as_boolean()),
+        Some(true),
+        "a debug build is debuggable whatever the file says"
+    );
+}

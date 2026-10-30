@@ -275,6 +275,87 @@ pub fn assemble_app(
     Ok(AppBundle { dir, name: product.to_owned(), bundle_id: info.bundle_id.to_owned() })
 }
 
+/// Assemble `<out_dir>/<product>.appex` for an app extension: the project's own
+/// Info.plist with the iOS keys filled in, the built binary, its resources and
+/// its entitlements. `assemble_app` copies the result into `PlugIns/`.
+pub fn assemble_extension(
+    out_dir: &Path,
+    app_bundle_id: &str,
+    extension: &Extension,
+    binary: &Path,
+    min_os: &str,
+    build: &str,
+) -> Result<AppBundle> {
+    let dir = out_dir.join(format!("{}.appex", extension.product));
+    std::fs::create_dir_all(&dir)?;
+
+    let mut plist = plist::Value::from_file(&extension.info_path)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", extension.info_path)))?
+        .into_dictionary()
+        .ok_or_else(|| Error::msg(format!("{} is not a plist dictionary", extension.info_path)))?;
+
+    let executable = plist
+        .get("CFBundleExecutable")
+        .and_then(|v| v.as_string())
+        .unwrap_or(&extension.product)
+        .to_owned();
+    // An extension's ID must sit under the app's, which is what the profile's
+    // wildcard and the signing team prefix are matched against.
+    let bundle_id = extension
+        .bundle_id
+        .clone()
+        .unwrap_or_else(|| format!("{app_bundle_id}.{}", extension.product));
+    fill_ios_defaults(&mut plist, &bundle_id, &executable, min_os, build);
+    Value::Dictionary(plist).to_file_xml(dir.join("Info.plist"))?;
+
+    let target = dir.join(&executable);
+    std::fs::copy(binary, &target)?;
+    set_executable(&target)?;
+
+    for resource in extension.resources.clone().unwrap_or_default() {
+        let path = PathBuf::from(&resource);
+        let name = path
+            .file_name()
+            .ok_or_else(|| Error::msg(format!("resource {resource} has no file name")))?;
+        if path.is_dir() {
+            copy_tree(&path, &dir.join(name))?;
+        } else {
+            std::fs::copy(&path, dir.join(name))?;
+        }
+    }
+
+    // Signing reads the entitlements from the bundle, under the name Xcode uses.
+    if let Some(path) = extension.entitlements_path.as_deref() {
+        std::fs::copy(path, dir.join(format!("{executable}.entitlements")))
+            .map_err(|e| Error::msg(format!("cannot read entitlements {path}: {e}")))?;
+    }
+
+    Ok(AppBundle { dir, name: extension.product.clone(), bundle_id })
+}
+
+/// Keys every iOS bundle needs, added only where the project's own plist did not
+/// set them, so a hand-written Info.plist keeps the values it declares.
+fn fill_ios_defaults(d: &mut Dictionary, bundle_id: &str, executable: &str, min_os: &str, build: &str) {
+    let defaults = [
+        ("CFBundleIdentifier", Value::from(bundle_id)),
+        ("CFBundleExecutable", Value::from(executable)),
+        ("CFBundleInfoDictionaryVersion", Value::from("6.0")),
+        ("CFBundleName", Value::from(executable)),
+        ("CFBundlePackageType", Value::from("XPC!")),
+        ("CFBundleShortVersionString", Value::from("1.0")),
+        ("CFBundleVersion", Value::from(build)),
+        ("DTPlatformName", Value::from("iphoneos")),
+        ("MinimumOSVersion", Value::from(min_os)),
+        ("LSRequiresIPhoneOS", Value::from(true)),
+        ("CFBundleSupportedPlatforms", Value::from(vec![Value::from("iPhoneOS")])),
+    ];
+    for (key, value) in defaults {
+        if !d.contains_key(key) {
+            d.insert(key.to_owned(), value);
+        }
+    }
+}
+
 /// The code and resources SwiftPM built next to the executable, which have to
 /// travel inside the app bundle.
 #[derive(Debug, Default)]

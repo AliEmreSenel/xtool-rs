@@ -778,15 +778,38 @@ async fn build_app(
         min_os: &target.min_os,
         icon: target.schema.icon_path.as_deref(),
     };
+    // App extensions are built the same way and land in PlugIns/, each with its
+    // own bundle ID, Info.plist and entitlements.
+    let mut embedded: Vec<(String, PathBuf)> = Vec::new();
+    for extension in target.schema.extensions.clone().unwrap_or_default() {
+        println!("building {} ({})", extension.product, config.as_str());
+        let binary = toolchain::build(root, triple, config, &extension.product, &[])?;
+        let appex = pack::assemble_extension(
+            Path::new("xtool"),
+            &target.bundle_id,
+            &extension,
+            &binary,
+            &target.min_os,
+            &build,
+        )?;
+        embedded.push((format!("{}.appex", appex.name), appex.dir));
+    }
+
     let app = pack::assemble_app(
         Path::new("xtool"),
         &target.product,
         &binary,
         &info,
         &resources,
-        &[],
+        &embedded,
         &products.frameworks,
     )?;
+
+    // Signing reads the entitlements from the bundle, under the name Xcode uses.
+    if let Some(path) = target.schema.entitlements_path.as_deref() {
+        std::fs::copy(path, app.dir.join(format!("{}.entitlements", target.product)))
+            .map_err(|e| anyhow::anyhow!("cannot read entitlements {path}: {e}"))?;
+    }
     if sign {
         sign_the_app(&app.dir, &target, None).await?;
     }
