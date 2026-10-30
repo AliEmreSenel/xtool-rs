@@ -517,7 +517,7 @@ impl<'a> Context<'a> {
     }
 
     /// Everything one compile, link or archive step of `target` reads.
-    fn job<'c>(&'c self, settings: &'c Settings, work: &'c Path) -> Job<'c> {
+    fn job<'c>(&'c self, settings: &'c Settings, work: &'c Path, kind: TargetKind) -> Job<'c> {
         let arch = self.arch.clone();
         let deployment = settings.deployment_target();
         Job {
@@ -527,6 +527,7 @@ impl<'a> Context<'a> {
             triple: triple(&arch, &deployment),
             arch,
             work,
+            kind,
         }
     }
 
@@ -682,7 +683,7 @@ impl<'a> Context<'a> {
                                 source.path.display()
                             )),
                             _ => {
-                                let job = self.job(settings, work);
+                                let job = self.job(settings, work, target.kind());
                                 objects.push(job.compile(&source)?);
                             }
                         }
@@ -705,10 +706,10 @@ impl<'a> Context<'a> {
         self.build_implicit(&links, settings.configuration())?;
         let binary = dir.join(&executable);
         if swift.is_empty() {
-            let job = self.job(settings, work);
+            let job = self.job(settings, work, target.kind());
             job.link_c(&objects, &links, &binary)?;
         } else {
-            let job = self.job(settings, work);
+            let job = self.job(settings, work, target.kind());
             job.link_swift(&swift, &objects, &links, &binary)?;
         }
 
@@ -754,14 +755,14 @@ impl<'a> Context<'a> {
                     source.path.display()
                 )),
                 _ => {
-                    let job = self.job(settings, work);
+                    let job = self.job(settings, work, target.kind());
                     objects.push(job.compile(&source)?);
                 }
             }
         }
         if !swift.is_empty() {
             let object = work.join(format!("{}.o", module_name(&settings.product_name())));
-            let job = self.job(settings, work);
+            let job = self.job(settings, work, target.kind());
             job.compile_swift(&swift, &object)?;
             objects.push(object);
         }
@@ -779,7 +780,7 @@ impl<'a> Context<'a> {
                 }
             });
         }
-        let job = self.job(settings, work);
+        let job = self.job(settings, work, target.kind());
         job.archive(&objects, &out)?;
         Ok(Product::Path(out))
     }
@@ -1137,6 +1138,9 @@ struct Job<'a> {
     triple: String,
     arch: String,
     work: &'a Path,
+    /// What is being built, because a product type asks for things no build
+    /// setting says: an app extension is entered at Foundation's `start`.
+    kind: TargetKind,
 }
 
 impl Job<'_> {
@@ -1164,6 +1168,22 @@ impl Job<'_> {
             } else {
                 "-fno-objc-arc"
             });
+            // Xcode imports system headers as modules, and a module records
+            // what its headers need: the frameworks a source uses travel into
+            // the object file as linker options, and the linker picks them up
+            // there. Compile without modules and the record is missing - a
+            // project that names no frameworks itself, like one app
+            // extension, then links with no Foundation, no UIKit and no
+            // Objective-C runtime, and no build setting says otherwise.
+            if self.settings.flag("CLANG_ENABLE_MODULES", true) {
+                cmd.arg("-fmodules").arg(format!(
+                    "-fmodules-cache-path={}",
+                    self.work.join("ModuleCache").display()
+                ));
+                if source.kind == FileType::ObjCxx {
+                    cmd.arg("-fcxx-modules");
+                }
+            }
         }
         for define in self.settings.c_defines() {
             cmd.arg("-D").arg(define);
@@ -1281,6 +1301,7 @@ impl Job<'_> {
         for flag in self.settings.other_ld_flags() {
             cmd.arg("-Xlinker").arg(flag);
         }
+        self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
         tracing::debug!("linking {}", binary.display());
         run(&mut cmd, "swiftc")
@@ -1320,6 +1341,7 @@ impl Job<'_> {
         for path in self.settings.runpath_search_paths() {
             cmd.arg("-Xlinker").arg("-rpath").arg("-Xlinker").arg(path);
         }
+        self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
         tracing::debug!("linking {}", binary.display());
         run(&mut cmd, "clang (link)")
@@ -1336,6 +1358,24 @@ impl Job<'_> {
         cmd.arg("-static").arg("-o").arg(out).args(objects);
         tracing::debug!("archiving {} objects", objects.len());
         run(&mut cmd, "librarian")
+    }
+
+    /// What the product type adds to a link that no build setting says.
+    ///
+    /// An app extension has no `main`: the system starts it at Foundation's
+    /// `NSExtensionMain`, and a binary loaded into somebody else's process is
+    /// marked as safe to load there. Xcode's app-extension product type passes
+    /// both, and one app's extension - which links two archives and names not
+    /// one framework - is entered nowhere else.
+    fn product_type_flags(&self, cmd: &mut Command) {
+        if self.kind == TargetKind::AppExtension {
+            cmd.arg("-Xlinker")
+                .arg("-e")
+                .arg("-Xlinker")
+                .arg("_NSExtensionMain")
+                .arg("-Xlinker")
+                .arg("-application_extension");
+        }
     }
 
     /// What the frameworks phase links, as linker arguments.
