@@ -15,13 +15,16 @@ cbc.workspace = true
 cipher.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 hex.workspace = true
 hmac.workspace = true
+lzma-rust2.workspace = true
 num-bigint.workspace = true
 openssl.workspace = true
 p256.workspace = true
 pbkdf2.workspace = true
 plist.workspace = true
+quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -38,7 +41,9 @@ zip.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+flate2.workspace = true
 hex.workspace = true
+lzma-rust2.workspace = true
 num-bigint.workspace = true
 zip.workspace = true
 openssl.workspace = true

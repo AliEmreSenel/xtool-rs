@@ -7,8 +7,8 @@
 //! (plus the published toolset and macro server), and [`DarwinSDK`] locates and
 //! installs the bundle in the directory SwiftPM scans.
 //!
-//! The Xcode installer (`.xip`, a `pbzx`-compressed `xar`) is not unpacked
-//! here; pass an unpacked `Xcode.app` instead.
+//! The installer can be an `Xcode.app` or a `.xip`, which [`crate::xip`]
+//! unpacks as it streams.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ impl Arch {
 /// What the SDK is built from.
 #[derive(Debug)]
 pub enum Input {
-    /// An Xcode installer. Recognised, but not unpacked; see the module docs.
+    /// An Xcode installer archive, unpacked by [`crate::xip`].
     Xip(PathBuf),
     /// An unpacked `Xcode.app`.
     App(PathBuf),
@@ -685,13 +685,45 @@ impl Builder {
     fn install_developer(&self, output: &Path) -> Result<PathBuf> {
         let dev = output.join("Developer");
         let app_dir: PathBuf;
+        // The unpacked archive, once it has served its purpose.
+        let mut stage: Option<PathBuf> = None;
+        // How many members the SDK wants, for progress while walking the tree.
+        let mut wanted: Option<usize> = None;
 
         match (&self.input, self.mode) {
-            (Input::Xip(path), _) => return Err(Error::msg(format!(
-                "Cannot build an SDK from the installer at '{}': unpack Xcode.app from the .xip and pass that directory.\n  \
-                 See 'xtool help sdk' for usage.",
-                path.display()
-            ))),
+            (Input::Xip(path), Mode::BuildSlim) => {
+                // A slim bundle keeps no Xcode, so unpack to a staging dir and
+                // copy the wanted files out of it.
+                let dir = output.join("DeveloperStage");
+                std::fs::create_dir(&dir)?;
+                let names = extract_xip(path, &dir)?;
+                wanted = Some(names.iter().filter(|n| is_wanted(n)).count());
+                let mut apps = std::fs::read_dir(&dir)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "app"))
+                    .collect::<Vec<_>>();
+                app_dir = match apps.len() {
+                    1 => apps.remove(0),
+                    0 => {
+                        return Err(Error::msg("Unrecognized xip layout (Xcode.app not found)"));
+                    }
+                    _ => {
+                        return Err(Error::msg("Unrecognized xip layout (multiple apps found)"));
+                    }
+                };
+                stage = Some(dir);
+            }
+            (Input::Xip(path), Mode::BuildNormal) => {
+                // A normal bundle keeps the app, so unpack it in place and trim.
+                let names = extract_xip(path, output)?;
+                wanted = Some(names.iter().filter(|n| is_wanted(n)).count());
+                app_dir = output.join("Xcode.app");
+                clean_up_xcode(&app_dir)?;
+            }
+            (Input::Xip(_), Mode::Update) => {
+                return Err(Error::msg("Can't update with xip input"));
+            }
             (Input::App(app), Mode::BuildSlim) => app_dir = app.clone(),
             (Input::App(app), Mode::Update) => {
                 app_dir = app.clone();
@@ -728,8 +760,19 @@ impl Builder {
                     continue;
                 }
                 count += 1;
-                if count % 100 == 0 {
-                    print!("\r[Installing SDKs] Installed {count} files");
+                match wanted {
+                    Some(total) => {
+                        // An archive with nothing wanted has no percentage to show.
+                        if let Some(percent) =
+                            count.checked_mul(100).and_then(|n| n.checked_div(total))
+                        {
+                            print!("\r[Installing SDKs] {percent}%");
+                        }
+                    }
+                    None if count % 100 == 0 => {
+                        print!("\r[Installing SDKs] Installed {count} files");
+                    }
+                    _ => {}
                 }
 
                 let Some(inside) = path.strip_prefix("Contents/Developer/") else {
@@ -751,7 +794,16 @@ impl Builder {
                 }
             }
         }
-        println!("\r[Installing SDKs] Installed {count} files");
+        if wanted.is_some() {
+            // Otherwise the last line can read 99%.
+            print!("\r[Installing SDKs] 100%");
+        }
+        println!();
+
+        if let Some(stage) = stage {
+            println!("[Cleaning up]");
+            std::fs::remove_dir_all(&stage)?;
+        }
 
         println!("[Finalizing SDKs]");
         for platform in ["iPhoneOS", "MacOSX", "iPhoneSimulator"] {
@@ -812,6 +864,17 @@ impl Builder {
 
         Ok(dev)
     }
+}
+
+/// Unpack an installer, reporting progress the way `xtool sdk` prints it.
+fn extract_xip(path: &Path, out: &Path) -> Result<Vec<String>> {
+    let names = crate::xip::extract(path, out, |done, total| {
+        if let Some(percent) = done.checked_mul(100).and_then(|n| n.checked_div(total)) {
+            print!("\r[Extracting XIP] {percent}%");
+        }
+    })?;
+    println!();
+    Ok(names)
 }
 
 /// Unrecognised children of `Xcode.app/Contents`, for a copy we own.

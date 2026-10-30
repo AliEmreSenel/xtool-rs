@@ -5,6 +5,7 @@
 //! - [`pack`]: `xtool.yml` schema, Info.plist generation, `.app` assembly, `.ipa` writing
 //! - [`toolchain`]: locating the Swift toolchain and driving cross-compiled builds
 //! - [`sdk`]: building the Darwin Swift SDK (toolset, macros, Xcode layout) from Xcode
+//! - [`xip`]: unpacking Apple's `.xip` installer archives
 //! - [`macho`]: Mach-O parsing and Apple code signatures
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`lsp`]: the build-server configuration editors read
@@ -26,5 +27,6 @@ pub mod provision;
 pub mod sdk;
 pub mod sign;
 pub mod toolchain;
+pub mod xip;
 
 pub use error::{Error, Result};

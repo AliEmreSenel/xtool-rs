@@ -49,6 +49,11 @@ uuid = { version = "1", features = ["v4", "serde"] }
 x509-parser = "0.18"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+# Xcode installer (.xip) unpacking: xar TOC, pbzx chunks, LZMA segments
+flate2 = "1.1"
+lzma-rust2 = "0.23"
+quick-xml = "0.39"
+
 # Support
 anyhow = "1"
 tempfile = "3"

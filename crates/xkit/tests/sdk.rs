@@ -3,129 +3,14 @@
 //! The toolset and macro-server downloads are pointed at local directories with
 //! `XTL_TOOLSET_TARBALL` / `XTL_OAM_TARBALL`, so a build runs offline.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use xkit::sdk::{self, Overrides};
-
-fn touch(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-}
-
-fn xml_plist(entries: &[(&str, &str)]) -> Vec<u8> {
-    let body = entries
-        .iter()
-        .map(|(k, v)| format!("<key>{k}</key><string>{v}</string>"))
-        .collect::<String>();
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-         <plist version=\"1.0\">\n<dict>\n{body}\n</dict>\n</plist>\n"
-    )
-    .into_bytes()
-}
-
-/// A miniature Xcode: the toolchain libraries, three platforms with a versioned
-/// SDK (and the unversioned symlink Xcode ships), plus files the SDK must drop.
-fn fake_xcode(root: &Path) -> PathBuf {
-    let app = root.join("Xcode.app");
-    touch(&app.join("Contents/Info.plist"), "<plist/>");
-    touch(&app.join("Contents/version.plist"), "<plist/>");
-
-    let lib = app.join("Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib");
-    touch(&lib.join("swift/README.txt"), "swift libs");
-    touch(&lib.join("swift_static/README.txt"), "static libs");
-    touch(&lib.join("clang/README.txt"), "clang libs");
-    // Replaced with the host's clang resource dir at install time.
-    touch(&lib.join("swift/clang/include/float.h"), "intrinsics");
-    // Dropped: prebuilt modules at the depth the builder excludes.
-    touch(
-        &lib.join("swift/macosx/arm64/prebuilt-modules/Swift.swiftmodule/module.swiftinterface"),
-        "huge",
-    );
-    touch(
-        &app.join("Contents/Developer/Extra/README.txt"),
-        "not wanted",
-    );
-    touch(&app.join("Contents/Developer/usr/bin/clang"), "not wanted");
-
-    for (platform, prefix) in [
-        ("iPhoneOS", "iPhoneOS"),
-        ("MacOSX", "MacOSX"),
-        ("iPhoneSimulator", "iPhoneSimulator"),
-    ] {
-        let dir = app.join(format!("Contents/Developer/Platforms/{platform}.platform"));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("Info.plist"),
-            xml_plist(&[("DeveloperName", platform)]),
-        )
-        .unwrap();
-        let sdks = dir.join("Developer/SDKs");
-        std::fs::create_dir_all(&sdks).unwrap();
-        let versioned = format!("{prefix}18.2.sdk");
-        touch(&sdks.join(&versioned).join("SDKSettings.plist"), "settings");
-        touch(
-            &sdks
-                .join(&versioned)
-                .join("System/Library/Frameworks/README"),
-            "frameworks",
-        );
-        std::os::unix::fs::symlink(&versioned, sdks.join(format!("{platform}.sdk"))).unwrap();
-        touch(
-            &dir.join("Developer/Library/Frameworks/README"),
-            "platform frameworks",
-        );
-        touch(
-            &dir.join("Developer/Library/PrivateFrameworks/README"),
-            "private",
-        );
-        touch(&dir.join("Developer/usr/lib/libx.a"), "lib");
-    }
-    app
-}
-
-/// The downloads, served from local directories.
-fn overrides(toolset: &Path, macros: &Path) -> sdk::Overrides {
-    sdk::Overrides {
-        toolset: Some(toolset.to_path_buf()),
-        macros: Some(macros.to_path_buf()),
-    }
-}
-
-/// A toolset directory as the release archive unpacks it.
-fn fake_toolset(root: &Path) -> PathBuf {
-    let dir = root.join("toolset");
-    touch(&dir.join("bin/libtool"), "llvm-lib\n");
-    touch(&dir.join("bin/ld64.lld"), "the real lld\n");
-    dir
-}
-
-/// A macro-server directory as the release archive unpacks it.
-fn fake_macros(root: &Path) -> PathBuf {
-    let dir = root.join("macros");
-    touch(
-        &dir.join("info.json"),
-        r#"{"plugins":["SwiftMacros","Observation"]}"#,
-    );
-    touch(&dir.join("OpenAppleMacrosServer"), "#!/bin/sh\n");
-    dir
-}
-
-fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
-fn json(path: &Path) -> serde_json::Value {
-    serde_json::from_str(&read(path)).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
-}
-
-fn is_symlink_to(link: &Path, target: &str) -> bool {
-    std::fs::symlink_metadata(link).is_ok_and(|m| m.is_symlink())
-        && std::fs::read_link(link).unwrap() == Path::new(target)
-}
+use common::*;
+use xkit::sdk;
 
 #[test]
 fn the_version_string_names_the_epoch_and_pinned_releases() {
@@ -556,20 +441,4 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
         "the Xcode.app copy makes it updatable"
     );
     assert!(built.is_up_to_date());
-}
-
-#[tokio::test]
-async fn an_installer_input_is_refused_with_the_way_forward() {
-    let dir = tempfile::tempdir().unwrap();
-    let xip = dir.path().join("Xcode.xip");
-    std::fs::write(&xip, b"xar!....").unwrap();
-    let builder = sdk::Builder {
-        input: sdk::Input::detect(&xip).unwrap(),
-        output: dir.path().join("out"),
-        arch: sdk::Arch::from_host().unwrap(),
-        mode: sdk::Mode::BuildSlim,
-        overrides: Overrides::default(),
-    };
-    let error = builder.build().await.unwrap_err().to_string();
-    assert!(error.contains("unpack Xcode.app from the .xip"), "{error}");
 }

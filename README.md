@@ -27,6 +27,7 @@ which is written in Swift.
 | Provisioning on sign: device, certificate, App ID, profile, `XTL-` ids | works |
 | App extensions: built, packed into `PlugIns/`, signed under their own ids | works |
 | Darwin SDK builder: toolset, macros, filtered Xcode tree, artifact bundle | works |
+| Unpacking Apple's `.xip` installers (`xar` → `pbzx` → LZMA → cpio) | works |
 
 ## Requirements
 
@@ -152,11 +153,6 @@ a device paired by `xtool` is usable by other tools and vice versa.
 - **Personalized developer disk images (iOS 17+)**. Only the classic
   `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
   request-based TSS personalised DDI flow is not.
-- **Unpacking `Xcode.xip`.** `sdk build`/`sdk install`/`sdk update` assemble the
-  Darwin artifact bundle — toolset, macro server, the filtered Xcode developer
-  tree and the SDK metadata — from an **unpacked `Xcode.app`**. An `.xip` is
-  recognised and validated, and the `.xar` → `pbzx` → LZMA → cpio pipeline that
-  unpacks it is not implemented; extract the app from the installer first.
 - **`dev generate-xcode-project`.** Upstream can emit a `.xcodeproj` for the
   plan; the generated `.bsp` build server covers editor integration here.
 - No simulator support (upstream's simulator path is macOS-only). The syslog and
