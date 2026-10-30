@@ -24,6 +24,7 @@ which is written in Swift.
 | File transfer (AFC), install/uninstall, launch (debugserver) | works |
 | Developer disk image upload/mount, developer-mode status, profiles on device | works |
 | Mach-O code signing: SuperBlob, code directory, CMS, nested code | works |
+| Provisioning on sign: device, certificate, App ID, profile, `XTL-` ids | works |
 | App extensions: built, packed into `PlugIns/`, signed under their own ids | works |
 
 ## Requirements
@@ -133,7 +134,14 @@ a device paired by `xtool` is usable by other tools and vice versa.
 
 ## Status: what is not implemented
 
-- **Personalized developer disk images (iOS 17+).** Only the classic
+- **Provisioning on an Xcode session.** Signing provisions (certificate, App ID,
+  profile) when an App Store Connect API key is in use. The legacy
+  `developerservices2` endpoint that an Xcode session authenticates to answers
+  reads only, so provisioning there reports that a key is required.
+  Capability and app-group registration on the App ID are not implemented; the
+  grants a project declares in its entitlements file are signed, and the portal
+  is what decides whether the issued profile covers them.
+- **Personalized developer disk images (iOS 17+)**. Only the classic
   `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
   request-based TSS personalised DDI flow is not.
 - **Building a Swift SDK from `Xcode.xip`.** Upstream's `sdk build`/`sdk update`
@@ -164,6 +172,7 @@ crates/xkit/   the library
 
   lsp.rs       the build-server config editors read
   sign.rs      profile/identity selection, signing a bundle
+  provision.rs issuing the certificate, App ID and profile a bundle needs
   mobdev/      usbmuxd, lockdownd, pairing, AFC, installation, DDI, misagent,
                debugserver (GDB remote serial protocol)
 crates/xtool/  the CLI

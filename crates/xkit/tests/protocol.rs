@@ -12,6 +12,7 @@ use xkit::mobdev::{
 use xkit::model::{Certificate, Keypair, Mobileprovision};
 use xkit::pack::{self, AppInfo};
 use xkit::plistx::{self, DictExt};
+use xkit::provision;
 use xkit::{lsp, macho, sign, toolchain};
 
 const UDID: &str = "00008120-0012345678901234";
@@ -1344,5 +1345,56 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
         dict.get("get-task-allow").and_then(|v| v.as_boolean()),
         Some(true),
         "a debug build is debuggable whatever the file says"
+    );
+}
+
+// ---------- provisioning ---------------------------------------------------
+
+#[test]
+fn bundle_ids_are_rewritten_under_the_account_prefix() {
+    assert_eq!(provision::sanitize("com.example.Hello"), "com.example.Hello");
+    // An id xtool issued itself loses its account component, so re-provisioning
+    // is stable and picks up the current account's uuid.
+    assert_eq!(provision::sanitize("XTL-ABCD1234.com.example.Hello"), "com.example.Hello");
+    assert_eq!(provision::identifier("com.example.Hello", "abcd-5678"), "XTL-ABCD.com.example.Hello");
+    assert_eq!(provision::app_name("com.example.Hello"), "XTool com example Hello");
+    assert_eq!(provision::group_name("shared"), "XTool group shared");
+}
+
+#[test]
+fn provisioning_timestamps_parse_without_a_date_crate() {
+    assert_eq!(provision::parse_epoch("1970-01-01T00:00:00.000Z"), Some(0));
+    assert_eq!(provision::parse_epoch("2000-01-01T00:00:00.000Z"), Some(946_684_800));
+    assert_eq!(provision::parse_epoch("2026-11-05T12:22:10Z"), Some(1_793_881_330));
+    // A leap day, the trickiest date in the range
+    assert_eq!(provision::parse_epoch("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+    assert_eq!(provision::parse_epoch("nope"), None);
+}
+
+#[test]
+fn a_provisioned_bundle_signs_as_the_id_it_was_issued() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("Hello.app");
+    write_bundle(&app, "com.example.Hello", "Hello");
+
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let profile = Mobileprovision::from_der(&test_profile(certificate.der(), &key_pem)).unwrap();
+    let provisioned = provision::Provisioned {
+        bundle_id: "XTL-ABCD.com.example.Hello".to_owned(),
+        profile,
+    };
+    provision::retarget_bundle(&app, &provisioned).unwrap();
+
+    let plist = plist::Value::from_file(app.join("Info.plist")).unwrap();
+    assert_eq!(
+        plist.as_dictionary().unwrap().str("CFBundleIdentifier"),
+        Some("XTL-ABCD.com.example.Hello"),
+        "the bundle is rewritten to the issued id"
+    );
+    assert_eq!(
+        std::fs::read(app.join("embedded.mobileprovision")).unwrap(),
+        provisioned.profile.der(),
+        "the bundle carries the profile that authorises it"
     );
 }

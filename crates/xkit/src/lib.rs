@@ -20,6 +20,7 @@ pub mod mobdev;
 pub mod model;
 pub mod pack;
 pub mod paths;
+pub mod provision;
 pub mod plistx;
 pub mod sign;
 pub mod toolchain;

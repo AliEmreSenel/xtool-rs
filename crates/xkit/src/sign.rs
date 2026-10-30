@@ -157,7 +157,9 @@ fn bundle_entitlements(dir: &Path, recipe: &Recipe, bundle_id: &str, executable:
         let dict = retarget(dict.clone(), bundle_id, recipe.team, recipe.debug);
         return crate::plistx::encode_xml(&Value::Dictionary(dict));
     }
-    recipe.entitlements(bundle_id)
+    // No file: the profile issued for this bundle carries its grants. Signing
+    // writes one per bundle, so an extension is signed under its own ID.
+    recipe.entitlements(dir, bundle_id)
 }
 
 /// Sign a built `.app` bundle in place: nested code, then the app's executable,
@@ -198,8 +200,9 @@ struct Recipe<'a> {
 }
 
 impl Recipe<'_> {
-    fn entitlements(&self, bundle_id: &str) -> Result<Vec<u8>> {
-        let dict = entitlements_for_bundle(self.profile, bundle_id, self.team, self.debug);
+    fn entitlements(&self, dir: &Path, bundle_id: &str) -> Result<Vec<u8>> {
+        let profile = bundle_profile(dir, self.profile);
+        let dict = entitlements_for_bundle(&profile, bundle_id, self.team, self.debug);
         crate::plistx::encode_xml(&Value::Dictionary(dict))
     }
 
@@ -214,6 +217,14 @@ impl Recipe<'_> {
         macho::sign_file(path, &signing)
             .map_err(|e| Error::msg(format!("cannot sign {identifier} ({}): {e}", path.display())))
     }
+}
+
+/// The profile a bundle carries, when it parses; the caller's otherwise.
+fn bundle_profile<'a>(dir: &Path, fallback: &'a Mobileprovision) -> std::borrow::Cow<'a, Mobileprovision> {
+    std::fs::read(dir.join("embedded.mobileprovision"))
+        .ok()
+        .and_then(|bytes| Mobileprovision::from_der(&bytes).ok())
+        .map_or(std::borrow::Cow::Borrowed(fallback), std::borrow::Cow::Owned)
 }
 
 fn sign_bundle(dir: &Path, recipe: &Recipe) -> Result<()> {

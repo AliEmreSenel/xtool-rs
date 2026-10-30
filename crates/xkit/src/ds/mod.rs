@@ -121,6 +121,16 @@ impl AuthToken {
         }
     }
 
+    /// A stable id for the token's identity, used to namespace bundle ids.
+    /// Mirrors upstream: an API key is namespaced by its issuer, an Xcode
+    /// session by its team.
+    pub fn identity_id(&self) -> String {
+        match self {
+            Self::Key { issuer_id, .. } => issuer_id.clone(),
+            Self::XcodeSession { team_id, adsid, .. } => team_id.clone().unwrap_or_else(|| adsid.clone()),
+        }
+    }
+
     pub fn set_team_id(&mut self, team_id: &str) {
         match self {
             Self::Key { team_id: t, .. } | Self::XcodeSession { team_id: t, .. } => {

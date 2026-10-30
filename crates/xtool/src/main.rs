@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use xkit::{ds, gs, lsp, mobdev, model, pack, paths, sign, toolchain, Error, Result as XResult};
+use xkit::{ds, gs, lsp, mobdev, model, pack, paths, provision, sign, toolchain, Error, Result as XResult};
 
 #[derive(Parser)]
 #[command(
@@ -854,8 +854,21 @@ async fn sign_the_app(app_dir: &Path, target: &Target, udid: Option<&str>) -> Re
     let identities = sign::load_identities();
     // Debug signing, because a signed app that a debugger cannot attach to is
     // useless for `dev run`; distribution signing is a release-build concern.
-    let selection = sign::select(&target.bundle_id, udid, &profiles, &identities)?;
+    let selection = match sign::select(&target.bundle_id, udid, &profiles, &identities) {
+        Ok(selection) => selection,
+        // Nothing on the account matches the app. Register what it needs and sign
+        // with that, the way installing from Xcode provisions on the fly.
+        Err(e) => {
+            println!("no usable profile: {e}");
+            return provision_and_sign(app_dir, &client, &token, udid).await;
+        }
+    };
     sign::sign_app(app_dir, &selection, true)?;
+    print_signed(app_dir, &selection);
+    Ok(())
+}
+
+fn print_signed(app_dir: &Path, selection: &sign::Selection) {
     println!(
         "signed {} with profile `{}` (team {}, identity `{}`)",
         app_dir.display(),
@@ -863,7 +876,77 @@ async fn sign_the_app(app_dir: &Path, target: &Target, udid: Option<&str>) -> Re
         selection.identity.team_id,
         selection.identity.certificate.common_name()
     );
+}
+
+/// Register the device, the certificate, the App IDs and the profiles the bundle
+/// needs, then sign it. A personal team allows one certificate and no App IDs of
+/// its own, so ids are issued under `XTL-` and the bundles are rewritten to them.
+async fn provision_and_sign(
+    app_dir: &Path,
+    client: &ds::AscClient,
+    token: &ds::AuthToken,
+    udid: Option<&str>,
+) -> Result<()> {
+    if client.is_read_only() {
+        return Err(anyhow::anyhow!(
+            "no provisioning profile matches the app, and an Xcode session can only read the              portal. Sign in with an App Store Connect API key: `xtool auth login --key <key.p8>              --issuer <issuer> --key-id <id>`."
+        ));
+    }
+    let is_free = is_free_team(token).await;
+    let device = udid.map(|udid| (device_name(), udid));
+    let mut confirm = |certificates: &[ds::AscCertificate]| -> XResult<bool> {
+        println!(
+            "a personal team allows one certificate; the portal holds: {}",
+            certificates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        confirm_on_stdin("revoke them and create a new one? [y/N] ")
+    };
+    let (identity, provisioned) = provision::provision_app(
+        app_dir,
+        client,
+        &token.identity_id(),
+        token.team_id(),
+        is_free,
+        device.as_ref().map(|(name, udid)| (name.as_str(), *udid)),
+        &mut confirm,
+    )
+    .await?;
+    let selection = sign::Selection { profile: provisioned.profile, identity };
+    sign::sign_app(app_dir, &selection, true)?;
+    print_signed(app_dir, &selection);
     Ok(())
+}
+
+/// A personal (free) team is limited to one certificate and no App IDs, which is
+/// what makes provisioning destructive. Only an Xcode session can ask, so an API
+/// key is taken to be a paid organisation.
+async fn is_free_team(token: &ds::AuthToken) -> bool {
+    let ds::AuthToken::XcodeSession { adsid, token: session, team_id, .. } = token else {
+        return false;
+    };
+    let Ok(client) = ds::LegacyClient::new() else { return false };
+    match client.list_teams(adsid, session).await {
+        Ok(teams) => teams
+            .iter()
+            .any(|team| team.is_free && team_id.as_deref().is_none_or(|id| team.id == id)),
+        Err(_) => false,
+    }
+}
+
+/// The name a device is registered under. Upstream uses the host's name on macOS;
+/// a Linux host's name says nothing about the phone, so the fixed label is used.
+fn device_name() -> String {
+    "XTool Client".to_owned()
+}
+
+/// Ask on stdin; anything other than `y` declines.
+fn confirm_on_stdin(prompt: &str) -> XResult<bool> {
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 async fn dev(cmd: DevCmd) -> Result<()> {

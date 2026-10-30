@@ -176,6 +176,7 @@ fn pem_block(ty: &str, der: &[u8]) -> String {
 }
 
 /// A decoded `.mobileprovision` profile: a PKCS#7 bundle wrapping a plist.
+#[derive(Clone)]
 pub struct Mobileprovision {
     der: Vec<u8>,
     payload: Dictionary,

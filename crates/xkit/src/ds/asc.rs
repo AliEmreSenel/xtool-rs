@@ -320,6 +320,14 @@ impl AscClient {
         Mobileprovision::from_der(&der)
     }
 
+    /// Drop a profile. Replaced profiles accumulate on free teams, which have a
+    /// small quota, so provisioning deletes the one it is superseding.
+    pub async fn delete_profile(&self, id: &str) -> Result<()> {
+        self.reject_write("delete a provisioning profile")?;
+        self.request("DELETE", &format!("/v1/profiles/{id}"), &[], None).await?;
+        Ok(())
+    }
+
     pub async fn create_profile(
         &self,
         name: &str,
