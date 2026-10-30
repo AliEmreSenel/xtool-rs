@@ -1749,6 +1749,10 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 
 /// Run one compiler and report its failure by name; diagnostics are its own.
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
+    // The whole command line, for `RUST_LOG=debug`: a build that fails in a
+    // compiler is diagnosed from the flags it was given, and nothing else
+    // says what those were.
+    tracing::debug!("{what}: {cmd:?}");
     let status = cmd
         .status()
         .map_err(|e| Error::msg(format!("cannot run {what}: {e}")))?;
