@@ -336,7 +336,12 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
         // Xcode.app links one copy of a framework into several platforms, so
         // copying these would triple the size of an SDK.
         if let Some(original) = inodes.get(&(dev, ino)) {
-            fs::hard_link(original, &dest)?;
+            // A path named twice by one inode is already the data this member
+            // describes, so there is nothing left to write.
+            if original != &dest {
+                clear(&dest)?;
+                fs::hard_link(original, &dest)?;
+            }
             names.push(name);
             continue;
         }
@@ -352,6 +357,7 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
                     .read_exact(&mut target)
                     .map_err(|_| Error::msg("corrupt .xip archive: a link target is truncated"))?;
                 let target = String::from_utf8_lossy(&target).into_owned();
+                clear(&dest)?;
                 std::os::unix::fs::symlink(&target, &dest)?;
             }
             S_IFREG => {
@@ -367,6 +373,16 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
         }
         set_mode(&dest, mode);
         names.push(name);
+    }
+    Ok(())
+}
+
+/// Drop what already occupies `path`: a link refuses a name that is taken, and
+/// the archive can name one path twice. Files are created by truncating and
+/// directories idempotently, so only links need this.
+fn clear(path: &Path) -> Result<()> {
+    if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        fs::remove_file(path)?;
     }
     Ok(())
 }

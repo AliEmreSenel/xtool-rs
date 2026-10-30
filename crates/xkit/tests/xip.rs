@@ -228,6 +228,36 @@ fn the_layout_of_a_real_installer_unpacks() {
     );
 }
 
+/// Apple's archive names some paths twice, and a link refuses a name that is
+/// already taken: the later member has to win, the way `xip --extract` does.
+#[test]
+fn a_path_named_twice_is_written_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = member("a/file", 0o100644, b"payload");
+    first.ino = 5;
+    first.nlink = 2;
+    let mut second = member("a/file", 0o100644, b"");
+    second.ino = 5;
+    second.nlink = 2;
+    let archive = dir.path().join("twice.xip");
+    std::fs::write(
+        &archive,
+        xip(&cpio(&[
+            member("a", 0o040755, b""),
+            first,
+            second,
+            trailer(),
+        ])),
+    )
+    .unwrap();
+
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    xip::extract(&archive, &out, |_, _| {}).unwrap();
+
+    assert_eq!(read(&out.join("a/file")), "payload");
+}
+
 #[test]
 fn a_member_naming_a_path_outside_the_output_is_refused() {
     let dir = tempfile::tempdir().unwrap();
