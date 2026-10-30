@@ -327,6 +327,9 @@ pub struct SdkPaths {
     pub linker: Option<PathBuf>,
     /// The toolset's librarian, for archiving a static library.
     pub librarian: Option<PathBuf>,
+    /// The platform's clang runtime, for a clang whose own resource directory
+    /// carries no Darwin libraries.
+    pub runtime: Option<PathBuf>,
 }
 
 impl SdkPaths {
@@ -377,6 +380,17 @@ impl SdkPaths {
             Some(toolset) => toolset_paths(&toolset),
             None => (bundle.join("toolset/bin"), None, None),
         };
+        // The platform's clang runtime, in the Xcode copy the bundle owns.
+        // Its version directory is not named in the metadata, so it is read
+        // from disk.
+        let runtime = clang_runtime(&key).and_then(|name| {
+            let clang = swift_resources.parent()?.join("clang");
+            std::fs::read_dir(&clang)
+                .ok()?
+                .flatten()
+                .map(|version| version.path().join("lib/darwin").join(name))
+                .find(|path| path.is_file())
+        });
         Ok(SdkPaths {
             bundle: bundle.to_path_buf(),
             sdk,
@@ -386,7 +400,19 @@ impl SdkPaths {
             tools_dir,
             linker,
             librarian,
+            runtime,
         })
+    }
+}
+
+/// The compiler-rt library of an SDK key, named the way compiler-rt names it.
+fn clang_runtime(key: &str) -> Option<&'static str> {
+    let simulator = key.ends_with("-simulator");
+    match (key.split('-').nth(2), simulator) {
+        (Some("ios"), false) => Some("libclang_rt.ios.a"),
+        (Some("ios"), true) => Some("libclang_rt.iossim.a"),
+        (Some("macosx"), false) => Some("libclang_rt.osx.a"),
+        _ => None,
     }
 }
 
@@ -1422,6 +1448,27 @@ mod path_tests {
 
         // A triple the bundle has no SDK for is an error, not a guess.
         assert!(SdkPaths::for_triple(bundle, "arm64-apple-tvos1.0").is_err());
+    }
+
+    #[test]
+    fn clang_runtime_names_the_platform_library() {
+        // compiler-rt's name for a platform, not the SDK's: an availability
+        // check calls `___isPlatformVersionAtLeast`, and that symbol is in
+        // these files, which no `.tbd` of the SDK lists.
+        assert_eq!(
+            clang_runtime("arm64-apple-ios"),
+            Some("libclang_rt.ios.a"),
+            "the deployment target is not part of the key"
+        );
+        assert_eq!(
+            clang_runtime("arm64-apple-ios-simulator"),
+            Some("libclang_rt.iossim.a")
+        );
+        assert_eq!(
+            clang_runtime("x86_64-apple-macosx"),
+            Some("libclang_rt.osx.a")
+        );
+        assert_eq!(clang_runtime("arm64_64-apple-watchos"), None);
     }
 
     #[test]

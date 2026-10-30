@@ -1469,6 +1469,10 @@ impl Job<'_> {
         for flag in self.settings.other_ld_flags() {
             cmd.arg("-Xlinker").arg(flag);
         }
+        // The platform's compiler-rt, as clang's driver ends a link with it.
+        if let Some(runtime) = &self.sdk.runtime {
+            cmd.arg("-Xlinker").arg(runtime);
+        }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
         tracing::debug!("linking {}", binary.display());
@@ -1508,6 +1512,13 @@ impl Job<'_> {
         self.link_flags(links, &mut cmd);
         for path in self.settings.runpath_search_paths() {
             cmd.arg("-Xlinker").arg("-rpath").arg("-Xlinker").arg(path);
+        }
+        // The platform's compiler-rt, as clang's driver ends a link with it.
+        // clang's own resource directory carries no `lib/darwin` on Linux, and
+        // the thunks a source's `@available` branch calls live in it, so the
+        // toolchain bundle's copy is linked as an ordinary input file.
+        if let Some(runtime) = &self.sdk.runtime {
+            cmd.arg(runtime);
         }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
