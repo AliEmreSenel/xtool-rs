@@ -147,6 +147,19 @@ pub fn object_name(source: &Path) -> String {
     format!("{stem}-{hash:016x}.o")
 }
 
+/// Whether a source of this kind is compiled with modules.
+///
+/// Xcode's `CLANG_ENABLE_MODULES` is "Enable Modules (C and Objective-C)", so
+/// it covers C as well as Objective-C, and that is not a detail: a system
+/// library's module map carries its `link` line - the SDK's `zlib.modulemap`
+/// names `z`, `libxml2`'s names `xml2` - and clang writes an imported module's
+/// library into the object file as a linker option. That is how one app's ends
+/// up linked with `libz` and `libxml2` for the libarchive it links, when no
+/// build setting of the app names either.
+fn uses_modules(kind: FileType, enabled: bool) -> bool {
+    enabled && matches!(kind, FileType::C | FileType::ObjC | FileType::ObjCxx)
+}
+
 /// GCC's optimization level as a clang flag. No setting leaves clang's default.
 pub fn c_optimization(level: Option<&str>) -> Option<String> {
     match level?.trim() {
@@ -1310,21 +1323,24 @@ impl Job<'_> {
             } else {
                 "-fno-objc-arc"
             });
-            // Xcode imports system headers as modules, and a module records
-            // what its headers need: the frameworks a source uses travel into
-            // the object file as linker options, and the linker picks them up
-            // there. Compile without modules and the record is missing - a
-            // project that names no frameworks itself, like one app
-            // extension, then links with no Foundation, no UIKit and no
-            // Objective-C runtime, and no build setting says otherwise.
-            if self.settings.flag("CLANG_ENABLE_MODULES", true) {
-                cmd.arg("-fmodules").arg(format!(
-                    "-fmodules-cache-path={}",
-                    self.work.join("ModuleCache").display()
-                ));
-                if source.kind == FileType::ObjCxx {
-                    cmd.arg("-fcxx-modules");
-                }
+        }
+        // Xcode imports system headers as modules, and a module records what
+        // its headers need: the libraries they use travel into the object file
+        // as linker options, and the linker picks them up there. Compile
+        // without modules and the record is missing - a project that names no
+        // frameworks itself, like one app's extension, then links with no
+        // Foundation, no UIKit and no Objective-C runtime, and no build
+        // setting says otherwise.
+        if uses_modules(
+            source.kind,
+            self.settings.flag("CLANG_ENABLE_MODULES", true),
+        ) {
+            cmd.arg("-fmodules").arg(format!(
+                "-fmodules-cache-path={}",
+                self.work.join("ModuleCache").display()
+            ));
+            if source.kind == FileType::ObjCxx {
+                cmd.arg("-fcxx-modules");
             }
         }
         for define in self.settings.c_defines() {
