@@ -333,7 +333,16 @@ impl Job<'_> {
         cmd.arg("-swift-version").arg(language_version(&version));
         cmd.arg("-module-name")
             .arg(module_name(&self.settings.product_name()));
-        cmd.arg("-parse-as-library").arg("-wmo");
+        cmd.arg("-wmo");
+        // `main.swift` *is* the entry point when a target has one: passing
+        // `-parse-as-library` forbids the top-level code in it. A target whose
+        // entry is an `@main` type needs the flag, so it goes in without one.
+        if !swift
+            .iter()
+            .any(|source| source.file_name().is_some_and(|name| name == "main.swift"))
+        {
+            cmd.arg("-parse-as-library");
+        }
         if let Some(level) = self.settings.swift_optimization() {
             if !level.is_empty() {
                 cmd.arg(level);
