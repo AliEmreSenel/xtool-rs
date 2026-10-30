@@ -422,6 +422,11 @@ impl<'a> Target<'a> {
         &self.id
     }
 
+    /// The project this target belongs to, which resolves its dependencies.
+    pub fn project(&self) -> &'a Project {
+        self.project
+    }
+
     pub fn name(&self) -> &str {
         self.dict
             .str("name")
@@ -691,6 +696,32 @@ impl<'a> Target<'a> {
             .collect()
     }
 
+    /// The files of every CopyFiles phase, resolved, each with the directory
+    /// inside the bundle it lands in.
+    pub fn copied_files(&self, settings: &Settings) -> Vec<(PathBuf, String)> {
+        let locator = self
+            .project
+            .locator(settings.sdk_root(), settings.built_products());
+        let mut out = Vec::new();
+        for phase in self.phases() {
+            let Phase::CopyFiles {
+                files,
+                dst_path,
+                dst_subfolder_spec,
+            } = phase
+            else {
+                continue;
+            };
+            let dir = copy_destination(&dst_path, dst_subfolder_spec);
+            for file in files {
+                if let Some(path) = file.file_ref().and_then(|f| f.resolve(&locator)) {
+                    out.push((path, dir.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// The shell script phases, in build order.
     pub fn scripts(&self) -> Vec<Script> {
         self.phases()
@@ -920,6 +951,7 @@ fn builtin_vars(
         ("IPHONEOS_DEPLOYMENT_TARGET", crate::pack::MIN_OS_VERSION),
         ("SWIFT_VERSION", "5.0"),
         ("ARCHS", "arm64"),
+        ("DEVELOPMENT_LANGUAGE", "en"),
     ] {
         if map.str(key).is_none() {
             vars.insert(key.to_owned(), value.to_owned());
@@ -1234,6 +1266,8 @@ pub enum Phase<'a> {
     CopyFiles {
         files: Vec<BuildFile<'a>>,
         dst_path: String,
+        /// `dstSubfolderSpec`: the standard folder `dstPath` hangs off.
+        dst_subfolder_spec: i64,
     },
     ShellScript {
         name: String,
@@ -1283,6 +1317,7 @@ impl<'a> Phase<'a> {
             "PBXCopyFilesBuildPhase" => Phase::CopyFiles {
                 files: files(),
                 dst_path: dict.str("dstPath").unwrap_or_default().to_owned(),
+                dst_subfolder_spec: dict.int("dstSubfolderSpec").unwrap_or(0),
             },
             "PBXShellScriptBuildPhase" => Phase::ShellScript {
                 name: dict.str("name").unwrap_or_default().to_owned(),
@@ -1601,6 +1636,29 @@ pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathB
     Ok(())
 }
 
+/// Where a CopyFiles phase puts its files inside the bundle. The spec names a
+/// standard folder and `dstPath` hangs below it, which is how an app extension
+/// (spec 13) lands in `PlugIns` and a framework (16) in `Frameworks`.
+pub fn copy_destination(dst_path: &str, subfolder_spec: i64) -> String {
+    let base = match subfolder_spec {
+        // An absolute `dstPath` is the destination, taken whole.
+        0 => return dst_path.to_owned(),
+        1 | 6 | 15 => "",
+        13 => "PlugIns",
+        7 | 10 | 16 => "Frameworks",
+        11 => "SharedSupport",
+        12 => "Applications",
+        14 => "Scripts",
+        19 => "Watch",
+        _ => "",
+    };
+    match (base.is_empty(), dst_path.is_empty()) {
+        (true, _) => dst_path.to_owned(),
+        (false, true) => base.to_owned(),
+        (false, false) => format!("{base}/{dst_path}"),
+    }
+}
+
 /// Lexically normalise a path: drop `.` segments and resolve `..` segments
 /// against the names in front of them, without touching the filesystem.
 /// A path that normalises to nothing is the current directory.
@@ -1801,6 +1859,18 @@ mod tests {
         assert_eq!(out.str("OTHER_CFLAGS"), Some("-DA"));
         assert_eq!(out.str("SDKROOT"), Some("iphoneos"), "included through");
         std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    #[test]
+    fn copy_destinations_name_the_standard_folders() {
+        assert_eq!(
+            copy_destination("/usr/share/man/man1/", 0),
+            "/usr/share/man/man1/"
+        );
+        assert_eq!(copy_destination("", 13), "PlugIns");
+        assert_eq!(copy_destination("", 16), "Frameworks");
+        assert_eq!(copy_destination("Assets", 1), "Assets");
+        assert_eq!(copy_destination("", 6), "");
     }
 
     #[test]

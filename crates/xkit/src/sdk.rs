@@ -325,6 +325,8 @@ pub struct SdkPaths {
     pub tools_dir: PathBuf,
     /// The toolset's linker, for swiftc's `-ld-path`.
     pub linker: Option<PathBuf>,
+    /// The toolset's librarian, for archiving a static library.
+    pub librarian: Option<PathBuf>,
 }
 
 impl SdkPaths {
@@ -371,9 +373,9 @@ impl SdkPaths {
             .and_then(|items| items.first())
             .and_then(|item| item.as_str())
             .map(|path| bundle.join(path));
-        let (tools_dir, linker) = match toolset {
+        let (tools_dir, linker, librarian) = match toolset {
             Some(toolset) => toolset_paths(&toolset),
-            None => (bundle.join("toolset/bin"), None),
+            None => (bundle.join("toolset/bin"), None, None),
         };
         Ok(SdkPaths {
             bundle: bundle.to_path_buf(),
@@ -383,6 +385,7 @@ impl SdkPaths {
             libraries: list("librarySearchPaths"),
             tools_dir,
             linker,
+            librarian,
         })
     }
 }
@@ -398,9 +401,10 @@ fn sdk_key(triple: &str) -> String {
     parts.join("-")
 }
 
-/// The toolset's binary directory and linker, from its JSON. A toolset that
-/// cannot be read names no linker; the driver's own default then links the build.
-fn toolset_paths(toolset: &Path) -> (PathBuf, Option<PathBuf>) {
+/// The toolset's binary directory, linker and librarian, from its JSON. A
+/// toolset that cannot be read names no tools; the driver's own defaults then
+/// build and archive.
+fn toolset_paths(toolset: &Path) -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
     let text = std::fs::read_to_string(toolset).unwrap_or_default();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     let dir = toolset.parent().unwrap_or(Path::new(""));
@@ -409,13 +413,17 @@ fn toolset_paths(toolset: &Path) -> (PathBuf, Option<PathBuf>) {
         .and_then(|v| v.as_str())
         .map(|path| dir.join(path))
         .unwrap_or_else(|| dir.join("bin"));
-    let linker = value
-        .get("linker")
-        .and_then(|linker| linker.get("path"))
-        .and_then(|path| path.as_str())
-        .map(|path| root.join(path))
-        .filter(|path| path.is_file());
-    (root, linker)
+    let named = |key: &str| {
+        value
+            .get(key)
+            .and_then(|tool| tool.get("path"))
+            .and_then(|path| path.as_str())
+            .map(|path| root.join(path))
+            .filter(|path| path.is_file())
+    };
+    let linker = named("linker");
+    let librarian = named("librarian");
+    (root, linker, librarian)
 }
 
 /// The `swift-sdk.json` payload: one SDK root per target triple.
@@ -1322,6 +1330,7 @@ mod path_tests {
         let bin = bundle.join("toolset/bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("ld64.lld"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin.join("llvm-lib"), "#!/bin/sh\n").unwrap();
 
         let paths = SdkPaths::for_triple(bundle, "arm64-apple-ios17.0").unwrap();
         assert_eq!(
@@ -1339,6 +1348,7 @@ mod path_tests {
         assert_eq!(paths.libraries, paths.includes);
         assert_eq!(paths.tools_dir, bin);
         assert_eq!(paths.linker, Some(bin.join("ld64.lld")));
+        assert_eq!(paths.librarian, Some(bin.join("llvm-lib")));
 
         // A triple the bundle has no SDK for is an error, not a guess.
         assert!(SdkPaths::for_triple(bundle, "arm64-apple-tvos1.0").is_err());
@@ -1349,8 +1359,9 @@ mod path_tests {
         let root = tempfile::tempdir().unwrap();
         let toolset = root.path().join("toolset.json");
         std::fs::write(&toolset, "not json").unwrap();
-        let (dir, linker) = toolset_paths(&toolset);
+        let (dir, linker, librarian) = toolset_paths(&toolset);
         assert_eq!(dir, root.path().join("bin"));
         assert_eq!(linker, None);
+        assert_eq!(librarian, None);
     }
 }

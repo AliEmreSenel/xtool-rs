@@ -1,27 +1,40 @@
-//! Building a real `.xcodeproj` target: compiling its sources, linking its
-//! binary and assembling its `.app` bundle.
+//! Building a real `.xcodeproj`: every target a build needs, in dependency
+//! order, on Linux.
 //!
-//! The compilers are the toolchain's own. clang compiles the C-family sources
-//! one by one; swiftc compiles every Swift source as one module and links the
-//! result together with those objects, which is what carries `@main` into the
-//! executable. The SDK bundle's `swift-sdk.json` and `toolset.json` name the
-//! SDK directory, the search paths and the linker, so a build reads the same
-//! files SwiftPM's `--swift-sdk` reads — the Swift driver has no toolset
-//! support of its own, so the paths are handed over by hand.
+//! Xcode builds a project by walking its targets, and so does this. What a
+//! target is decides what happens: an app compiles its sources, links its
+//! binary and assembles its bundle; a static library compiles and archives; a
+//! legacy target runs the tool the project names (meson, ninja, a kernel
+//! `make`); an aggregate runs its script phases. Dependencies are built first,
+//! in this project and in a nested `.xcodeproj`, so an app finds the archives
+//! its frameworks phase names and the app extensions its copy phase embeds.
 //!
-//! Two Xcode build tools have no Linux equivalent, and a bundle that needs
-//! them hears about it as a warning, never as a silent gap: an asset catalog
-//! is not compiled (there is no `actool`; the app icon is taken out as a PNG)
-//! and `.metal` sources are not compiled.
+//! The compilers are the toolchain's own, and the SDK bundle's `swift-sdk.json`
+//! and `toolset.json` name the SDK, the search paths, the linker and the
+//! librarian, so a build reads the same files SwiftPM's `--swift-sdk` reads.
+//! Script phases run under the environment Xcode hands them — the settings
+//! table, the build's directories, and a `PATH` carrying the toolchain behind
+//! an `xcrun` that answers for it — which is what lets a project's own scripts
+//! run unmodified.
+//!
+//! Three Xcode build tools have no Linux equivalent, and a bundle that needs
+//! them hears about it as a warning, never as a silent gap: an asset catalog is
+//! not compiled (there is no `actool`; the app icon is taken out as a PNG), a
+//! storyboard is not compiled (no `ibtool`), and `.metal` sources are not
+//! compiled.
 
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use plist::{Dictionary, Value};
 use serde::Deserialize;
 
-use crate::pack::{self, AppBundle, AppInfo};
-use crate::pbxproj::{self, FileType, Link, Settings, Source, Target};
+use crate::pack::{self, AppBundle};
+use crate::pbxproj::{
+    self, Dependency, FileType, Link, Phase, Project, Settings, Source, Target, TargetKind,
+};
 use crate::plistx::{dict_with, DictExt};
 use crate::sdk::SdkPaths;
 use crate::{toolchain, Error, Result};
@@ -30,15 +43,19 @@ use crate::{toolchain, Error, Result};
 pub struct Tools {
     pub swiftc: PathBuf,
     pub clang: PathBuf,
+    /// The toolchain's bin directory: what a script's `PATH` is given.
+    pub toolchain_bin: PathBuf,
 }
 
 impl Tools {
     /// swiftc and clang from the Swift toolchain.
     pub fn find() -> Result<Tools> {
         let swift = toolchain::swift_binary()?;
+        let bin = swift.parent().unwrap_or(Path::new("")).to_path_buf();
         Ok(Tools {
             swiftc: driver(&swift, "swiftc")?,
             clang: driver(&swift, "clang")?,
+            toolchain_bin: bin,
         })
     }
 }
@@ -56,17 +73,17 @@ fn driver(swift: &Path, name: &str) -> Result<PathBuf> {
     })
 }
 
-/// What a build runs on: the target, its settings, the SDK it compiles against
-/// and the directory it writes to.
+/// What a build runs on: the target to build, the configuration, the SDK it
+/// compiles against and the directory it writes to.
 pub struct Request<'a> {
     pub target: Target<'a>,
-    pub settings: Settings,
+    pub configuration: Option<String>,
     pub sdk: &'a SdkPaths,
     pub out_dir: &'a Path,
     pub tools: &'a Tools,
 }
 
-/// One target build's result.
+/// One build's result.
 pub struct Build {
     /// The `.app` bundle on disk, ready to be signed.
     pub app: AppBundle,
@@ -236,7 +253,782 @@ fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
     )))
 }
 
-/// Everything one compile or link step reads.
+/// Build a project's target, with everything it depends on.
+pub fn build(request: &Request) -> Result<Build> {
+    let mut context = Context::new(request)?;
+    let product = context.build_target(&request.target, request.configuration.as_deref())?;
+    match product {
+        Product::App(app) => Ok(Build {
+            app,
+            warnings: context.warnings,
+        }),
+        Product::Path(path) => Err(Error::msg(format!(
+            "{} builds {}, not an app",
+            request.target.name(),
+            path.display()
+        ))),
+        Product::Nothing => Err(Error::msg(format!(
+            "{} builds no app",
+            request.target.name()
+        ))),
+    }
+}
+
+/// What building a target produced.
+enum Product {
+    App(AppBundle),
+    /// A library or an app extension: the file another target links or embeds.
+    Path(PathBuf),
+    Nothing,
+}
+
+impl Product {
+    fn path(&self) -> Option<PathBuf> {
+        match self {
+            Product::App(app) => Some(app.dir.clone()),
+            Product::Path(path) => Some(path.clone()),
+            Product::Nothing => None,
+        }
+    }
+}
+
+/// Which bundle layout a target's product uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageType {
+    App,
+    Extension,
+}
+
+/// A target's build directory, as a script's variables name it. iOS bundles are
+/// flat, so the contents folder is the bundle directory itself.
+struct Layout {
+    contents_folder: String,
+    full_product_name: String,
+    executable_path: String,
+    product_settings_path: String,
+}
+
+impl Layout {
+    fn bundle(dir: &Path, executable: &str, plist: Option<&Path>) -> Layout {
+        let name = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Layout {
+            full_product_name: name.clone(),
+            contents_folder: name.clone(),
+            executable_path: format!("{name}/{executable}"),
+            product_settings_path: plist
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The layout of a target that builds no bundle: a library, a tool run.
+    fn outside_bundle() -> Layout {
+        Layout {
+            contents_folder: String::new(),
+            full_product_name: String::new(),
+            executable_path: String::new(),
+            product_settings_path: String::new(),
+        }
+    }
+}
+
+/// The icon an app bundle ships: the name the Info.plist uses and the PNG file
+/// inside the bundle.
+struct Icon {
+    name: String,
+    file: String,
+}
+
+/// Targets already built: project file and target id, to the product path.
+type Built = BTreeMap<(PathBuf, String), Option<PathBuf>>;
+
+/// One build: the toolchain and SDK, the directories, and what is already built.
+struct Context<'a> {
+    tools: &'a Tools,
+    sdk: &'a SdkPaths,
+    /// `BUILT_PRODUCTS_DIR`: every target's product lands here, the way Xcode's
+    /// `Release-iphoneos` directory holds the whole build's.
+    products: PathBuf,
+    /// Intermediates: objects, module caches, generated scripts and shims.
+    work: PathBuf,
+    /// The `PATH` prefix an `xcrun` shim and a target-aware `clang` live in.
+    bin: PathBuf,
+    /// `DEVELOPER_DIR`: the bundle's `Developer` directory.
+    developer: PathBuf,
+    triple: String,
+    arch: String,
+    sdk_version: String,
+    warnings: Vec<String>,
+    built: Built,
+    scripts: usize,
+}
+
+impl<'a> Context<'a> {
+    fn new(request: &'a Request) -> Result<Context<'a>> {
+        let configuration = request.configuration.as_deref();
+        let name = configuration.unwrap_or("Release").to_ascii_lowercase();
+        let products = request.out_dir.join(format!("{name}-iphoneos"));
+        let work = request.out_dir.join("Intermediates");
+        std::fs::create_dir_all(&products)?;
+        std::fs::create_dir_all(&work)?;
+
+        let settings =
+            request
+                .target
+                .settings_with(configuration, Some(&request.sdk.sdk), Some(&products))?;
+        let arch = settings
+            .archs()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "arm64".to_owned());
+        let triple = triple(&arch, &settings.deployment_target());
+        // `iPhoneOS27.1.sdk` ends in the SDK version scripts ask `xcrun` for.
+        let stem = request
+            .sdk
+            .sdk
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .trim_end_matches(".sdk")
+            .to_owned();
+        let sdk_version: String = stem.chars().skip_while(|c| !c.is_ascii_digit()).collect();
+
+        let context = Context {
+            tools: request.tools,
+            sdk: request.sdk,
+            products,
+            work,
+            bin: request.out_dir.join("bin"),
+            developer: request.sdk.bundle.join("Developer"),
+            triple,
+            arch,
+            sdk_version,
+            warnings: Vec::new(),
+            built: Built::new(),
+            scripts: 0,
+        };
+        context.write_shims()?;
+        Ok(context)
+    }
+
+    fn warn(&mut self, message: String) {
+        self.warnings.push(message);
+    }
+
+    /// Everything one compile, link or archive step of `target` reads.
+    fn job<'c>(&'c self, settings: &'c Settings, work: &'c Path) -> Job<'c> {
+        let arch = self.arch.clone();
+        let deployment = settings.deployment_target();
+        Job {
+            tools: self.tools,
+            settings,
+            sdk: self.sdk,
+            triple: triple(&arch, &deployment),
+            arch,
+            work,
+        }
+    }
+
+    /// Build a target and everything it depends on, once. A target already
+    /// built answers with what it produced, which is how a dependency shared
+    /// by two targets is built by the first and reused by the second.
+    fn build_target(&mut self, target: &Target, configuration: Option<&str>) -> Result<Product> {
+        let key = (
+            target.project().path().to_path_buf(),
+            target.id().to_owned(),
+        );
+        if let Some(done) = self.built.get(&key) {
+            return Ok(match done {
+                Some(path) => Product::Path(path.clone()),
+                None => Product::Nothing,
+            });
+        }
+        // Marked before recursing: a dependency cycle ends here rather than
+        // walking itself forever.
+        self.built.insert(key.clone(), None);
+
+        let settings =
+            target.settings_with(configuration, Some(&self.sdk.sdk), Some(&self.products))?;
+        let kind = target.kind();
+        if kind == TargetKind::Tests {
+            self.warn(format!("{} is a test target: not built", target.name()));
+            return Ok(Product::Nothing);
+        }
+        if settings.sdk_setting() != "iphoneos" {
+            self.warn(format!(
+                "{} builds for {}; only iphoneos is built here",
+                target.name(),
+                settings.sdk_setting()
+            ));
+            return Ok(Product::Nothing);
+        }
+        for dependency in target.dependencies() {
+            self.build_dependency(target, &dependency, configuration)?;
+        }
+
+        let work = self.work.join(module_name(target.name()));
+        std::fs::create_dir_all(&work)?;
+        let archs = settings.archs();
+        if archs.len() > 1 {
+            self.warn(format!(
+                "{} names {} architectures; building {} alone, the way a device build ships",
+                target.name(),
+                archs.join(", "),
+                archs[0]
+            ));
+        }
+
+        let product = match kind {
+            TargetKind::App => self.bundle(target, &settings, &work, PackageType::App),
+            TargetKind::AppExtension => {
+                self.bundle(target, &settings, &work, PackageType::Extension)
+            }
+            TargetKind::StaticLibrary => self.library(target, &settings, &work),
+            TargetKind::Legacy => self.run_tool(target, &settings, &work),
+            TargetKind::Aggregate => self.run_scripts(target, &settings, &work),
+            TargetKind::CommandTool | TargetKind::Other | TargetKind::Tests => {
+                self.warn(format!(
+                    "{} builds a product this build does not produce",
+                    target.name()
+                ));
+                Ok(Product::Nothing)
+            }
+        }?;
+        self.built.insert(key, product.path());
+        Ok(product)
+    }
+
+    /// Build one dependency: a target of the same project, or a target of a
+    /// nested `.xcodeproj` opened from disk.
+    fn build_dependency(
+        &mut self,
+        owner: &Target,
+        dependency: &Dependency,
+        configuration: Option<&str>,
+    ) -> Result<()> {
+        match dependency {
+            Dependency::Target(id) => {
+                if let Some(target) = owner.project().target_by_id(id) {
+                    self.build_target(&target, configuration)?;
+                }
+                Ok(())
+            }
+            Dependency::Project { project, target } => {
+                let sub = Project::open(project)?;
+                match sub.target(target) {
+                    Some(sub_target) => {
+                        self.build_target(&sub_target, configuration)?;
+                        Ok(())
+                    }
+                    None => {
+                        self.warn(format!(
+                            "{} has no target {target}",
+                            project.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compile, link and bundle an app or app extension.
+    ///
+    /// The phases run in the order the project lists them, so a script phase
+    /// writes into the bundle the phases after it read from. The binary is
+    /// linked after them all, which is where Xcode's own ordering puts it for
+    /// the phases a project actually writes.
+    fn bundle(
+        &mut self,
+        target: &Target,
+        settings: &Settings,
+        work: &Path,
+        package: PackageType,
+    ) -> Result<Product> {
+        let product = settings.product_name();
+        if product.is_empty() {
+            return Err(Error::msg(format!(
+                "target {} declares no PRODUCT_NAME",
+                target.name()
+            )));
+        }
+        let suffix = match package {
+            PackageType::App => "app",
+            PackageType::Extension => "appex",
+        };
+        let file_name = target
+            .product_file_name()
+            .unwrap_or_else(|| format!("{product}.{suffix}"));
+        let dir = self.products.join(&file_name);
+        std::fs::create_dir_all(&dir)?;
+        let executable = settings.executable_name();
+        let layout = Layout::bundle(&dir, &executable, settings.info_plist().as_deref());
+
+        let mut swift = Vec::new();
+        let mut objects = Vec::new();
+        let mut links = Vec::new();
+        let mut icon = None;
+        for phase in target.phases() {
+            match phase {
+                Phase::Sources { .. } => {
+                    for source in target.sources(settings) {
+                        match source.kind {
+                            FileType::Swift => swift.push(source.path),
+                            FileType::Metal => self.warn(format!(
+                                "no Metal compiler on Linux: not compiled: {}",
+                                source.path.display()
+                            )),
+                            _ => {
+                                let job = self.job(settings, work);
+                                objects.push(job.compile(&source)?);
+                            }
+                        }
+                    }
+                }
+                Phase::Frameworks { .. } => links.extend(target.links(settings)),
+                Phase::Resources { .. } => icon = self.copy_resources(target, settings, &dir)?,
+                Phase::CopyFiles { .. } => self.copy_files(target, settings, &dir)?,
+                Phase::ShellScript { name, script, .. } => {
+                    self.run_script(&name, &script, settings, &layout, work)?;
+                }
+                // Public headers of a bundle are not installed by an app build,
+                // and a phase kind that is not modelled has nothing to run.
+                Phase::Headers { .. } | Phase::Other { .. } => {}
+            }
+        }
+
+        let binary = dir.join(&executable);
+        if swift.is_empty() {
+            let job = self.job(settings, work);
+            job.link_c(&objects, &links, &binary)?;
+        } else {
+            let job = self.job(settings, work);
+            job.link_swift(&swift, &objects, &links, &binary)?;
+        }
+
+        let plist = self.bundle_plist(settings, work, icon.as_ref(), package)?;
+        Value::Dictionary(plist).to_file_xml(dir.join("Info.plist"))?;
+
+        // Signing reads the entitlements from the bundle, under the name Xcode uses.
+        if let Some(path) = settings.entitlements() {
+            std::fs::copy(&path, dir.join(format!("{executable}.entitlements"))).map_err(|e| {
+                Error::msg(format!("cannot read entitlements {}: {e}", path.display()))
+            })?;
+        }
+
+        let app = AppBundle {
+            dir,
+            name: product,
+            bundle_id: app_defaults(settings)?.bundle_id,
+        };
+        Ok(match package {
+            PackageType::App => Product::App(app),
+            PackageType::Extension => Product::Path(app.dir),
+        })
+    }
+
+    /// Compile and archive a static library. A library's scripts run first:
+    /// the product of a target with no sources is a file an external build
+    /// system produced and a script links into place.
+    fn library(&mut self, target: &Target, settings: &Settings, work: &Path) -> Result<Product> {
+        let layout = Layout::outside_bundle();
+        for phase in target.phases() {
+            if let Phase::ShellScript { name, script, .. } = phase {
+                self.run_script(&name, &script, settings, &layout, work)?;
+            }
+        }
+
+        let mut swift = Vec::new();
+        let mut objects = Vec::new();
+        for source in target.sources(settings) {
+            match source.kind {
+                FileType::Swift => swift.push(source.path),
+                FileType::Metal => self.warn(format!(
+                    "no Metal compiler on Linux: not compiled: {}",
+                    source.path.display()
+                )),
+                _ => {
+                    let job = self.job(settings, work);
+                    objects.push(job.compile(&source)?);
+                }
+            }
+        }
+        if !swift.is_empty() {
+            let object = work.join(format!("{}.o", module_name(&settings.product_name())));
+            let job = self.job(settings, work);
+            job.compile_swift(&swift, &object)?;
+            objects.push(object);
+        }
+
+        let file = target
+            .product_file_name()
+            .unwrap_or_else(|| format!("lib{}.a", settings.product_name()));
+        let out = self.products.join(&file);
+        if objects.is_empty() {
+            return Ok(match out.is_file() {
+                true => Product::Path(out),
+                false => {
+                    self.warn(format!("{} produces no {}", target.name(), file));
+                    Product::Nothing
+                }
+            });
+        }
+        let job = self.job(settings, work);
+        job.archive(&objects, &out)?;
+        Ok(Product::Path(out))
+    }
+
+    /// Run the external tool a legacy target names, in the directory it names.
+    fn run_tool(&mut self, target: &Target, settings: &Settings, work: &Path) -> Result<Product> {
+        let Some(tool) = target.build_tool(settings) else {
+            self.warn(format!("{} names no build tool", target.name()));
+            return Ok(Product::Nothing);
+        };
+        if !tool.program.is_file() {
+            return Err(Error::msg(format!(
+                "{} builds with {}, which does not exist",
+                target.name(),
+                tool.program.display()
+            )));
+        }
+        std::fs::create_dir_all(&tool.working_directory)?;
+        let mut cmd = Command::new(&tool.program);
+        cmd.args(&tool.arguments)
+            .current_dir(&tool.working_directory)
+            .envs(self.script_env(
+                settings,
+                &Layout::outside_bundle(),
+                work,
+                tool.pass_settings_in_environment,
+            ));
+        tracing::info!(
+            "running {} {}",
+            tool.program.display(),
+            tool.arguments.join(" ")
+        );
+        run(&mut cmd, &tool.program.display().to_string())?;
+        Ok(Product::Nothing)
+    }
+
+    /// Run an aggregate target's script phases: its product is what they write.
+    fn run_scripts(
+        &mut self,
+        target: &Target,
+        settings: &Settings,
+        work: &Path,
+    ) -> Result<Product> {
+        for phase in target.phases() {
+            if let Phase::ShellScript { name, script, .. } = phase {
+                self.run_script(&name, &script, settings, &Layout::outside_bundle(), work)?;
+            }
+        }
+        Ok(Product::Nothing)
+    }
+
+    /// Run one script phase: the project's own shell code, under the build's
+    /// environment, in the project's directory.
+    fn run_script(
+        &mut self,
+        name: &str,
+        script: &str,
+        settings: &Settings,
+        layout: &Layout,
+        work: &Path,
+    ) -> Result<()> {
+        self.scripts += 1;
+        let dir = work.join("Scripts");
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(format!("{}-{}.sh", self.scripts, module_name(name)));
+        std::fs::write(&file, script)
+            .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&file)
+            .current_dir(settings.src_root())
+            .envs(self.script_env(settings, layout, work, true));
+        tracing::info!("running script phase `{name}`");
+        run(&mut cmd, &format!("script `{name}`"))
+    }
+
+    /// The environment a script runs under: the settings table, the directories
+    /// a build names, and a toolchain on `PATH` behind an `xcrun` shim.
+    fn script_env(
+        &self,
+        settings: &Settings,
+        layout: &Layout,
+        work: &Path,
+        with_settings: bool,
+    ) -> BTreeMap<String, String> {
+        let mut env = match with_settings {
+            true => settings.environment(),
+            false => BTreeMap::new(),
+        };
+        let build_dir = self.products.parent().unwrap_or(&self.products);
+        let work_dir = work.to_string_lossy().into_owned();
+        let mut path = format!(
+            "{}:{}",
+            self.bin.display(),
+            self.tools.toolchain_bin.display()
+        );
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.push(':');
+            path.push_str(&existing.to_string_lossy());
+        }
+        let cflags = format!(
+            "-target {} -isysroot {}",
+            self.triple,
+            self.sdk.sdk.display()
+        );
+        let mut ldflags = cflags.clone();
+        for dir in &self.sdk.libraries {
+            ldflags.push_str(&format!(" -L{}", dir.display()));
+        }
+        ldflags.push_str(&format!(" -L{}", self.products.display()));
+        let clang_plus = self.tools.clang.with_extension("pp");
+        for (key, value) in [
+            ("PATH".to_owned(), path),
+            ("ACTION".to_owned(), "build".to_owned()),
+            ("CURRENT_ARCH".to_owned(), self.arch.clone()),
+            ("NATIVE_ARCH".to_owned(), self.arch.clone()),
+            (
+                "CONTENTS_FOLDER_PATH".to_owned(),
+                layout.contents_folder.clone(),
+            ),
+            (
+                "FULL_PRODUCT_NAME".to_owned(),
+                layout.full_product_name.clone(),
+            ),
+            ("EXECUTABLE_PATH".to_owned(), layout.executable_path.clone()),
+            ("EXECUTABLE_FOLDER_PATH".to_owned(), ".".to_owned()),
+            (
+                "PRODUCT_SETTINGS_PATH".to_owned(),
+                layout.product_settings_path.clone(),
+            ),
+            ("TEMP_DIR".to_owned(), work_dir.clone()),
+            ("TARGET_TEMP_DIR".to_owned(), work_dir.clone()),
+            ("CONFIGURATION_TEMP_DIR".to_owned(), work_dir),
+            (
+                "OBJROOT".to_owned(),
+                build_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "SYMROOT".to_owned(),
+                build_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "BUILD_DIR".to_owned(),
+                build_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "PRODUCTS_FOLDER".to_owned(),
+                self.products.to_string_lossy().into_owned(),
+            ),
+            (
+                "DEVELOPER_DIR".to_owned(),
+                self.developer.to_string_lossy().into_owned(),
+            ),
+            (
+                "CC".to_owned(),
+                self.tools.clang.to_string_lossy().into_owned(),
+            ),
+            ("CXX".to_owned(), clang_plus.to_string_lossy().into_owned()),
+            ("CFLAGS".to_owned(), cflags.clone()),
+            ("CPPFLAGS".to_owned(), cflags),
+            ("LDFLAGS".to_owned(), ldflags),
+            ("HOSTCC".to_owned(), "cc".to_owned()),
+            (
+                "SWIFT_EXEC".to_owned(),
+                self.tools.swiftc.to_string_lossy().into_owned(),
+            ),
+        ] {
+            env.insert(key, value);
+        }
+        env
+    }
+
+    /// The `PATH` prefix a script sees. `xcrun` answers for the toolchain to
+    /// scripts written against Xcode, and the `clang` wrapper supplies the
+    /// target and SDK a meson cross file spells as plain `clang`.
+    fn write_shims(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.bin)?;
+        let sdk = quote(&self.sdk.sdk);
+        let bin = quote(&self.tools.toolchain_bin);
+        let version = format!("'{}'", self.sdk_version);
+        let xcrun = format!(
+            r#"#!/bin/sh
+# xtool's xcrun. A project's scripts ask xcrun for a tool, the SDK path or the
+# SDK version; the answers are this build's toolchain and SDK.
+SDK={sdk}
+BIN={bin}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --show-sdk-path|--show-sdk-platform-path) echo "$SDK"; exit 0;;
+    --show-sdk-version) echo {version}; exit 0;;
+    -f|--find) echo "$BIN/$2"; exit 0;;
+    --sdk) shift 2;;
+    --sdk=*) shift;;
+    --toolchain|--developer-dir) shift 2;;
+    --) shift; break;;
+    -*) shift;;
+    *) break;;
+  esac
+done
+[ $# -gt 0 ] || {{ echo "xtool xcrun: no tool named" >&2; exit 1; }}
+tool=$1
+shift
+exec "$BIN/$tool" "$@"
+"#,
+            sdk = sdk,
+            bin = bin,
+            version = version,
+        );
+        write_script(&self.bin.join("xcrun"), &xcrun)?;
+
+        for name in ["clang", "clang++"] {
+            let real = quote(&self.tools.toolchain_bin.join(name));
+            write_script(
+                &self.bin.join(name),
+                &format!(
+                    "#!/bin/sh\nexec {real} -target {triple} -isysroot {sdk} \"$@\"\n",
+                    real = real,
+                    triple = self.triple,
+                    sdk = sdk,
+                ),
+            )?;
+        }
+        // The archiver and index builder under the names a cross file uses.
+        for (name, real) in [("ar", "llvm-ar"), ("ranlib", "llvm-ranlib")] {
+            let tool = self.tools.toolchain_bin.join(real);
+            if !tool.is_file() {
+                continue;
+            }
+            let real = quote(&tool);
+            write_script(
+                &self.bin.join(name),
+                &format!("#!/bin/sh\nexec {real} \"$@\"\n", real = real),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The resources phase: files copied into the bundle. An asset catalog has
+    /// no compiler here, so its app icon is taken out as a PNG and the catalog
+    /// itself is left out; a storyboard cannot be compiled either.
+    fn copy_resources(
+        &mut self,
+        target: &Target,
+        settings: &Settings,
+        dir: &Path,
+    ) -> Result<Option<Icon>> {
+        let mut icon = None;
+        let mut skipped = Vec::new();
+        for resource in target.resources(settings) {
+            match resource.kind {
+                FileType::AssetCatalog => {
+                    if icon.is_none() {
+                        if let Some(name) = settings.app_icon_name() {
+                            if let Some(path) = app_icon(&resource.path, &name)? {
+                                let file = "AppIcon.png".to_owned();
+                                std::fs::copy(&path, dir.join(&file)).map_err(|e| {
+                                    Error::msg(format!("cannot copy {}: {e}", path.display()))
+                                })?;
+                                icon = Some(Icon { name, file });
+                            }
+                        }
+                    }
+                    self.warn(format!(
+                        "{} is not compiled: there is no actool on Linux",
+                        resource.path.display()
+                    ));
+                }
+                // Compiled by tools that do not exist on Linux. Copying the
+                // source in would ship a file the app cannot read.
+                FileType::Other if is_storyboard(&resource.path) => {
+                    skipped.push(resource.path.display().to_string());
+                }
+                // A product reference is a build's output, not an input.
+                FileType::Product => {}
+                _ => copy_into(&resource.path, dir)?,
+            }
+        }
+        if !skipped.is_empty() {
+            self.warn(format!(
+                "not compiled, there is no ibtool on Linux: {}",
+                skipped.join(", ")
+            ));
+        }
+        Ok(icon)
+    }
+
+    /// A CopyFiles phase: files copied to a folder inside the bundle, which is
+    /// how an app extension lands in `PlugIns`.
+    fn copy_files(&mut self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
+        for (file, directory) in target.copied_files(settings) {
+            let base = dir.join(&directory);
+            std::fs::create_dir_all(&base)?;
+            copy_into(&file, &base)?;
+        }
+        Ok(())
+    }
+
+    /// The bundle's Info.plist: the project's own plist, preprocessed when
+    /// `INFOPLIST_PREPROCESS` says so, then completed.
+    fn bundle_plist(
+        &self,
+        settings: &Settings,
+        work: &Path,
+        icon: Option<&Icon>,
+        package: PackageType,
+    ) -> Result<Dictionary> {
+        let mut plist = self.read_plist(settings, work)?;
+        finish_plist(
+            &mut plist,
+            settings,
+            icon.map(|i| i.name.as_str()),
+            icon.map(|i| i.file.as_str()),
+            package,
+        )?;
+        Ok(plist)
+    }
+
+    fn read_plist(&self, settings: &Settings, work: &Path) -> Result<Dictionary> {
+        let Some(path) = settings.info_plist() else {
+            return Ok(Dictionary::new());
+        };
+        if !settings.flag("INFOPLIST_PREPROCESS", false) {
+            return read_plist_file(&path);
+        }
+        let out = work.join("Info.preprocessed.plist");
+        let text = self.preprocess_plist(settings, &path, &out)?;
+        std::fs::remove_file(&out).ok();
+        plist::Value::from_reader(std::io::Cursor::new(text.as_bytes()))
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?
+            .into_dictionary()
+            .ok_or_else(|| Error::msg(format!("{} is not a plist", path.display())))
+    }
+
+    /// Run the C preprocessor over a plist, including the prefix header
+    /// `INFOPLIST_PREFIX_HEADER` names. One app's plist uses a macro that header
+    /// defines for its alternate icons, which is what makes preprocessing
+    /// necessary at all.
+    fn preprocess_plist(&self, settings: &Settings, path: &Path, out: &Path) -> Result<String> {
+        let mut cmd = Command::new(&self.tools.clang);
+        cmd.env_remove("SDKROOT");
+        cmd.arg("-E").arg("-P").arg("-x").arg("c");
+        if let Some(header) = settings.get("INFOPLIST_PREFIX_HEADER") {
+            cmd.arg("-include").arg(header);
+        }
+        cmd.arg(path).arg("-o").arg(out);
+        run(&mut cmd, "clang (Info.plist preprocessing)")?;
+        std::fs::read_to_string(out)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", out.display())))
+    }
+}
+
+/// Everything one compile, link or archive step reads.
 struct Job<'a> {
     tools: &'a Tools,
     settings: &'a Settings,
@@ -295,18 +1087,8 @@ impl Job<'_> {
         Ok(object)
     }
 
-    /// Compile every Swift source as one module and link the binary, the objects
-    /// and the libraries with it. One swiftc job is what makes a single-module
-    /// app work: `@main` is found, and the objects the bridging header exposed
-    /// are visible to it.
-    fn link(
-        &self,
-        swift: &[PathBuf],
-        objects: &[PathBuf],
-        links: &[Link],
-        binary: &Path,
-    ) -> Result<()> {
-        check_files(links)?;
+    /// swiftc's flags for this target, up to the point the inputs are added.
+    fn swift_base(&self) -> Command {
         let mut cmd = Command::new(&self.tools.swiftc);
         cmd.env_remove("SDKROOT");
         cmd.arg("-sdk").arg(&self.sdk.sdk);
@@ -333,21 +1115,6 @@ impl Job<'_> {
         cmd.arg("-swift-version").arg(language_version(&version));
         cmd.arg("-module-name")
             .arg(module_name(&self.settings.product_name()));
-        cmd.arg("-wmo");
-        // `main.swift` *is* the entry point when a target has one: passing
-        // `-parse-as-library` forbids the top-level code in it. A target whose
-        // entry is an `@main` type needs the flag, so it goes in without one.
-        if !swift
-            .iter()
-            .any(|source| source.file_name().is_some_and(|name| name == "main.swift"))
-        {
-            cmd.arg("-parse-as-library");
-        }
-        if let Some(level) = self.settings.swift_optimization() {
-            if !level.is_empty() {
-                cmd.arg(level);
-            }
-        }
         if self.debug_info() {
             cmd.arg("-g");
         }
@@ -373,9 +1140,40 @@ impl Job<'_> {
         for flag in self.settings.other_swift_flags() {
             cmd.arg(flag);
         }
+        cmd
+    }
+
+    /// Compile every Swift source as one module and link the binary, the objects
+    /// and the libraries with it. One swiftc job is what makes a single-module
+    /// app work: `@main` is found, and the objects the bridging header exposed
+    /// are visible to it.
+    fn link_swift(
+        &self,
+        swift: &[PathBuf],
+        objects: &[PathBuf],
+        links: &[Link],
+        binary: &Path,
+    ) -> Result<()> {
+        check_files(links)?;
+        let mut cmd = self.swift_base();
+        cmd.arg("-wmo");
+        // `main.swift` *is* the entry point when a target has one: passing
+        // `-parse-as-library` forbids the top-level code in it. A target whose
+        // entry is an `@main` type needs the flag, so it goes in without one.
+        if !swift
+            .iter()
+            .any(|source| source.file_name().is_some_and(|name| name == "main.swift"))
+        {
+            cmd.arg("-parse-as-library");
+        }
+        if let Some(level) = self.settings.swift_optimization() {
+            if !level.is_empty() {
+                cmd.arg(level);
+            }
+        }
         cmd.args(swift);
         cmd.args(objects);
-        self.link_flags(links, &mut cmd)?;
+        self.link_flags(links, &mut cmd);
         for path in self.settings.runpath_search_paths() {
             cmd.arg("-Xlinker").arg("-rpath").arg("-Xlinker").arg(path);
         }
@@ -387,8 +1185,60 @@ impl Job<'_> {
         run(&mut cmd, "swiftc")
     }
 
+    /// Compile every Swift source of a library as one module, into one object.
+    fn compile_swift(&self, swift: &[PathBuf], object: &Path) -> Result<()> {
+        let mut cmd = self.swift_base();
+        cmd.arg("-c").arg("-wmo");
+        cmd.args(swift);
+        cmd.arg("-o").arg(object);
+        tracing::debug!("compiling {} Swift sources", swift.len());
+        run(&mut cmd, "swiftc")
+    }
+
+    /// Link a target that has no Swift, through clang: the objects, the
+    /// frameworks and the libraries, on the SDK's own runtime.
+    fn link_c(&self, objects: &[PathBuf], links: &[Link], binary: &Path) -> Result<()> {
+        check_files(links)?;
+        let mut cmd = Command::new(&self.tools.clang);
+        cmd.env_remove("SDKROOT");
+        cmd.arg("-target").arg(&self.triple);
+        cmd.arg("-isysroot").arg(&self.sdk.sdk);
+        if let Some(ld) = &self.sdk.linker {
+            cmd.arg(format!("-fuse-ld={}", ld.display()));
+        }
+        for path in &self.sdk.libraries {
+            cmd.arg("-L").arg(path);
+        }
+        cmd.args(objects);
+        // The driver knows `-l`, `-F` and `-framework`; linker-only words are
+        // passed straight through, the way Xcode hands `OTHER_LDFLAGS` over.
+        for flag in self.settings.other_ld_flags() {
+            cmd.arg(flag);
+        }
+        self.link_flags(links, &mut cmd);
+        for path in self.settings.runpath_search_paths() {
+            cmd.arg("-Xlinker").arg("-rpath").arg("-Xlinker").arg(path);
+        }
+        cmd.arg("-o").arg(binary);
+        tracing::debug!("linking {}", binary.display());
+        run(&mut cmd, "clang (link)")
+    }
+
+    /// Archive objects into a static library, with the toolset's librarian.
+    fn archive(&self, objects: &[PathBuf], out: &Path) -> Result<()> {
+        let Some(librarian) = &self.sdk.librarian else {
+            return Err(Error::msg(
+                "the SDK bundle names no librarian; rebuild it with this version of xtool",
+            ));
+        };
+        let mut cmd = Command::new(librarian);
+        cmd.arg("-static").arg("-o").arg(out).args(objects);
+        tracing::debug!("archiving {} objects", objects.len());
+        run(&mut cmd, "librarian")
+    }
+
     /// What the frameworks phase links, as linker arguments.
-    fn link_flags(&self, links: &[Link], cmd: &mut Command) -> Result<()> {
+    fn link_flags(&self, links: &[Link], cmd: &mut Command) {
         for link in links {
             match link {
                 Link::Framework { name, weak } => {
@@ -401,12 +1251,16 @@ impl Job<'_> {
                         .arg("-Xlinker")
                         .arg(name);
                 }
-                // A library on disk is a linker input, by path.
+                // A library on disk is a linker input, by path. A `.tbd` stub
+                // is a linker input too, and names the symbols it stands for.
                 Link::StaticLibrary(path) | Link::Dylib(path) => {
                     cmd.arg(path);
                 }
                 Link::XcFramework(path) => {
-                    let (dir, name) = xcframework_slice(path, &self.arch)?;
+                    let Ok((dir, name)) = xcframework_slice(path, &self.arch) else {
+                        tracing::warn!("{} has no slice for {}", path.display(), self.arch);
+                        continue;
+                    };
                     cmd.arg("-F").arg(dir);
                     cmd.arg("-Xlinker")
                         .arg("-framework")
@@ -415,7 +1269,6 @@ impl Job<'_> {
                 }
             }
         }
-        Ok(())
     }
 
     /// A search-path setting made absolute: Xcode reads a relative entry
@@ -442,6 +1295,67 @@ impl Job<'_> {
     }
 }
 
+/// Quote a path for a shell script written by this build.
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Write a script and make it executable.
+fn write_script(path: &Path, text: &str) -> Result<()> {
+    std::fs::write(path, text)
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
+    let mode = std::fs::metadata(path)?.permissions().mode() | 0o555;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// A storyboard or XIB, which needs `ibtool`.
+fn is_storyboard(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("storyboard") | Some("xib")
+    )
+}
+
+/// Copy a file, or a whole directory tree, into `dir` under its own name.
+fn copy_into(from: &Path, dir: &Path) -> Result<()> {
+    let to = dir.join(from.file_name().unwrap_or_default());
+    if from.is_dir() {
+        copy_tree(from, &to)
+    } else {
+        std::fs::copy(from, &to).map(|_| ()).map_err(|e| {
+            Error::msg(format!(
+                "cannot copy {} to {}: {e}",
+                from.display(),
+                to.display()
+            ))
+        })
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", from.display())))?
+        .flatten()
+    {
+        let path = entry.path();
+        let dest = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &dest)?;
+        } else {
+            std::fs::copy(&path, &dest).map_err(|e| {
+                Error::msg(format!(
+                    "cannot copy {} to {}: {e}",
+                    path.display(),
+                    dest.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Run one compiler and report its failure by name; diagnostics are its own.
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let status = cmd
@@ -453,8 +1367,9 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// A project links files its own prep step builds. Nothing compiles a missing
-/// one, so a build that cannot find it says exactly what is missing.
+/// A project links files its own build steps produce. A dependency built by
+/// this build is there by the time the link runs; anything else that is missing
+/// is named exactly.
 fn check_files(links: &[Link]) -> Result<()> {
     let mut missing = Vec::new();
     for link in links {
@@ -472,144 +1387,6 @@ fn check_files(links: &[Link]) -> Result<()> {
             missing.join(", ")
         )))
     }
-}
-
-fn file_names(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|p| {
-            p.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Build a target: compile its sources, link its binary, assemble its bundle.
-pub fn build(request: &Request) -> Result<Build> {
-    let settings = &request.settings;
-    let product = settings.product_name();
-    if product.is_empty() {
-        return Err(Error::msg(format!(
-            "target {} declares no PRODUCT_NAME",
-            request.target.name()
-        )));
-    }
-    let defaults = app_defaults(settings)?;
-    let executable = settings.executable_name();
-    let archs = settings.archs();
-    let mut warnings = Vec::new();
-    if archs.len() > 1 {
-        warnings.push(format!(
-            "{} names {} architectures; building {} alone, the way a device build ships",
-            request.target.name(),
-            archs.join(", "),
-            archs[0]
-        ));
-    }
-    let arch = archs.first().cloned().unwrap_or_else(|| "arm64".to_owned());
-    let triple = triple(&arch, &settings.deployment_target());
-    let build_dir = request
-        .out_dir
-        .join(settings.configuration().to_ascii_lowercase());
-    let work = build_dir.join("Intermediates");
-    std::fs::create_dir_all(&work)?;
-
-    let job = Job {
-        tools: request.tools,
-        settings,
-        sdk: request.sdk,
-        triple,
-        arch,
-        work: &work,
-    };
-
-    // One clang job per C-family source; the Swift sources compile and link in
-    // one swiftc job.
-    let mut swift = Vec::new();
-    let mut metal = Vec::new();
-    let mut objects = Vec::new();
-    for source in request.target.sources(settings) {
-        match source.kind {
-            FileType::Swift => swift.push(source.path),
-            FileType::Metal => metal.push(source.path),
-            _ => objects.push(job.compile(&source)?),
-        }
-    }
-    if !metal.is_empty() {
-        warnings.push(format!(
-            "no Metal compiler on Linux: not compiled: {}",
-            file_names(&metal)
-        ));
-    }
-    for script in request.target.scripts() {
-        warnings.push(format!("script phase `{}` was not run", script.name));
-    }
-
-    let binary = work.join(&executable);
-    job.link(&swift, &objects, &request.target.links(settings), &binary)?;
-
-    // Resources. An asset catalog cannot be compiled here, so its app icon is
-    // taken out as a PNG and the catalog itself is left out of the bundle.
-    let mut resources: Vec<PathBuf> = Vec::new();
-    let mut icon = None;
-    for resource in request.target.resources(settings) {
-        match resource.kind {
-            FileType::AssetCatalog => {
-                if icon.is_none() {
-                    if let Some(name) = settings.app_icon_name() {
-                        icon = app_icon(&resource.path, &name)?;
-                    }
-                }
-                warnings.push(format!(
-                    "{} is not compiled: there is no actool on Linux",
-                    resource.path.display()
-                ));
-            }
-            // A product reference is a build's output, not an input.
-            FileType::Product => {}
-            _ => resources.push(resource.path),
-        }
-    }
-    let icon_file = match &icon {
-        Some(path) => {
-            let file = work.join("AppIcon.png");
-            std::fs::copy(path, &file)?;
-            resources.push(file);
-            Some("AppIcon.png")
-        }
-        None => None,
-    };
-
-    let info = AppInfo {
-        bundle_id: &defaults.bundle_id,
-        name: &product,
-        executable: &executable,
-        version: &defaults.version,
-        build: &defaults.build,
-        min_os: &defaults.min_os,
-        icon: icon_file,
-    };
-    let app = pack::assemble_app(&build_dir, &product, &binary, &info, &resources, &[], &[])?;
-
-    // The project's own Info.plist, expanded and completed: it carries the keys
-    // a generated plist would not know about.
-    let icon_name = settings
-        .app_icon_name()
-        .zip(icon.as_deref())
-        .map(|(n, _)| n);
-    let plist = app_info_plist(settings, icon_name.as_deref(), icon_file)?;
-    Value::Dictionary(plist).to_file_xml(app.dir.join("Info.plist"))?;
-
-    // Signing reads the entitlements from the bundle, under the name Xcode uses.
-    if let Some(path) = settings.entitlements() {
-        std::fs::copy(&path, app.dir.join(format!("{executable}.entitlements")))
-            .map_err(|e| Error::msg(format!("cannot read entitlements {}: {e}", path.display())))?;
-    }
-
-    Ok(Build { app, warnings })
 }
 
 /// The app keys an Info.plist gains from the build settings.
@@ -647,7 +1424,7 @@ fn app_defaults(settings: &Settings) -> Result<AppDefaults> {
 }
 
 /// The bundle's Info.plist: the project's own plist with its `$(VAR)` settings
-/// expanded, and the keys an iOS app needs filled in where the project left
+/// expanded, and the keys an iOS bundle needs filled in where the project left
 /// them out. A project that generates its Info.plist starts from nothing.
 pub fn app_info_plist(
     settings: &Settings,
@@ -655,24 +1432,44 @@ pub fn app_info_plist(
     icon_file: Option<&str>,
 ) -> Result<Dictionary> {
     let mut plist = match settings.info_plist() {
-        Some(path) => plist::Value::from_file(&path)
-            .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?
-            .into_dictionary()
-            .ok_or_else(|| Error::msg(format!("{} is not a plist dictionary", path.display())))?,
+        Some(path) => read_plist_file(&path)?,
         None => Dictionary::new(),
     };
-    expand_values(&mut plist, &|text| settings.expand(text, 0));
+    finish_plist(&mut plist, settings, icon, icon_file, PackageType::App)?;
+    Ok(plist)
+}
+
+fn read_plist_file(path: &Path) -> Result<Dictionary> {
+    plist::Value::from_file(path)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?
+        .into_dictionary()
+        .ok_or_else(|| Error::msg(format!("{} is not a plist", path.display())))
+}
+
+/// Complete a bundle's Info.plist: expand the project's `$(VAR)` settings, fill
+/// the keys the project left out, and add the ones an iOS bundle needs.
+fn finish_plist(
+    d: &mut Dictionary,
+    settings: &Settings,
+    icon: Option<&str>,
+    icon_file: Option<&str>,
+    package: PackageType,
+) -> Result<()> {
+    expand_values(d, &|text| settings.expand(text, 0));
     let defaults = app_defaults(settings)?;
-    fill_app_defaults(&mut plist, &defaults, icon, icon_file);
+    fill_app_defaults(d, &defaults, icon, icon_file);
     pack::fill_ios_defaults(
-        &mut plist,
+        d,
         &defaults.bundle_id,
         &defaults.executable,
         &defaults.min_os,
         &defaults.build,
-        "APPL",
+        match package {
+            PackageType::App => "APPL",
+            PackageType::Extension => "XPC!",
+        },
     );
-    Ok(plist)
+    Ok(())
 }
 
 /// Expand `$(VAR)` settings through every string of a plist, the way Xcode's
@@ -703,8 +1500,8 @@ fn expand_value(value: &mut Value, expand: &dyn Fn(&str) -> String) {
     }
 }
 
-/// Fill in what an iOS app bundle needs, leaving every key the project's own
-/// plist set.
+/// Fill in what an iOS bundle needs, leaving every key the project's own plist
+/// set.
 fn fill_app_defaults(
     d: &mut Dictionary,
     defaults: &AppDefaults,
@@ -740,8 +1537,13 @@ fn fill_app_defaults(
     }
 }
 
+/// Set a key the plist left out, or left empty: an expanded `$(VAR)` with no
+/// value is a key the project did not really set.
 fn set(d: &mut Dictionary, key: &str, value: &str) {
-    if !d.contains_key(key) {
+    let filled = d
+        .get(key)
+        .is_some_and(|v| v.as_string().is_some_and(|s| !s.is_empty()));
+    if !filled {
         d.insert(key.to_owned(), Value::from(value));
     }
 }
@@ -749,6 +1551,7 @@ fn set(d: &mut Dictionary, key: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pbxproj::copy_destination;
     use crate::plistx::dict_of;
 
     #[test]
@@ -874,6 +1677,26 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_key_is_one_the_project_never_set() {
+        // One app's plist carries `$(CURRENT_PROJECT_VERSION)`, which expands to
+        // nothing; a bundle with an empty build version is refused at install.
+        let mut d = dict_of(|d| {
+            d.insert("CFBundleVersion".to_owned(), Value::from(""));
+        });
+        let defaults = AppDefaults {
+            bundle_id: "dev.xtool.app".to_owned(),
+            executable: "App".to_owned(),
+            name: "App".to_owned(),
+            version: "1.0".to_owned(),
+            build: "42".to_owned(),
+            min_os: "17.0".to_owned(),
+            device_family: Vec::new(),
+        };
+        fill_app_defaults(&mut d, &defaults, None, None);
+        assert_eq!(d.str("CFBundleVersion"), Some("42"));
+    }
+
+    #[test]
     fn xcframework_slices_pick_the_device_architecture() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Foo.xcframework");
@@ -911,5 +1734,35 @@ mod tests {
         assert_eq!(dir, path);
         assert_eq!(name, "Foo");
         assert!(xcframework_slice(&path, "x86_64").is_err());
+    }
+
+    #[test]
+    fn a_bundle_layout_names_the_paths_a_script_reads() {
+        let layout = Layout::bundle(
+            Path::new("/out/Release-iphoneos/iSH.app"),
+            "iSH",
+            Some(Path::new("/src/app/Info.plist")),
+        );
+        assert_eq!(layout.contents_folder, "iSH.app");
+        assert_eq!(layout.full_product_name, "iSH.app");
+        assert_eq!(layout.executable_path, "iSH.app/iSH");
+        assert_eq!(layout.product_settings_path, "/src/app/Info.plist");
+
+        let plain = Layout::outside_bundle();
+        assert_eq!(plain.contents_folder, "");
+        assert_eq!(plain.executable_path, "");
+    }
+
+    #[test]
+    fn a_copy_destination_is_a_folder_in_the_bundle() {
+        assert_eq!(copy_destination("", 13), "PlugIns");
+        assert_eq!(copy_destination("", 16), "Frameworks");
+    }
+
+    #[test]
+    fn storyboards_are_the_thing_ibtool_is_needed_for() {
+        assert!(is_storyboard(Path::new("/app/Terminal.storyboard")));
+        assert!(is_storyboard(Path::new("/app/About.xib")));
+        assert!(!is_storyboard(Path::new("/app/icon.png")));
     }
 }

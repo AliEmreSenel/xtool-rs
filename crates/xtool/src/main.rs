@@ -1443,16 +1443,17 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
             let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE)?;
             let settings = target.settings(configuration.as_deref(), Some(&paths.sdk))?;
             let executable = settings.executable_name();
+            let running = settings.configuration().to_owned();
             let tools = xcodebuild::Tools::find()?;
             println!(
                 "building {} ({}) for {}",
                 target.name(),
-                settings.configuration(),
+                running,
                 toolchain::IOS_TRIPLE
             );
             let build = xcodebuild::build(&xcodebuild::Request {
                 target,
-                settings,
+                configuration,
                 sdk: &paths,
                 out_dir: &out,
                 tools: &tools,
@@ -1461,7 +1462,12 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 println!("warning: {warning}");
             }
 
-            let udid = conn.target()?;
+            // Only signing and install need a device, so a plain build runs
+            // with no iPhone plugged in.
+            let udid = match sign || install {
+                true => conn.target()?,
+                false => None,
+            };
             if sign {
                 sign_the_app(&build.app.dir, &build.app.bundle_id, udid.as_deref()).await?;
             } else if install && !sign::is_signed(&build.app.dir, &executable)? {

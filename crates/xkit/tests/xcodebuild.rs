@@ -69,15 +69,12 @@ fn builds_a_swift_app_for_the_device() {
     let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).unwrap();
     let project = project();
     let target = project.app_target().unwrap();
-    let settings = target
-        .settings(Some("Release"), Some(&paths.sdk))
-        .expect("settings");
     let tools = xcodebuild::Tools::find().expect("swiftc and clang");
 
     let out = tempfile::tempdir().unwrap();
     let build = xcodebuild::build(&xcodebuild::Request {
         target,
-        settings,
+        configuration: Some("Release".to_owned()),
         sdk: &paths,
         out_dir: out.path(),
         tools: &tools,
