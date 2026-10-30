@@ -1094,10 +1094,16 @@ exec "$BIN/$tool" "$@"
                 continue;
             }
             let real = quote(&tool);
-            write_script(
-                &self.bin.join(name),
-                &format!("#!/bin/sh\nexec {real} \"$@\"\n", real = real),
-            )?;
+            let script = format!("#!/bin/sh\nexec {real} \"$@\"\n", real = real);
+            write_script(&self.bin.join(name), &script)?;
+        }
+        // The Mach Interface Generator is a tool of the macOS toolchain, and a
+        // project's `.defs` build rule runs it by name. xtool generates the
+        // same stubs itself, so the rule finds a `mig`.
+        if let Ok(exe) = std::env::current_exe() {
+            let exe = quote(&exe);
+            let script = format!("#!/bin/sh\nexec {exe} mig \"$@\"\n", exe = exe);
+            write_script(&self.bin.join("mig"), &script)?;
         }
         Ok(())
     }

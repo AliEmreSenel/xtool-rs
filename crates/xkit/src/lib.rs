@@ -22,6 +22,7 @@ pub mod error;
 pub mod gs;
 pub mod lsp;
 pub mod macho;
+pub mod mig;
 pub mod mobdev;
 pub mod model;
 pub mod openstep;

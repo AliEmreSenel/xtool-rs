@@ -57,6 +57,12 @@ enum Command {
         #[command(subcommand)]
         cmd: Option<ProjectCmd>,
     },
+    /// Generate the Mach IPC stubs a .defs file describes, as mig does
+    Mig {
+        /// mig's own arguments: -sheader and -server, then the .defs file
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Interact with Apple Developer Services
     Ds {
         #[command(subcommand)]
@@ -442,6 +448,7 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Project { cmd } => project(cmd.unwrap_or(ProjectCmd::List { path: None })).await,
+        Command::Mig { args } => mig(&args),
         Command::Ds { cmd } => ds(cmd).await,
         Command::Devices {
             conn,
@@ -1322,6 +1329,13 @@ fn installed_sdk() -> Option<PathBuf> {
         .ok()
         .flatten()
         .and_then(|installed| sdk::iphoneos_sdk(&installed.bundle).ok())
+}
+
+/// Generate the stubs a Mach interface definition describes: what a project's
+/// `.defs` build rule asks `mig` for, and what the `mig` on this build's `PATH`
+/// runs.
+fn mig(args: &[String]) -> Result<()> {
+    xkit::mig::run(args).map_err(anyhow::Error::from)
 }
 
 async fn project(cmd: ProjectCmd) -> Result<()> {
