@@ -11,7 +11,7 @@ use std::path::Path;
 
 use plist::{Dictionary, Value};
 
-use crate::ds::{AscCertificate, AscClient, CapabilitySetting};
+use crate::ds::{AscCertificate, AscClient};
 use crate::model::{Certificate, Keypair, Mobileprovision};
 use crate::sign::{self, Identity};
 use crate::{Error, Result};
@@ -46,6 +46,18 @@ pub fn identifier(from_sanitized: &str, identity_id: &str) -> String {
     format!("{ID_PREFIX}{uuid}.{from_sanitized}")
 }
 
+/// A group id with its `group.` prefix and any Xtool prefix removed — the form
+/// the portal's records are matched on.
+pub fn sanitize_group(id: &str) -> String {
+    sanitize(id.strip_prefix(GROUP_PREFIX).unwrap_or(id))
+}
+
+/// The group id to register under this account: the App ID's shape, prefixed
+/// with `group.`, as upstream's `groupID(fromSanitized:)` builds it.
+pub fn group_id(from_sanitized: &str, identity_id: &str) -> String {
+    format!("{GROUP_PREFIX}{}", identifier(from_sanitized, identity_id))
+}
+
 /// Dots become spaces: the portal shows a name, not an identifier.
 pub fn safeify(identifier: &str) -> String {
     identifier.replace('.', " ")
@@ -66,12 +78,12 @@ pub struct Capability {
     pub capability_type: &'static str,
     /// A personal (free) team is allowed to enable this.
     pub is_free: bool,
-    pub settings: Vec<CapabilitySetting>,
+    pub settings: Vec<crate::ds::CapabilitySetting>,
 }
 
 /// One capability setting and the option chosen for it.
-fn setting(key: &str, option: &str) -> CapabilitySetting {
-    CapabilitySetting {
+fn setting(key: &str, option: &str) -> crate::ds::CapabilitySetting {
+    crate::ds::CapabilitySetting {
         key: key.to_owned(),
         options: vec![option.to_owned()],
     }
@@ -126,8 +138,10 @@ pub fn capability_for(key: &str) -> Option<Capability> {
 /// The capabilities an entitlements dictionary asks for, one entry per capability
 /// type: the last entitlement for a type wins, as upstream's dictionary build
 /// does.
-pub fn wanted_capabilities(ents: &Dictionary) -> Vec<(&'static str, Vec<CapabilitySetting>)> {
-    let mut wanted: Vec<(&'static str, Vec<CapabilitySetting>)> = Vec::new();
+pub fn wanted_capabilities(
+    ents: &Dictionary,
+) -> Vec<(&'static str, Vec<crate::ds::CapabilitySetting>)> {
+    let mut wanted: Vec<(&'static str, Vec<crate::ds::CapabilitySetting>)> = Vec::new();
     for (key, _) in ents {
         if let Some(capability) = capability_for(key) {
             match wanted
@@ -149,14 +163,14 @@ pub enum CapabilityChange {
     Update {
         id: String,
         capability_type: String,
-        settings: Vec<CapabilitySetting>,
+        settings: Vec<crate::ds::CapabilitySetting>,
     },
     /// Registered, not wanted, and the portal allows removing it.
     Delete { id: String },
     /// Wanted and not registered.
     Create {
         capability_type: String,
-        settings: Vec<CapabilitySetting>,
+        settings: Vec<crate::ds::CapabilitySetting>,
     },
 }
 
@@ -169,7 +183,7 @@ pub enum CapabilityChange {
 /// without the endless writes.
 pub fn plan_capabilities(
     existing: &[crate::ds::AscCapability],
-    wanted: &[(&'static str, Vec<CapabilitySetting>)],
+    wanted: &[(&'static str, Vec<crate::ds::CapabilitySetting>)],
 ) -> Vec<CapabilityChange> {
     let mut changes = Vec::new();
     for cap in existing {
@@ -235,6 +249,89 @@ pub fn filter_free_team(ents: &Dictionary, bundle_id: &str) -> Result<Dictionary
         )));
     }
     Ok(kept)
+}
+
+// ---------- app groups ----------
+
+/// The app-group entities an app's entitlements name. Upstream creates them and
+/// attaches them to the App ID through the legacy portal, which only an Xcode
+/// session can reach; an API key has no route for them, and the portal decides.
+pub struct AppGroups {
+    client: crate::ds::LegacyClient,
+    adsid: String,
+    session: String,
+    team_id: String,
+    identity_id: String,
+}
+
+impl AppGroups {
+    /// The manager a token can reach: the legacy actions live on the session's
+    /// portal, and an API key's token has no session to sign them with.
+    pub fn for_token(token: &crate::ds::AuthToken) -> Result<Option<Self>> {
+        match token {
+            crate::ds::AuthToken::XcodeSession {
+                adsid,
+                token: session,
+                team_id: Some(team_id),
+                ..
+            } => Ok(Some(Self {
+                client: crate::ds::LegacyClient::new()?,
+                adsid: adsid.clone(),
+                session: session.clone(),
+                team_id: team_id.clone(),
+                identity_id: token.identity_id(),
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Create the entities that are missing, attach them all to the App ID, and
+    /// return the ids the entitlement must name — upstream's
+    /// `DeveloperServicesAssignAppGroupsOperation`.
+    pub async fn assign(&self, app_id_id: &str, groups: &[String]) -> Result<Vec<String>> {
+        let existing = self
+            .client
+            .app_groups(&self.adsid, &self.session, &self.team_id)
+            .await?;
+        let mut chosen = Vec::new();
+        for id in groups {
+            let sanitized = sanitize_group(id);
+            let found = existing
+                .iter()
+                .find(|group| sanitize_group(&group.group_id) == sanitized);
+            chosen.push(match found {
+                Some(group) => group.clone(),
+                None => {
+                    self.client
+                        .add_app_group(
+                            &self.adsid,
+                            &self.session,
+                            &self.team_id,
+                            &group_name(&sanitized),
+                            &group_id(&sanitized, &self.identity_id),
+                        )
+                        .await?
+                }
+            });
+        }
+        let ids: Vec<&str> = chosen.iter().map(|group| group.id.as_str()).collect();
+        self.client
+            .assign_app_groups(&self.adsid, &self.session, &self.team_id, app_id_id, &ids)
+            .await?;
+        Ok(chosen.into_iter().map(|group| group.group_id).collect())
+    }
+}
+
+/// The app groups an entitlements dictionary names, when it names any.
+fn app_group_ids(ents: &Dictionary) -> Option<Vec<String>> {
+    let ids: Vec<String> = ents
+        .get(APP_GROUPS)?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_string)
+        .map(str::to_owned)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
 }
 
 /// One bundle's provisioned state: the id it must sign as, and the profile that
@@ -388,29 +485,7 @@ async fn ensure_capabilities(
     Ok(())
 }
 
-/// Give one bundle an App ID, the capabilities its entitlements ask for, and a
-/// development profile. The profile covers every registered device and the
-/// certificate just secured, which is what lets one build run on any device the
-/// team knows.
-async fn ensure_profile(
-    client: &AscClient,
-    identity: &Identity,
-    bundle_id: &str,
-    identity_id: &str,
-    entitlements: &Dictionary,
-) -> Result<Provisioned> {
-    let app_id_id = ensure_bundle_id(client, bundle_id, identity_id).await?;
-    ensure_capabilities(client, &app_id_id, entitlements).await?;
-    create_profile(
-        client,
-        identity,
-        &app_id_id,
-        &identifier(&sanitize(bundle_id), identity_id),
-    )
-    .await
-}
-
-/// Create the development profile for an App ID, replacing the single profile an
+/// Give the App ID a development profile, replacing the single profile an
 /// earlier run left behind.
 async fn create_profile(
     client: &AscClient,
@@ -421,13 +496,7 @@ async fn create_profile(
     // An App ID holding exactly one profile from an earlier run gets it replaced:
     // that profile may not name the current certificate. Several profiles belong
     // to the user, so they are left alone.
-    let existing: Vec<String> = client
-        .profiles()
-        .await?
-        .into_iter()
-        .filter(|profile| profile.bundle_id.as_deref() == Some(app_id_id))
-        .map(|profile| profile.id)
-        .collect();
+    let existing = client.profiles_of_bundle_id(bundle_id).await?;
     if existing.len() == 1 {
         client.delete_profile(&existing[0]).await?;
     }
@@ -478,6 +547,7 @@ pub async fn provision_app(
     team_id: Option<&str>,
     is_free: bool,
     device: Option<(&str, &str)>,
+    groups: Option<&AppGroups>,
     confirm_revocation: &mut dyn FnMut(&[AscCertificate]) -> Result<bool>,
 ) -> Result<(Identity, Provisioned)> {
     if let Some((name, udid)) = device {
@@ -513,8 +583,27 @@ pub async fn provision_app(
             }
             entitlements = filtered;
         }
-        let provisioned =
-            ensure_profile(client, &identity, &bundle_id, identity_id, &entitlements).await?;
+        let app_id_id = ensure_bundle_id(client, &bundle_id, identity_id).await?;
+        ensure_capabilities(client, &app_id_id, &entitlements).await?;
+        // The groups the app names are entities of their own: create them on the
+        // portal, attach them to the App ID, and sign the ids the portal issued.
+        if let (Some(groups), Some(names)) = (groups, app_group_ids(&entitlements)) {
+            let issued = groups.assign(&app_id_id, &names).await?;
+            if issued != names {
+                entitlements.insert(
+                    APP_GROUPS.to_owned(),
+                    Value::Array(issued.iter().map(|id| Value::from(id.as_str())).collect()),
+                );
+                sign::write_entitlements(dir, &sign::executable_of(dir)?, &entitlements)?;
+            }
+        }
+        let provisioned = create_profile(
+            client,
+            &identity,
+            &app_id_id,
+            &identifier(&sanitize(&bundle_id), identity_id),
+        )
+        .await?;
         retarget_bundle(dir, &provisioned)?;
         if app.is_none() {
             app = Some(provisioned);

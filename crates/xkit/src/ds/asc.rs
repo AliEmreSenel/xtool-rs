@@ -1,15 +1,19 @@
 //! App Store Connect: certificates, devices, bundle identifiers, profiles.
 //!
 //! In API-key mode this is a plain OpenAPI client against
-//! `api.appstoreconnect.apple.com`. In Xcode-session mode the same resource
-//! paths are served by the legacy `developerservices2.apple.com` endpoint, with
-//! the token in `X-Apple-GS-Token`; that endpoint only answers reads, so writes
-//! report [`crate::Error::Unsupported`] there.
+//! `api.appstoreconnect.apple.com`. In Xcode-session mode it speaks the same
+//! resource paths to the legacy `developerservices2.apple.com` endpoint, over
+//! the protocol Xcode's own tooling uses: the base is `/services` (no `QH65B2`
+//! prefix), `GET` and `DELETE` travel as `POST` with an `X-HTTP-Method-Override`
+//! header and their query moved into the body, every request carries the team
+//! id — in the query for reads, in `data.attributes` for writes — and the
+//! session signs with Grand Slam plus anisette headers. This is the shape
+//! upstream's `DeveloperAPIXcodeAuthMiddleware` implements, field names and all.
 
 use base64::Engine as _;
 use serde_json::{json, Value as Json};
 
-use crate::gs::anisette::{DeviceInfo, XCODE_APP_INFO, XCODE_VERSION, XCODE_VERSION_KEY};
+use crate::gs::anisette::{AnisetteData, XCODE_APP_INFO, XCODE_VERSION, XCODE_VERSION_KEY};
 use crate::model::Mobileprovision;
 use crate::{Error, Result};
 
@@ -17,7 +21,13 @@ use super::jwt::{JwtSigner, AUDIENCE, DEFAULT_TTL};
 use super::AuthToken;
 
 const ASC_BASE: &str = "https://api.appstoreconnect.apple.com";
-const SESSION_BASE: &str = "https://developerservices2.apple.com/services/QH65B2";
+/// Upstream's base for a session: the ASC paths hang off `/services`, not off
+/// the `QH65B2` path the legacy action API uses.
+const SESSION_BASE: &str = "https://developerservices2.apple.com/services";
+
+/// Device classes that run iOS apps. The session endpoint lists every platform,
+/// so the filter is local — upstream's `supportsIOSApps` test.
+const IOS_CLASSES: [&str; 3] = ["IPAD", "IPHONE", "IPOD"];
 
 /// A certificate as App Store Connect describes it.
 #[derive(Debug, Clone)]
@@ -37,6 +47,8 @@ pub struct AscDevice {
     pub udid: String,
     pub name: String,
     pub status: String,
+    /// `IPHONE`, `IPAD`, `MAC`, ...
+    pub device_class: String,
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +94,7 @@ enum Mode {
     Session {
         token: String,
         adsid: String,
-        device: DeviceInfo,
+        team_id: Option<String>,
     },
 }
 
@@ -105,11 +117,12 @@ impl AscClient {
             AuthToken::XcodeSession {
                 token: session,
                 adsid,
+                team_id,
                 ..
             } => Mode::Session {
                 token: session.clone(),
                 adsid: adsid.clone(),
-                device: DeviceInfo::load()?,
+                team_id: team_id.clone(),
             },
         };
         Ok(Self {
@@ -118,11 +131,15 @@ impl AscClient {
         })
     }
 
-    pub fn is_read_only(&self) -> bool {
+    /// True for a Grand Slam session, whose portal is the legacy endpoint.
+    pub fn is_session(&self) -> bool {
         matches!(self.mode, Mode::Session { .. })
     }
 
-    fn headers_for(&self, method: &str) -> Result<Vec<(String, String)>> {
+    /// The session's headers, one set per request: the anisette password rotates
+    /// every half minute, so it is minted fresh. `override_method` is the HTTP
+    /// verb the tunnel carries, present only for GET and DELETE.
+    async fn headers_for(&self, override_method: Option<&str>) -> Result<Vec<(String, String)>> {
         match &self.mode {
             Mode::Key { signer } => Ok(vec![(
                 "Authorization".to_owned(),
@@ -131,18 +148,24 @@ impl AscClient {
             Mode::Session {
                 token,
                 adsid,
-                device,
+                team_id: _,
             } => {
+                let anisette = AnisetteData::fetch(&self.http).await?;
                 let mut headers = vec![
-                    ("X-Apple-GS-Token".to_owned(), token.clone()),
-                    ("X-Apple-I-Identity-Id".to_owned(), adsid.clone()),
-                    ("X-Apple-App-Info".to_owned(), XCODE_APP_INFO.to_owned()),
-                    (XCODE_VERSION_KEY.to_owned(), XCODE_VERSION.to_owned()),
+                    ("Accept".to_owned(), "application/vnd.api+json".to_owned()),
+                    (
+                        reqwest::header::CONTENT_TYPE.as_str().to_owned(),
+                        "application/vnd.api+json".to_owned(),
+                    ),
+                    ("Accept-Encoding".to_owned(), "gzip, deflate".to_owned()),
                     ("User-Agent".to_owned(), "Xcode".to_owned()),
+                    (XCODE_VERSION_KEY.to_owned(), XCODE_VERSION.to_owned()),
+                    ("X-Apple-App-Info".to_owned(), XCODE_APP_INFO.to_owned()),
+                    ("X-Apple-I-Identity-Id".to_owned(), adsid.clone()),
+                    ("X-Apple-GS-Token".to_owned(), token.clone()),
                 ];
-                headers.extend(device.dictionary());
-                // The session endpoint tunnels writes as a GET with an override.
-                if method != "GET" {
+                headers.extend(anisette.dictionary());
+                if let Some(method) = override_method {
                     headers.push(("X-HTTP-Method-Override".to_owned(), method.to_owned()));
                 }
                 Ok(headers)
@@ -157,16 +180,6 @@ impl AscClient {
         }
     }
 
-    fn reject_write(&self, what: &str) -> Result<()> {
-        if self.is_read_only() {
-            return Err(Error::msg(format!(
-                "cannot {what} with an Xcode session: the endpoint is read-only. Use an App \
-                 Store Connect API key: `xtool auth login --key <key.p8> --issuer <issuer>`"
-            )));
-        }
-        Ok(())
-    }
-
     /// One request; returns the response `data`.
     async fn request(
         &self,
@@ -175,25 +188,46 @@ impl AscClient {
         query: &[(&str, &str)],
         body: Option<Json>,
     ) -> Result<Json> {
+        let query_string = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(query.iter().map(|(k, v)| (*k, *v)))
+            .finish();
+        self.send(method, path, &query_string, body).await
+    }
+
+    /// As [`request`], with an already-encoded query — pagination cursors arrive
+    /// as ready-made query strings.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: Option<Json>,
+    ) -> Result<Json> {
         let url = format!("{}{}", self.base(), path);
-        let query_string = serde_json::to_string(&query)
-            .map(|_| {
-                url::form_urlencoded::Serializer::new(String::new())
-                    .extend_pairs(query.iter().map(|(k, v)| (*k, *v)))
-                    .finish()
-            })
-            .unwrap_or_default();
-        let full = if query_string.is_empty() {
+        let (method, override_method, body) = match &self.mode {
+            Mode::Key { .. } => (method.to_owned(), None, body),
+            Mode::Session { team_id, .. } => {
+                let team_id = team_id.as_deref().ok_or_else(|| {
+                    Error::msg(
+                        "the developer portal needs a team for this request; run \
+                         `xtool auth login` to pick one",
+                    )
+                })?;
+                ds2_shape(method, query, body, team_id)?
+            }
+        };
+        // A session carries its query in the body; the API key puts it in the URL.
+        let full = if query.is_empty() || self.is_session() {
             url.clone()
         } else {
-            format!("{url}?{query_string}")
+            format!("{url}?{query}")
         };
         let mut builder = self.http.request(
             reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|e| Error::msg(format!("invalid HTTP method: {e}")))?,
             &full,
         );
-        for (key, value) in self.headers_for(method)? {
+        for (key, value) in self.headers_for(override_method.as_deref()).await? {
             builder = builder.header(key, value);
         }
         if let Some(body) = body {
@@ -229,22 +263,13 @@ impl AscClient {
         loop {
             let value = match &next {
                 Some(cursor) => {
-                    let url = format!("{}{}", self.base(), cursor);
-                    let mut builder = self.http.get(&url);
-                    for (key, v) in self.headers_for("GET")? {
-                        builder = builder.header(key, v);
-                    }
-                    let response = builder.send().await?;
-                    let status = response.status();
-                    let text = response.text().await?;
-                    if !status.is_success() {
-                        return Err(Error::Api {
-                            status: status.as_u16(),
-                            url,
-                            body: text,
-                        });
-                    }
-                    serde_json::from_str(&text)?
+                    // The link is `path?query`, absolute or relative to the base.
+                    let link = cursor.strip_prefix(self.base()).unwrap_or(cursor);
+                    let (path, query) = match link.split_once('?') {
+                        Some((path, query)) => (path, query),
+                        None => (link, ""),
+                    };
+                    self.send("GET", path, query, None).await?
                 }
                 None => self.request("GET", path, query, None).await?,
             };
@@ -255,7 +280,7 @@ impl AscClient {
                 .get("links")
                 .and_then(|l| l.get("next"))
                 .and_then(Json::as_str)
-                .map(|s| s.strip_prefix(self.base()).unwrap_or(s).to_owned())
+                .map(str::to_owned)
                 .filter(|s| !s.is_empty());
             if next.is_none() {
                 return Ok(items);
@@ -265,8 +290,11 @@ impl AscClient {
 
     // ---- certificates ----
 
+    /// Every certificate on the portal. Listed unfiltered, as upstream does: a
+    /// personal team's certificate replacement sweeps the whole set.
     pub async fn certificates(&self) -> Result<Vec<AscCertificate>> {
-        self.certificates_of_type("IOS_DEVELOPMENT").await
+        let items = self.paginate("/v1/certificates", &[]).await?;
+        Ok(items.iter().map(certificate_of).collect())
     }
 
     pub async fn certificates_of_type(&self, kind: &str) -> Result<Vec<AscCertificate>> {
@@ -278,7 +306,6 @@ impl AscClient {
 
     /// Create an iOS development certificate from a CSR; returns it with DER.
     pub async fn create_certificate(&self, csr_pem: &str) -> Result<AscCertificate> {
-        self.reject_write("create a certificate")?;
         let body = json!({
             "data": {
                 "type": "certificates",
@@ -295,7 +322,6 @@ impl AscClient {
     }
 
     pub async fn revoke_certificate(&self, id: &str) -> Result<()> {
-        self.reject_write("revoke a certificate")?;
         self.request("DELETE", &format!("/v1/certificates/{id}"), &[], None)
             .await?;
         Ok(())
@@ -303,21 +329,27 @@ impl AscClient {
 
     // ---- devices ----
 
+    /// The devices that run iOS apps, every platform's records filtered locally
+    /// the way upstream filters `deviceClass`.
     pub async fn devices(&self) -> Result<Vec<AscDevice>> {
-        let items = self
-            .paginate("/v1/devices", &[("filter[platform]", "IOS")])
-            .await?;
-        Ok(items.iter().map(device_of).collect())
+        let items = self.paginate("/v1/devices", &[]).await?;
+        Ok(items
+            .iter()
+            .map(device_of)
+            .filter(|device| IOS_CLASSES.contains(&device.device_class.as_str()))
+            .collect())
     }
 
     pub async fn register_device(&self, name: &str, udid: &str) -> Result<AscDevice> {
-        self.reject_write("register a device")?;
-        let body = json!({
-            "data": {
-                "type": "devices",
-                "attributes": { "name": name, "platform": "IOS", "deviceIdentifier": udid }
+        let attributes = match &self.mode {
+            // The session endpoint's schema names the identifier `udid`; the
+            // public API renamed it to `deviceIdentifier`.
+            Mode::Session { .. } => json!({ "name": name, "platform": "IOS", "udid": udid }),
+            Mode::Key { .. } => {
+                json!({ "name": name, "platform": "IOS", "deviceIdentifier": udid })
             }
-        });
+        };
+        let body = json!({ "data": { "type": "devices", "attributes": attributes } });
         let value = self.request("POST", "/v1/devices", &[], Some(body)).await?;
         Ok(device_of(value.get("data").unwrap_or(&Json::Null)))
     }
@@ -325,26 +357,26 @@ impl AscClient {
     // ---- bundle identifiers ----
 
     pub async fn bundle_ids(&self) -> Result<Vec<AscBundleId>> {
-        let items = self
-            .paginate("/v1/bundleIds", &[("filter[platform]", "IOS")])
-            .await?;
+        let items = self.paginate("/v1/bundleIds", &[]).await?;
         Ok(items.iter().map(bundle_id_of).collect())
     }
 
     pub async fn create_bundle_id(&self, name: &str, bundle_id: &str) -> Result<AscBundleId> {
-        self.reject_write("create a bundle identifier")?;
-        let body = json!({
-            "data": {
-                "type": "bundleIds",
-                "attributes": {
-                    "name": name,
-                    "bundleId": bundle_id,
-                    "platform": "IOS",
-                    // Xcode uses an explicit SKU so the id is reproducible.
-                    "bundleIdSku": uuid::Uuid::new_v4().to_string(),
-                }
+        let attributes = match &self.mode {
+            // The session endpoint takes the id under `identifier`, and knows
+            // no SKU; the public API renamed the field to `bundleId`.
+            Mode::Session { .. } => {
+                json!({ "name": name, "platform": "IOS", "identifier": bundle_id })
             }
-        });
+            Mode::Key { .. } => json!({
+                "name": name,
+                "platform": "IOS",
+                "bundleId": bundle_id,
+                // Xcode uses an explicit SKU so the id is reproducible.
+                "bundleIdSku": uuid::Uuid::new_v4().to_string(),
+            }),
+        };
+        let body = json!({ "data": { "type": "bundleIds", "attributes": attributes } });
         let value = self
             .request("POST", "/v1/bundleIds", &[], Some(body))
             .await?;
@@ -361,19 +393,22 @@ impl AscClient {
         Ok(items.iter().map(capability_of).collect())
     }
 
-    /// Enable a capability on an App ID.
-    ///
-    /// Upstream's client also links the `capabilities` relationship, which the
-    /// legacy ds2 endpoint requires and the public API forbids. Our session mode
-    /// answers reads only, so this request is never sent there and the link is
-    /// never needed.
+    /// Enable a capability on an App ID. The legacy endpoint additionally
+    /// requires the `capabilities` relationship, which the public API rejects —
+    /// upstream sends it "iff using ds2 API", so the mode decides.
     pub async fn create_capability(
         &self,
         bundle_id_id: &str,
         capability_type: &str,
         settings: &[CapabilitySetting],
     ) -> Result<()> {
-        self.reject_write("register a capability")?;
+        let mut relationships = json!({
+            "bundleId": { "data": { "type": "bundleIds", "id": bundle_id_id } },
+        });
+        if self.is_session() {
+            relationships["capability"] =
+                json!({ "data": { "type": "capabilities", "id": capability_type } });
+        }
         let body = json!({
             "data": {
                 "type": "bundleIdCapabilities",
@@ -381,9 +416,7 @@ impl AscClient {
                     "capabilityType": capability_type,
                     "settings": settings_json(settings),
                 },
-                "relationships": {
-                    "bundleId": { "data": { "type": "bundleIds", "id": bundle_id_id } },
-                }
+                "relationships": relationships,
             }
         });
         self.request("POST", "/v1/bundleIdCapabilities", &[], Some(body))
@@ -398,7 +431,6 @@ impl AscClient {
         capability_type: &str,
         settings: &[CapabilitySetting],
     ) -> Result<()> {
-        self.reject_write("change a capability")?;
         let body = json!({
             "data": {
                 "type": "bundleIdCapabilities",
@@ -421,7 +453,6 @@ impl AscClient {
 
     /// Remove a capability from an App ID.
     pub async fn delete_capability(&self, id: &str) -> Result<()> {
-        self.reject_write("remove a capability")?;
         self.request(
             "DELETE",
             &format!("/v1/bundleIdCapabilities/{id}"),
@@ -460,6 +491,39 @@ impl AscClient {
         Ok(out)
     }
 
+    /// The profiles attached to an App ID, read the way upstream reads them: the
+    /// bundle-id record includes them. `filter[identifier]` is a prefix filter,
+    /// so the match is checked for equality.
+    pub async fn profiles_of_bundle_id(&self, bundle_id: &str) -> Result<Vec<String>> {
+        let items = self
+            .paginate(
+                "/v1/bundleIds",
+                &[
+                    ("filter[identifier]", bundle_id),
+                    ("include", "profiles"),
+                    ("fields[profiles]", "bundleId"),
+                ],
+            )
+            .await?;
+        Ok(items
+            .iter()
+            .filter(|item| string(item, "identifier") == bundle_id)
+            .flat_map(|item| {
+                item.get("relationships")
+                    .and_then(|r| r.get("profiles"))
+                    .and_then(|p| p.get("data"))
+                    .and_then(Json::as_array)
+                    .map(|data| {
+                        data.iter()
+                            .filter_map(|entry| entry.get("id").and_then(Json::as_str))
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect())
+    }
+
     /// Download a profile's `.mobileprovision` bytes.
     pub async fn profile(&self, id: &str) -> Result<Mobileprovision> {
         let value = self
@@ -472,7 +536,6 @@ impl AscClient {
     /// Drop a profile. Replaced profiles accumulate on free teams, which have a
     /// small quota, so provisioning deletes the one it is superseding.
     pub async fn delete_profile(&self, id: &str) -> Result<()> {
-        self.reject_write("delete a provisioning profile")?;
         self.request("DELETE", &format!("/v1/profiles/{id}"), &[], None)
             .await?;
         Ok(())
@@ -485,7 +548,6 @@ impl AscClient {
         certificate_ids: &[&str],
         device_ids: &[&str],
     ) -> Result<AscProfile> {
-        self.reject_write("create a provisioning profile")?;
         let certificates: Vec<Json> = certificate_ids
             .iter()
             .map(|id| json!({ "type": "certificates", "id": id }))
@@ -500,7 +562,6 @@ impl AscClient {
                 "attributes": {
                     "name": name,
                     "profileType": "IOS_APP_DEVELOPMENT",
-                    "platform": "IOS",
                 },
                 "relationships": {
                     "bundleId": { "data": { "type": "bundleIds", "id": bundle_id_id } },
@@ -516,6 +577,52 @@ impl AscClient {
         profile.der = profile_der(&value).ok();
         Ok(profile)
     }
+}
+
+/// The session endpoint's request shape — upstream's
+/// `DeveloperAPIXcodeAuthMiddleware`: `GET` and `DELETE` are sent as `POST`
+/// carrying an override header, with the team added to the query and the whole
+/// query moved into the body; `POST` and `PATCH` keep their method and carry the
+/// team inside `data.attributes`. Returns the method to send, the override
+/// header's value, and the body.
+fn ds2_shape(
+    method: &str,
+    query: &str,
+    body: Option<Json>,
+    team_id: &str,
+) -> Result<(String, Option<String>, Option<Json>)> {
+    match method {
+        "GET" | "DELETE" => Ok((
+            "POST".to_owned(),
+            Some(method.to_owned()),
+            Some(json!({ "urlEncodedQueryParams": merge_team(query, team_id) })),
+        )),
+        "POST" | "PATCH" => Ok((method.to_owned(), None, Some(with_team(body, team_id)))),
+        other => Err(Error::msg(format!(
+            "the developer portal does not tunnel {other} requests"
+        ))),
+    }
+}
+
+/// `query` with `teamId` set, replacing any that is already there.
+fn merge_team(query: &str, team_id: &str) -> String {
+    let team = format!("teamId={team_id}");
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && *part != "teamId" && !part.starts_with("teamId="))
+        .collect();
+    if kept.is_empty() {
+        team
+    } else {
+        format!("{}&{team}", kept.join("&"))
+    }
+}
+
+/// The write body with `data.attributes.teamId` set, as upstream injects it.
+fn with_team(body: Option<Json>, team_id: &str) -> Json {
+    let mut body = body.unwrap_or_else(|| json!({}));
+    body["data"]["attributes"]["teamId"] = json!(team_id);
+    body
 }
 
 fn string(item: &Json, key: &str) -> String {
@@ -555,9 +662,19 @@ fn certificate_of(item: &Json) -> AscCertificate {
 fn device_of(item: &Json) -> AscDevice {
     AscDevice {
         id: id(item),
-        udid: string(item, "deviceIdentifier"),
+        udid: {
+            let attributes = item.get("attributes");
+            attributes
+                .and_then(|a| a.get("udid"))
+                // The public API renamed ds2's `udid`.
+                .or_else(|| attributes.and_then(|a| a.get("deviceIdentifier")))
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        },
         name: string(item, "name"),
         status: string(item, "status"),
+        device_class: string(item, "deviceClass"),
     }
 }
 
@@ -632,4 +749,67 @@ fn profile_of(item: &Json) -> AscProfile {
 fn profile_der(value: &Json) -> Result<Vec<u8>> {
     let item = value.get("data").unwrap_or(&Json::Null);
     der_field(item, "profileContent").ok_or_else(|| Error::msg("profile response has no content"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_read_travels_as_a_post_with_the_query_in_the_body() {
+        let (method, override_method, body) = ds2_shape(
+            "GET",
+            "filter%5Bidentifier%5D=com.example",
+            None,
+            "TEAM1234",
+        )
+        .unwrap();
+        assert_eq!(method, "POST", "the tunnel's verb is always POST");
+        assert_eq!(override_method.as_deref(), Some("GET"));
+        assert_eq!(
+            body.unwrap(),
+            json!({ "urlEncodedQueryParams": "filter%5Bidentifier%5D=com.example&teamId=TEAM1234" }),
+            "the team rides along with the query"
+        );
+    }
+
+    #[test]
+    fn a_session_write_carries_the_team_in_its_attributes() {
+        let body = json!({
+            "data": {
+                "type": "bundleIds",
+                "attributes": { "name": "XTool com example Hello" },
+            }
+        });
+        let (method, override_method, sent) =
+            ds2_shape("POST", "", Some(body), "TEAM1234").unwrap();
+        assert_eq!(method, "POST", "writes keep their verb");
+        assert_eq!(override_method, None, "and take no override header");
+        assert_eq!(
+            sent.unwrap()["data"]["attributes"],
+            json!({
+                "name": "XTool com example Hello",
+                "teamId": "TEAM1234",
+            })
+        );
+
+        // A delete is a read's shape: the id is in the path, the query is empty.
+        let (method, override_method, body) = ds2_shape("DELETE", "", None, "TEAM1234").unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(override_method.as_deref(), Some("DELETE"));
+        assert_eq!(
+            body.unwrap(),
+            json!({ "urlEncodedQueryParams": "teamId=TEAM1234" })
+        );
+    }
+
+    #[test]
+    fn a_cursor_query_keeps_the_team_it_arrives_with() {
+        // `links.next` carries its own teamId; a later page is the same session.
+        assert_eq!(
+            merge_team("filter%5Bplatform%5D=IOS&teamId=OLD&cursor=abc", "NEW"),
+            "filter%5Bplatform%5D=IOS&cursor=abc&teamId=NEW"
+        );
+        assert_eq!(merge_team("", "NEW"), "teamId=NEW");
+    }
 }

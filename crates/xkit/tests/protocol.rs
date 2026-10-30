@@ -1725,3 +1725,19 @@ fn signing_rewrites_the_keychain_group_to_the_issued_app_id() {
         "keychain access follows the App ID, as upstream's update(teamID:bundleID:) does"
     );
 }
+
+#[test]
+fn group_ids_reach_the_portal_under_the_account_prefix() {
+    assert_eq!(provision::sanitize_group("group.shared"), "shared");
+    assert_eq!(provision::sanitize_group("XTL-ABCD.shared"), "shared");
+    assert_eq!(
+        provision::sanitize_group("group.XTL-ABCD.shared"),
+        "shared",
+        "re-provisioning a provisioned group id is stable, as with bundle ids"
+    );
+    assert_eq!(
+        provision::group_id("shared", "abcd-5678"),
+        "group.XTL-ABCD.shared",
+        "a group id is the App ID's shape with a group. prefix, as upstream builds it"
+    );
+}

@@ -1097,13 +1097,11 @@ async fn provision_and_sign(
     token: &ds::AuthToken,
     udid: Option<&str>,
 ) -> Result<()> {
-    if client.is_read_only() {
-        return Err(anyhow::anyhow!(
-            "no provisioning profile matches the app, and an Xcode session can only read the              portal. Sign in with an App Store Connect API key: `xtool auth login --key <key.p8>              --issuer <issuer> --key-id <id>`."
-        ));
-    }
     let is_free = is_free_team(token).await;
     let device = udid.map(|udid| (device_name(), udid));
+    // The app-group actions live on the session's portal; an API key has no
+    // route to them, exactly as upstream reaches them only with a session.
+    let groups = provision::AppGroups::for_token(token)?;
     let mut confirm = |certificates: &[ds::AscCertificate]| -> XResult<bool> {
         println!(
             "a personal team allows one certificate; the portal holds: {}",
@@ -1122,6 +1120,7 @@ async fn provision_and_sign(
         token.team_id(),
         is_free,
         device.as_ref().map(|(name, udid)| (name.as_str(), *udid)),
+        groups.as_ref(),
         &mut confirm,
     )
     .await?;
@@ -1280,10 +1279,6 @@ async fn ds(cmd: DsCmd) -> Result<()> {
                 Ok((client.device_name().to_owned(), client.udid().to_owned()))
             })
             .await?;
-            if client.is_read_only() {
-                println!("the API key is read-only; registering a device needs write access");
-                return Ok(());
-            }
             let registered = client.register_device(&device.0, &device.1).await?;
             println!("registered {} as {}", device.1, registered.name);
         }

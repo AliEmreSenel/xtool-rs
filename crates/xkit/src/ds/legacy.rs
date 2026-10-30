@@ -26,6 +26,16 @@ pub struct Team {
     pub is_free: bool,
 }
 
+/// An app-group entity: the portal's record of a shared container.
+#[derive(Debug, Clone)]
+pub struct AppGroup {
+    /// The portal's record id, the value `assignApplicationGroupToAppId` takes.
+    pub id: String,
+    pub name: String,
+    /// The identifier the entitlement names.
+    pub group_id: String,
+}
+
 pub struct LegacyClient {
     http: reqwest::Client,
     device: DeviceInfo,
@@ -63,6 +73,78 @@ impl LegacyClient {
             .dict("developer")
             .cloned()
             .ok_or_else(|| Error::msg("viewDeveloper returned no developer"))
+    }
+
+    // ---- app groups ----
+
+    /// The team's app-group entities.
+    pub async fn app_groups(
+        &self,
+        adsid: &str,
+        token: &str,
+        team_id: &str,
+    ) -> Result<Vec<AppGroup>> {
+        let response = self
+            .action(
+                adsid,
+                token,
+                "ios/listApplicationGroups",
+                group_params(team_id),
+            )
+            .await?;
+        Ok(response
+            .array("applicationGroupList")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Value::as_dictionary)
+            .map(app_group_of)
+            .collect())
+    }
+
+    /// Register a new app-group entity.
+    pub async fn add_app_group(
+        &self,
+        adsid: &str,
+        token: &str,
+        team_id: &str,
+        name: &str,
+        group_id: &str,
+    ) -> Result<AppGroup> {
+        let mut parameters = group_params(team_id);
+        parameters.insert("name".to_owned(), Value::from(name));
+        parameters.insert("identifier".to_owned(), Value::from(group_id));
+        let response = self
+            .action(adsid, token, "ios/addApplicationGroup", parameters)
+            .await?;
+        response
+            .dict("applicationGroup")
+            .map(app_group_of)
+            .ok_or_else(|| Error::msg("addApplicationGroup returned no applicationGroup"))
+    }
+
+    /// Replace the groups assigned to an App ID.
+    pub async fn assign_app_groups(
+        &self,
+        adsid: &str,
+        token: &str,
+        team_id: &str,
+        app_id_id: &str,
+        group_ids: &[&str],
+    ) -> Result<()> {
+        let mut parameters = group_params(team_id);
+        parameters.insert("appIdId".to_owned(), Value::from(app_id_id));
+        parameters.insert(
+            "applicationGroups".to_owned(),
+            Value::Array(group_ids.iter().map(|id| Value::from(*id)).collect()),
+        );
+        self.action(
+            adsid,
+            token,
+            "ios/assignApplicationGroupToAppId",
+            parameters,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn action(
@@ -138,9 +220,6 @@ impl LegacyClient {
 
 /// One team from a `listTeams` record.
 fn team_of(team: &Dictionary) -> Team {
-    // A membership names a program for one platform. A personal team enrols in
-    // nothing on iOS, so the paid "Apple Developer Program" membership is the
-    // test — as in upstream's `DeveloperServicesTeam.isFree`.
     let is_free = !team
         .array("memberships")
         .map(|memberships| {
@@ -159,6 +238,27 @@ fn team_of(team: &Dictionary) -> Team {
         id: team.str("teamId").unwrap_or_default().to_owned(),
         name: team.str("name").unwrap_or_default().to_owned(),
         is_free,
+    }
+}
+
+/// The parameters every app-group action carries. iOS has no sub-platform,
+/// which the legacy API spells `true`, and every action states the platform
+/// twice — `DTDK_Platform` in the body, `ios/` in the action name.
+fn group_params(team_id: &str) -> Dictionary {
+    plistx::dict_of(|p| {
+        p.insert("teamId".to_owned(), Value::from(team_id));
+        p.insert("DTDK_Platform".to_owned(), Value::from("ios"));
+        p.insert("subPlatform".to_owned(), Value::from(true));
+    })
+}
+
+/// One app-group record. The portal's id rides under `applicationGroup`; the
+/// entitlement names the `identifier`.
+fn app_group_of(group: &Dictionary) -> AppGroup {
+    AppGroup {
+        id: group.str("applicationGroup").unwrap_or_default().to_owned(),
+        name: group.str("name").unwrap_or_default().to_owned(),
+        group_id: group.str("identifier").unwrap_or_default().to_owned(),
     }
 }
 

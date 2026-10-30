@@ -3,15 +3,16 @@
 //! Two authentication modes, sharing one client:
 //!
 //! - **API key** — an App Store Connect API key (`.p8`). Requests go to
-//!   `api.appstoreconnect.apple.com` with an ES256 JWT ([`jwt`]). This is the
-//!   mode that can create certificates, devices, identifiers and profiles.
+//!   `api.appstoreconnect.apple.com` with an ES256 JWT ([`jwt`]).
 //! - **Xcode session** — the token Grand Slam issues for
-//!   `com.apple.gs.xcode.auth` after `xtool auth login`. Requests go to the
-//!   legacy `developerservices2.apple.com` service with the session headers,
-//!   which is what Xcode itself does. Read-only in practice.
+//!   `com.apple.gs.xcode.auth` after `xtool auth login`. The same resource
+//!   paths are served by the legacy `developerservices2.apple.com` endpoint
+//!   over the protocol Xcode's own tooling uses (see [`asc`]): reads and
+//!   writes tunnelled through `POST`, the team id carried in every request.
 //!
 //! [`LegacyClient`] is the pre-App-Store-Connect action API (`listTeams`,
-//! `viewDeveloper`), used to enumerate teams for a session.
+//! `viewDeveloper`, the app-group actions), used for teams, free-team status
+//! and the app-group entities the public API has no route for.
 
 pub mod asc;
 pub mod jwt;
@@ -21,7 +22,7 @@ pub use asc::{
     AscBundleId, AscCapability, AscCertificate, AscClient, AscDevice, AscProfile, CapabilitySetting,
 };
 pub use jwt::JwtSigner;
-pub use legacy::{LegacyClient, Team};
+pub use legacy::{AppGroup, LegacyClient, Team};
 
 use std::path::PathBuf;
 
