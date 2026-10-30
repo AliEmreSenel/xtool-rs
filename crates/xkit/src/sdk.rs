@@ -1354,41 +1354,39 @@ impl Drop for TemporaryBundle {
     }
 }
 
-fn swiftc_binary() -> Result<PathBuf> {
-    if let Some(swiftc) = crate::toolchain::which("swiftc") {
-        return Ok(swiftc);
-    }
-    let swift = crate::toolchain::swift_binary()?;
-    swift
-        .parent()
-        .map(|dir| dir.join("swiftc"))
-        .filter(|cand| cand.is_file())
-        .ok_or_else(|| Error::msg("cannot find `swiftc` next to the `swift` driver"))
-}
-
+/// The compiler's own headers, which the SDK deliberately does not carry.
+///
+/// Swift's importer reads them from the toolchain inside the bundle, at
+/// `<swift resources>/clang/include`, so that is where they go - and they
+/// belong to the clang that will compile, which `clang -print-resource-dir`
+/// names, because Swift ships no clang of its own here. Without them the
+/// importer resolves `<stddef.h>`, `<stdint.h>` and `<float.h>` to the SDK's
+/// copies, which Apple's SDK maps to a module gated on a feature only Apple's
+/// clang defines, so no module - and no bridging header - builds at all.
 fn add_host_clang_resource_dir(sdk: &Path) -> Result<()> {
-    #[derive(Deserialize)]
-    struct SwiftTargetInfo {
-        paths: Paths,
-    }
-    #[derive(Deserialize)]
-    struct Paths {
-        #[serde(rename = "runtimeResourcePath")]
-        runtime_resource_path: String,
-    }
-
-    let output = Command::new(swiftc_binary()?)
-        .arg("-print-target-info")
-        .output()?;
-    if !output.status.success() {
-        return Err(Error::msg("`swiftc -print-target-info` failed"));
-    }
-    let info: SwiftTargetInfo = serde_json::from_slice(&output.stdout)?;
-    let host_include = Path::new(&info.paths.runtime_resource_path).join("clang/include");
     copy_item(
-        &host_include,
+        &clang_resource_include()?,
         &sdk.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/include"),
     )
+}
+
+/// The include directory of the clang that will run the compile.
+fn clang_resource_include() -> Result<PathBuf> {
+    let clang = crate::toolchain::which("clang").ok_or_else(|| Error::msg("cannot find `clang`"))?;
+    let output = Command::new(&clang).arg("-print-resource-dir").output()?;
+    if !output.status.success() {
+        return Err(Error::msg("`clang -print-resource-dir` failed"));
+    }
+    let resource = String::from_utf8_lossy(&output.stdout);
+    let include = Path::new(resource.trim_end()).join("include");
+    if include.is_dir() {
+        Ok(include)
+    } else {
+        Err(Error::msg(format!(
+            "`clang -print-resource-dir` names no headers at '{}'",
+            include.display()
+        )))
+    }
 }
 
 #[cfg(test)]
