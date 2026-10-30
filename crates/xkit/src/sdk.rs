@@ -1491,13 +1491,14 @@ mod tests {
     /// Run the trampoline against a linker that prints its arguments, and
     /// return them with the fixture SDK's path written as `@sdk`.
     fn link(args: &[&str]) -> String {
+        // One directory per call, numbered: the tests run together in one
+        // process, and a clock with coarse ticks can name two fixtures the
+        // same - one test's cleanup then deletes the SDK the other is reading.
+        static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "xtool-trampoline-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let bin = dir.join("bin");
         std::fs::create_dir_all(bin.join("orig")).unwrap();
