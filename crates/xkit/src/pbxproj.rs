@@ -15,9 +15,8 @@
 //! one above it and `$(VAR)` expanding against the result.
 //!
 //! Not modelled: `PBXFileSystemSynchronizedRootGroup` (Xcode 16 folder
-//! references), conditional setting assignments (`KEY[sdk=…]`), and target
-//! dependency product proxies. A project that uses them builds from what the
-//! model does see, never from a guess.
+//! references) and conditional setting assignments (`KEY[sdk=…]`). A project
+//! that uses them builds from what the model does see, never from a guess.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -269,13 +268,71 @@ impl Project {
         base
     }
 
-    fn locator<'p>(&'p self, sdk_root: Option<&'p Path>) -> Locator<'p> {
+    fn locator<'p>(
+        &'p self,
+        sdk_root: Option<&'p Path>,
+        built_products: Option<&'p Path>,
+    ) -> Locator<'p> {
         Locator {
             project: self,
             sdk_root,
-            built_products: None,
+            built_products,
         }
     }
+
+    /// One target by its object id.
+    pub fn target_by_id(&self, id: &str) -> Option<Target<'_>> {
+        let dict = self.object(id)?;
+        matches!(
+            dict.str("isa").unwrap_or_default(),
+            "PBXNativeTarget" | "PBXLegacyTarget" | "PBXAggregateTarget"
+        )
+        .then(|| Target {
+            id: id.to_owned(),
+            dict,
+            project: self,
+        })
+    }
+
+    /// What a `PBXTargetDependency` points at. A container portal naming the
+    /// project itself refers to a target here; one naming a nested
+    /// `.xcodeproj` refers to a target of that project.
+    fn dependency_of(&self, dependency: &Dictionary) -> Option<Dependency> {
+        let proxy = dependency
+            .str("targetProxy")
+            .and_then(|id| self.object(id))?;
+        let portal_id = proxy.str("containerPortal")?;
+        let portal = self.object(portal_id)?;
+        if portal.str("isa") != Some("PBXFileReference") {
+            return dependency
+                .str("target")
+                .map(|id| Dependency::Target(id.to_owned()));
+        }
+        let file = FileReference {
+            id: portal_id.to_owned(),
+            dict: portal,
+            project: self,
+        };
+        let project = file.resolve(&self.locator(None, None))?;
+        let target = dependency
+            .str("name")
+            .or_else(|| proxy.str("remoteInfo"))
+            .unwrap_or_default();
+        Some(Dependency::Project {
+            project,
+            target: target.to_owned(),
+        })
+    }
+}
+
+/// A target dependency: a target of the same project, or a target of a nested
+/// `.xcodeproj` the project references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dependency {
+    /// Another target of this project, by object id.
+    Target(String),
+    /// A target of a sub-project: the `.xcodeproj` on disk and the target name.
+    Project { project: PathBuf, target: String },
 }
 
 fn is_group(isa: &str) -> bool {
@@ -428,21 +485,83 @@ impl<'a> Target<'a> {
         )
     }
 
-    /// The names of the targets this one depends on.
-    pub fn dependencies(&self) -> Vec<String> {
+    /// What this target depends on: targets of the same project and targets of
+    /// nested `.xcodeproj` files.
+    pub fn dependencies(&self) -> Vec<Dependency> {
         self.dict
             .array("dependencies")
             .unwrap_or_default()
             .iter()
             .filter_map(|id| id.as_string())
             .filter_map(|id| self.project.object(id))
-            .filter_map(|dependency| {
-                dependency.str("targetName").map(str::to_owned).or_else(|| {
-                    let id = dependency.str("target")?;
-                    self.project.object(id)?.str("name").map(str::to_owned)
-                })
+            .filter_map(|dependency| self.project.dependency_of(dependency))
+            .collect()
+    }
+
+    /// The names of the targets this one depends on.
+    pub fn dependency_names(&self) -> Vec<String> {
+        self.dependencies()
+            .into_iter()
+            .filter_map(|dependency| match dependency {
+                Dependency::Target(id) => {
+                    self.project.target_by_id(&id).map(|t| t.name().to_owned())
+                }
+                Dependency::Project { target, .. } => Some(target),
             })
             .collect()
+    }
+
+    /// What this target builds, and how.
+    pub fn kind(&self) -> TargetKind {
+        use TargetKind::*;
+        match self.dict.str("isa").unwrap_or_default() {
+            "PBXLegacyTarget" => return Legacy,
+            "PBXAggregateTarget" => return Aggregate,
+            _ => {}
+        }
+        match self.product_type() {
+            APP_PRODUCT_TYPE => App,
+            "com.apple.product-type.app-extension" => AppExtension,
+            "com.apple.product-type.library.static" => StaticLibrary,
+            "com.apple.product-type.tool" => CommandTool,
+            "com.apple.product-type.bundle.unit-test"
+            | "com.apple.product-type.bundle.ui-testing" => Tests,
+            // Frameworks and the remaining Apple products are not built here.
+            _ => Other,
+        }
+    }
+
+    /// The external tool a legacy target builds with.
+    pub fn build_tool(&self, settings: &Settings) -> Option<BuildTool> {
+        let program = settings.expand(self.dict.str("buildToolPath")?, 0);
+        let program = match Path::new(&program) {
+            path if path.is_absolute() => path.to_path_buf(),
+            path => settings.src_root().join(path),
+        };
+        let work = settings.expand(
+            self.dict.str("buildWorkingDirectory").unwrap_or_default(),
+            0,
+        );
+        let working_directory = if work.is_empty() {
+            settings.src_root().to_path_buf()
+        } else {
+            let work = Path::new(&work);
+            match work.is_absolute() {
+                true => work.to_path_buf(),
+                false => settings.src_root().join(work),
+            }
+        };
+        Some(BuildTool {
+            program: normalize(&program),
+            arguments: settings
+                .expand(self.dict.str("buildArgumentsString").unwrap_or_default(), 0)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            working_directory: normalize(&working_directory),
+            pass_settings_in_environment: self.dict.int("passBuildSettingsInEnvironment")
+                == Some(1),
+        })
     }
 
     /// The merged build settings for one configuration, with `$(VAR)`
@@ -452,6 +571,18 @@ impl<'a> Target<'a> {
         &self,
         configuration: Option<&str>,
         sdk_root: Option<&Path>,
+    ) -> Result<Settings> {
+        self.settings_with(configuration, sdk_root, None)
+    }
+
+    /// The merged settings, with `built_products` answering
+    /// `$(BUILT_PRODUCTS_DIR)`/`$(CONFIGURATION_BUILD_DIR)`, so that a
+    /// reference to the product of another target resolves.
+    pub fn settings_with(
+        &self,
+        configuration: Option<&str>,
+        sdk_root: Option<&Path>,
+        built_products: Option<&Path>,
     ) -> Result<Settings> {
         let objects = &self.project.objects;
         let project_list =
@@ -483,19 +614,22 @@ impl<'a> Target<'a> {
             .or(name)
             .unwrap_or("Debug")
             .to_owned();
-        let vars = builtin_vars(self, &map, &configuration, sdk_root);
+        let vars = builtin_vars(self, &map, &configuration, sdk_root, built_products);
         Ok(Settings {
             map,
             vars,
             src_root: self.project.src_root.clone(),
             sdk_root: sdk_root.map(PathBuf::from),
+            built_products: built_products.map(PathBuf::from),
             configuration,
         })
     }
 
     /// The source files of the sources phase, resolved and classified.
     pub fn sources(&self, settings: &Settings) -> Vec<Source> {
-        let locator = self.project.locator(settings.sdk_root());
+        let locator = self
+            .project
+            .locator(settings.sdk_root(), settings.built_products());
         self.files(PhaseKind::Sources, &locator)
             .into_iter()
             .filter(|(file, _)| file.file_type().is_compilable())
@@ -510,7 +644,9 @@ impl<'a> Target<'a> {
 
     /// What the frameworks phase links: system frameworks and code on disk.
     pub fn links(&self, settings: &Settings) -> Vec<Link> {
-        let locator = self.project.locator(settings.sdk_root());
+        let locator = self
+            .project
+            .locator(settings.sdk_root(), settings.built_products());
         self.files(PhaseKind::Frameworks, &locator)
             .into_iter()
             .filter_map(|(file, build_file)| {
@@ -541,7 +677,9 @@ impl<'a> Target<'a> {
 
     /// The resource files of the resources phase.
     pub fn resources(&self, settings: &Settings) -> Vec<Resource> {
-        let locator = self.project.locator(settings.sdk_root());
+        let locator = self
+            .project
+            .locator(settings.sdk_root(), settings.built_products());
         self.files(PhaseKind::Resources, &locator)
             .into_iter()
             .filter_map(|(file, _)| {
@@ -593,6 +731,34 @@ impl<'a> Target<'a> {
             })
             .collect()
     }
+}
+
+/// What a build has to do for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// `.app`: compile, link, assemble the bundle.
+    App,
+    /// `.appex`: the same, inside the host app's `PlugIns`.
+    AppExtension,
+    /// `.a`: compile, then archive.
+    StaticLibrary,
+    CommandTool,
+    Tests,
+    /// `PBXLegacyTarget`: build by running an external tool.
+    Legacy,
+    /// `PBXAggregateTarget`: build by running its script phases.
+    Aggregate,
+    /// A product kind xtool does not build.
+    Other,
+}
+
+/// The external tool a `PBXLegacyTarget` builds with, as the project spells it.
+pub struct BuildTool {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub working_directory: PathBuf,
+    /// `passBuildSettingsInEnvironment`: the settings table is the environment.
+    pub pass_settings_in_environment: bool,
 }
 
 /// Where the target's configuration gets its xcconfig from.
@@ -703,6 +869,7 @@ fn builtin_vars(
     map: &Dictionary,
     configuration: &str,
     sdk_root: Option<&Path>,
+    built_products: Option<&Path>,
 ) -> BTreeMap<String, String> {
     let project = target.project;
     let mut vars = BTreeMap::new();
@@ -717,6 +884,35 @@ fn builtin_vars(
     // is the SDK directory, which is what a build needs.
     if let Some(sdk) = sdk_root {
         vars.insert("SDKROOT".to_owned(), path_string(sdk));
+        vars.insert(
+            "SDK_DIR".to_owned(),
+            path_string(sdk.parent().unwrap_or(sdk)),
+        );
+        // `iPhoneOS27.1.sdk` is the platform name plus the SDK version, which
+        // is what `PLATFORM_NAME` and `SDK_NAME` carry.
+        let stem = sdk
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .trim_end_matches(".sdk")
+            .to_owned();
+        let letters: String = stem.chars().take_while(char::is_ascii_alphabetic).collect();
+        let platform = letters.to_lowercase();
+        let version = stem[letters.len()..].to_owned();
+        vars.insert("PLATFORM_NAME".to_owned(), platform.clone());
+        vars.insert("SDK_NAME".to_owned(), format!("{platform}{version}"));
+        vars.insert("SDK_VERSION".to_owned(), version);
+    }
+    // One directory holds the products of a build; Xcode spells it three ways
+    // and scripts use whichever they were written against.
+    if let Some(products) = built_products {
+        for key in [
+            "BUILT_PRODUCTS_DIR",
+            "CONFIGURATION_BUILD_DIR",
+            "TARGET_BUILD_DIR",
+        ] {
+            vars.insert(key.to_owned(), path_string(products));
+        }
     }
     for (key, value) in [
         ("PRODUCT_NAME", target.product_name()),
@@ -742,6 +938,7 @@ pub struct Settings {
     vars: BTreeMap<String, String>,
     src_root: PathBuf,
     sdk_root: Option<PathBuf>,
+    built_products: Option<PathBuf>,
     configuration: String,
 }
 
@@ -756,6 +953,27 @@ impl Settings {
 
     pub fn sdk_root(&self) -> Option<&Path> {
         self.sdk_root.as_deref()
+    }
+
+    /// `BUILT_PRODUCTS_DIR`: where the products of the build are written.
+    pub fn built_products(&self) -> Option<&Path> {
+        self.built_products.as_deref()
+    }
+
+    /// Every setting, expanded, as a build environment.
+    /// `passBuildSettingsInEnvironment` hands the whole table to a legacy
+    /// target's tool, and the built-in variables overwrite settings of the
+    /// same name the way they do in a build: `SDKROOT` in the environment is
+    /// the SDK directory, not the SDK name.
+    pub fn environment(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        for (key, value) in &self.map {
+            env.insert(key.clone(), self.expand(&words(value).join(" "), 0));
+        }
+        for (key, value) in &self.vars {
+            env.insert(key.clone(), value.clone());
+        }
+        env
     }
 
     /// The raw merged value of one setting.
@@ -804,10 +1022,12 @@ impl Settings {
     }
 
     fn var(&self, name: &str) -> Option<String> {
+        // An array setting expands to its words joined, the way
+        // `$(NINJA_TARGETS)` reaches a legacy target's argument line.
         self.vars
             .get(name)
             .cloned()
-            .or_else(|| self.map.str(name).map(str::to_owned))
+            .or_else(|| self.map.get(name).map(|value| words(value).join(" ")))
     }
 
     /// Expand `$(VAR)` references, nested included, with a depth cap:
@@ -1204,6 +1424,7 @@ pub enum FileType {
     ObjC,
     ObjCxx,
     Metal,
+    Assembly,
     Header,
     Framework,
     StaticLibrary,
@@ -1227,6 +1448,7 @@ impl FileType {
             Some("sourcecode.c.objc") => return ObjC,
             Some("sourcecode.cpp.objcpp") => return ObjCxx,
             Some("sourcecode.metal") => return Metal,
+            Some("sourcecode.asm") => return Assembly,
             Some("sourcecode.c.h" | "sourcecode.cpp.h") => return Header,
             Some("wrapper.framework") => return Framework,
             Some("archive.ar") => return StaticLibrary,
@@ -1252,10 +1474,11 @@ impl FileType {
             "m" => ObjC,
             "mm" => ObjCxx,
             "metal" => Metal,
+            "S" | "s" => Assembly,
             "h" | "hpp" | "hh" | "hxx" => Header,
             "framework" => Framework,
             "a" => StaticLibrary,
-            "dylib" => Dylib,
+            "dylib" | "tbd" => Dylib,
             "xcframework" => XcFramework,
             "xcassets" => AssetCatalog,
             "plist" | "xcprivacy" => Plist,
@@ -1275,6 +1498,7 @@ impl FileType {
                 | FileType::ObjC
                 | FileType::ObjCxx
                 | FileType::Metal
+                | FileType::Assembly
         )
     }
 }
@@ -1316,9 +1540,9 @@ pub struct Script {
 /// Parse an `.xcconfig` file into build settings.
 ///
 /// Settings are read in file order, `#include`/`#import` lines pull another
-/// file in at that point (so later assignments win), `//` lines are comments,
-/// a trailing `\` continues a value on the next line, and conditional
-/// assignments (`KEY[sdk=iphoneos*] = …`) are ignored.
+/// file in at that point (so later assignments win), `//` opens a comment to
+/// the end of the line, a trailing `\` continues a value on the next line, and
+/// conditional assignments (`KEY[sdk=iphoneos*] = …`) are ignored.
 pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathBuf>) -> Result<()> {
     let path = path
         .canonicalize()
@@ -1340,8 +1564,14 @@ pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathB
         logical.push_str(line);
 
         let joined = std::mem::take(&mut logical);
-        let line = joined.trim();
-        if line.is_empty() || line.starts_with("//") {
+        let joined = joined.trim();
+        // `//` opens a comment anywhere on the line, not only at its start:
+        // `ENABLE_BITCODE = NO // no idea why` sets the value to `NO`.
+        let line = match joined.find("//") {
+            Some(at) => joined[..at].trim_end(),
+            None => joined,
+        };
+        if line.is_empty() {
             continue;
         }
         if let Some(rest) = line
@@ -1398,6 +1628,181 @@ mod tests {
     use super::*;
     use crate::plistx::dict_of;
 
+    /// A project in the shape one app uses: a legacy Ninja target, an aggregate,
+    /// and an app whose dependency is a target of a nested project.
+    const SUBPROJECT: &str = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 50;
+	objects = {
+		AA01 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {};
+			buildConfigurationList = AA10;
+			compatibilityVersion = "Xcode 9.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en);
+			mainGroup = AA20;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA02, AA03, AA04);
+		};
+		AA02 = {
+			isa = PBXLegacyTarget;
+			buildArgumentsString = "$(NINJA_TARGETS)";
+			buildPhases = ();
+			buildToolPath = "$(SRCROOT)/app/xcode-ninja.sh";
+			buildWorkingDirectory = "$(MESON_BUILD_DIR)";
+			dependencies = ();
+			name = Ninja;
+			passBuildSettingsInEnvironment = 1;
+			productName = Ninja;
+		};
+		AA03 = {
+			isa = PBXAggregateTarget;
+			buildPhases = ();
+			dependencies = ();
+			name = "iSH pre";
+			productName = "iSH pre";
+		};
+		AA04 = {
+			isa = PBXNativeTarget;
+			buildPhases = ();
+			dependencies = (AA05, AA07);
+			name = iSH;
+			productName = iSH;
+			productType = "com.apple.product-type.application";
+		};
+		AA05 = {
+			isa = PBXTargetDependency;
+			name = libarchive;
+			targetProxy = AA06;
+		};
+		AA06 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA09 /* libarchive.xcodeproj */;
+			proxyType = 1;
+			remoteGlobalIDString = BB01;
+			remoteInfo = libarchive;
+		};
+		AA07 = {
+			isa = PBXTargetDependency;
+			target = AA03 /* iSH pre */;
+			targetProxy = AA08;
+		};
+		AA08 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA01 /* Project object */;
+			proxyType = 1;
+			remoteInfo = "iSH pre";
+		};
+		AA09 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "wrapper.pb-project";
+			name = libarchive.xcodeproj;
+			path = deps/libarchive.xcodeproj;
+			sourceTree = SOURCE_ROOT;
+		};
+		AA10 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AA11);
+			defaultConfigurationName = Release;
+		};
+		AA11 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				MESON_BUILD_DIR = "$(CONFIGURATION_BUILD_DIR)/meson";
+				NINJA_TARGETS = ("libish.a", libfakefs.a, libish_emu.a);
+			};
+			name = Release;
+		};
+		AA20 = {isa = PBXGroup; children = (); sourceTree = "<group>"; };
+	};
+	rootObject = AA01;
+}
+"#;
+
+    #[test]
+    fn legacy_targets_run_their_tool_in_their_directory() {
+        let project = Project::parse(SUBPROJECT, Path::new("/p/T.xcodeproj/project.pbxproj"))
+            .expect("parses");
+        let ninja = project.target("Ninja").expect("Ninja");
+        assert_eq!(ninja.kind(), TargetKind::Legacy);
+        assert_eq!(
+            project.target("iSH pre").expect("aggregate").kind(),
+            TargetKind::Aggregate
+        );
+        assert_eq!(project.target("iSH").expect("iSH").kind(), TargetKind::App);
+
+        let settings = ninja
+            .settings_with(
+                Some("Release"),
+                None,
+                Some(Path::new("/out/Release-iphoneos")),
+            )
+            .expect("settings");
+        let tool = ninja.build_tool(&settings).expect("tool");
+        assert_eq!(tool.program, Path::new("/p/app/xcode-ninja.sh"));
+        assert_eq!(tool.arguments, ["libish.a", "libfakefs.a", "libish_emu.a"]);
+        assert_eq!(
+            tool.working_directory,
+            Path::new("/out/Release-iphoneos/meson"),
+            "buildWorkingDirectory expands through the settings"
+        );
+        assert!(tool.pass_settings_in_environment);
+
+        let env = settings.environment();
+        assert_eq!(env["SRCROOT"], "/p");
+        assert_eq!(env["MESON_BUILD_DIR"], "/out/Release-iphoneos/meson");
+        assert_eq!(env["TARGET_NAME"], "Ninja");
+    }
+
+    #[test]
+    fn dependencies_name_targets_and_nested_projects() {
+        let project = Project::parse(SUBPROJECT, Path::new("/p/T.xcodeproj/project.pbxproj"))
+            .expect("parses");
+        let app = project.target("iSH").expect("iSH");
+        assert_eq!(
+            app.dependencies(),
+            [
+                Dependency::Project {
+                    project: PathBuf::from("/p/deps/libarchive.xcodeproj"),
+                    target: "libarchive".to_owned(),
+                },
+                Dependency::Target("AA03".to_owned()),
+            ]
+        );
+        assert_eq!(app.dependency_names(), ["libarchive", "iSH pre"]);
+    }
+
+    #[test]
+    fn assembly_compiles_and_tbd_files_link() {
+        assert!(FileType::from_pbx(Some("sourcecode.asm"), "x.s").is_compilable());
+        assert!(FileType::from_pbx(None, "setjmp.S").is_compilable());
+        assert_eq!(FileType::from_pbx(None, "libresolv.tbd"), FileType::Dylib);
+    }
+
+    #[test]
+    fn xcconfig_comments_end_the_line() {
+        let dir = std::env::temp_dir().join(format!("xtool-xcconfig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("a.xcconfig");
+        std::fs::write(
+            &file,
+            "ENABLE_BITCODE = NO // no idea why\n#include \"b.xcconfig\" // from here\nOTHER_CFLAGS = -DA\n",
+        )
+        .expect("write");
+        std::fs::write(dir.join("b.xcconfig"), "SDKROOT = iphoneos // sdk\n").expect("write");
+        let mut out = Dictionary::new();
+        parse_xcconfig(&file, &mut out, &mut Vec::new()).expect("parses");
+        assert_eq!(out.str("ENABLE_BITCODE"), Some("NO"));
+        assert_eq!(out.str("OTHER_CFLAGS"), Some("-DA"));
+        assert_eq!(out.str("SDKROOT"), Some("iphoneos"), "included through");
+        std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
     #[test]
     fn words_split_setting_lists() {
         assert_eq!(shell_words("a b\tc"), ["a", "b", "c"]);
@@ -1437,6 +1842,7 @@ mod tests {
             ]),
             src_root: PathBuf::from("/proj/ios"),
             sdk_root: Some(PathBuf::from("/sdk/iPhoneOS.sdk")),
+            built_products: None,
             configuration: "Debug".to_owned(),
         }
     }
