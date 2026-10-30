@@ -12,7 +12,8 @@
 //! [`Target::settings`] merges the settings layers the way Xcode's build
 //! system does: project settings, then the configuration's xcconfig, then the
 //! target's own settings, with `$(inherited)` pulling a layer's value into the
-//! one above it and `$(VAR)` expanding against the result.
+//! one above it and `$(VAR)` expanding against the result. A layer that repeats
+//! its own name asks for the same thing `$(inherited)` does, and is merged so.
 //!
 //! Not modelled: `PBXFileSystemSynchronizedRootGroup` (Xcode 16 folder
 //! references) and conditional setting assignments (`KEY[sdk=…]`). A project
@@ -889,18 +890,27 @@ fn base_configuration(config: Option<&Dictionary>, project: &Project) -> Option<
     }
 }
 
-/// Merge setting layers, lowest first. `$(inherited)` in a layer takes the
-/// value the layers below merged to.
+/// Merge setting layers, lowest first. A layer inherits from the layers below
+/// in two spellings: `$(inherited)`, and the setting's own name. One app
+/// config reads `PRODUCT_BUNDLE_IDENTIFIER = $(PRODUCT_BUNDLE_IDENTIFIER)` and
+/// its file provider `"$(PRODUCT_BUNDLE_IDENTIFIER).FileProvider"`; both ask
+/// for what the layers below merged to - `com.example.Shell`, suffixed where a suffix
+/// is written - and no layer of its own answers a reference to itself.
 fn merge_layers<'a>(layers: impl IntoIterator<Item = &'a Dictionary>) -> Dictionary {
     let mut out = Dictionary::new();
     for layer in layers {
         for (key, value) in layer {
-            let merged = if has_inherited(value) {
+            let reference = format!("$({key})");
+            let merged = if has_inherited(value) || has_reference(value, &reference) {
                 let inherited = out.get(key).map(words).unwrap_or_default();
                 let mut merged = Vec::new();
                 for word in words(value) {
                     if word == "$(inherited)" {
                         merged.extend(inherited.iter().cloned());
+                    } else if word.contains(&reference) {
+                        // Replacing inside the word is what keeps the suffix
+                        // the project wrote beside the reference.
+                        merged.extend(shell_words(&word.replace(&reference, &inherited.join(" "))));
                     } else {
                         merged.push(word);
                     }
@@ -913,6 +923,14 @@ fn merge_layers<'a>(layers: impl IntoIterator<Item = &'a Dictionary>) -> Diction
         }
     }
     out
+}
+
+fn has_reference(value: &Value, reference: &str) -> bool {
+    match value {
+        Value::String(s) => s.contains(reference),
+        Value::Array(items) => items.iter().any(|item| has_reference(item, reference)),
+        _ => false,
+    }
 }
 
 fn has_inherited(value: &Value) -> bool {
@@ -2191,6 +2209,45 @@ mod tests {
             ["/sdk/include", "/mine"]
         );
         assert_eq!(merged.str("ONLY_TARGET"), Some("YES"));
+    }
+
+    #[test]
+    fn a_setting_referring_to_itself_takes_the_layer_below() {
+        // One app enters its identifiers this way: the app's own config repeats the
+        // name to inherit the project's, and an extension writes its suffix
+        // beside the reference - `com.example.Shell`, and `com.example.Shell.FileProvider`.
+        let project = dict_of(|d| {
+            d.insert(
+                "PRODUCT_BUNDLE_IDENTIFIER".to_owned(),
+                Value::from("$(ROOT_BUNDLE_IDENTIFIER)"),
+            );
+            d.insert(
+                "ROOT_BUNDLE_IDENTIFIER".to_owned(),
+                Value::from("app.ish.iSH"),
+            );
+        });
+        let app = dict_of(|d| {
+            d.insert(
+                "PRODUCT_BUNDLE_IDENTIFIER".to_owned(),
+                Value::from("$(PRODUCT_BUNDLE_IDENTIFIER)"),
+            );
+        });
+        let provider = dict_of(|d| {
+            d.insert(
+                "PRODUCT_BUNDLE_IDENTIFIER".to_owned(),
+                Value::from("$(PRODUCT_BUNDLE_IDENTIFIER).FileProvider"),
+            );
+        });
+        assert_eq!(
+            settings(merge_layers([&project, &app])).bundle_id(),
+            Some("app.ish.iSH".to_owned()),
+            "a layer that repeats its own name inherits the layer below"
+        );
+        assert_eq!(
+            settings(merge_layers([&project, &provider])).bundle_id(),
+            Some("app.ish.iSH.FileProvider".to_owned()),
+            "the suffix written beside the reference survives"
+        );
     }
 
     fn settings(map: Dictionary) -> Settings {
