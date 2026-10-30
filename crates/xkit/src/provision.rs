@@ -9,9 +9,9 @@
 use std::ops::Range;
 use std::path::Path;
 
-use plist::Value;
+use plist::{Dictionary, Value};
 
-use crate::ds::{AscCertificate, AscClient};
+use crate::ds::{AscCertificate, AscClient, CapabilitySetting};
 use crate::model::{Certificate, Keypair, Mobileprovision};
 use crate::sign::{self, Identity};
 use crate::{Error, Result};
@@ -19,6 +19,9 @@ use crate::{Error, Result};
 pub const ID_PREFIX: &str = "XTL-";
 pub const GROUP_PREFIX: &str = "group.";
 pub const NAME_PREFIX: &str = "XTool ";
+
+/// The entitlement that asks for the app-groups capability.
+const APP_GROUPS: &str = "com.apple.security.application-groups";
 
 /// The part of a bundle id that survives a rewrite. An id that already carries
 /// the prefix loses its first component, so provisioning an already provisioned
@@ -54,6 +57,184 @@ pub fn app_name(from_sanitized: &str) -> String {
 
 pub fn group_name(from_sanitized: &str) -> String {
     format!("{NAME_PREFIX}group {}", safeify(from_sanitized))
+}
+
+// ---------- capabilities ----------
+
+/// What an entitlement asks the portal to enable on the App ID.
+pub struct Capability {
+    pub capability_type: &'static str,
+    /// A personal (free) team is allowed to enable this.
+    pub is_free: bool,
+    pub settings: Vec<CapabilitySetting>,
+}
+
+/// One capability setting and the option chosen for it.
+fn setting(key: &str, option: &str) -> CapabilitySetting {
+    CapabilitySetting {
+        key: key.to_owned(),
+        options: vec![option.to_owned()],
+    }
+}
+
+/// The capability an entitlement key asks for.
+///
+/// The keys are exactly the entitlements upstream's decoder recognises
+/// (`EntitlementContainer.supportedTypes`, with its commented-out entries left
+/// out), so an entitlement upstream never reads — associated domains, network
+/// extensions, data protection — registers no capability here either. Entitlements
+/// that are absent from this table carry no capability and survive every filter:
+/// `application-identifier`, `get-task-allow`, and the rest.
+pub fn capability_for(key: &str) -> Option<Capability> {
+    let free = |capability_type: &'static str| {
+        Some(Capability {
+            capability_type,
+            is_free: true,
+            settings: Vec::new(),
+        })
+    };
+    let paid = |capability_type: &'static str| {
+        Some(Capability {
+            capability_type,
+            is_free: false,
+            settings: Vec::new(),
+        })
+    };
+    match key {
+        APP_GROUPS => free("APP_GROUPS"),
+        "com.apple.developer.healthkit" => free("HEALTHKIT"),
+        "com.apple.developer.homekit" => free("HOMEKIT"),
+        "inter-app-audio" => free("INTER_APP_AUDIO"),
+        "com.apple.external-accessory.wireless-configuration" => {
+            free("WIRELESS_ACCESSORY_CONFIGURATION")
+        }
+        "aps-environment" => paid("PUSH_NOTIFICATIONS"),
+        "com.apple.developer.networking.multipath" => paid("MULTIPATH"),
+        "com.apple.networking.vpn.configuration" => paid("PERSONAL_VPN"),
+        "com.apple.developer.siri" => paid("SIRIKIT"),
+        "com.apple.developer.wifi-aware" => paid("WIFI_AWARE"),
+        "com.apple.developer.applesignin" => Some(Capability {
+            capability_type: "APPLE_ID_AUTH",
+            is_free: false,
+            // A primary App ID: the app is its own Sign in with Apple group.
+            settings: vec![setting("APPLE_ID_AUTH_APP_CONSENT", "PRIMARY_APP_CONSENT")],
+        }),
+        _ => None,
+    }
+}
+
+/// The capabilities an entitlements dictionary asks for, one entry per capability
+/// type: the last entitlement for a type wins, as upstream's dictionary build
+/// does.
+pub fn wanted_capabilities(ents: &Dictionary) -> Vec<(&'static str, Vec<CapabilitySetting>)> {
+    let mut wanted: Vec<(&'static str, Vec<CapabilitySetting>)> = Vec::new();
+    for (key, _) in ents {
+        if let Some(capability) = capability_for(key) {
+            match wanted
+                .iter_mut()
+                .find(|(existing, _)| *existing == capability.capability_type)
+            {
+                Some(entry) => entry.1 = capability.settings,
+                None => wanted.push((capability.capability_type, capability.settings)),
+            }
+        }
+    }
+    wanted
+}
+
+/// What to change on an App ID so its capabilities match what was asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CapabilityChange {
+    /// Registered and wanted, but the settings differ, so push the wanted ones.
+    Update {
+        id: String,
+        capability_type: String,
+        settings: Vec<CapabilitySetting>,
+    },
+    /// Registered, not wanted, and the portal allows removing it.
+    Delete { id: String },
+    /// Wanted and not registered.
+    Create {
+        capability_type: String,
+        settings: Vec<CapabilitySetting>,
+    },
+}
+
+/// Plan the changes, mirroring upstream's loop over the App ID's capabilities.
+///
+/// Settings are compared by key and option keys, ignoring the names, descriptions
+/// and flags the portal attaches to every setting. Upstream compares whole
+/// objects, which can never match a wanted setting built from keys alone, so it
+/// PATCHes the same settings on every run; this reaches the same portal state
+/// without the endless writes.
+pub fn plan_capabilities(
+    existing: &[crate::ds::AscCapability],
+    wanted: &[(&'static str, Vec<CapabilitySetting>)],
+) -> Vec<CapabilityChange> {
+    let mut changes = Vec::new();
+    for cap in existing {
+        let Some(index) = wanted
+            .iter()
+            .position(|(capability_type, _)| *capability_type == cap.capability_type)
+        else {
+            // The portal does not allow deleting these.
+            if cap.capability_type != "IN_APP_PURCHASE" {
+                changes.push(CapabilityChange::Delete { id: cap.id.clone() });
+            }
+            continue;
+        };
+        let settings = &wanted[index].1;
+        if settings != &cap.settings {
+            changes.push(CapabilityChange::Update {
+                id: cap.id.clone(),
+                capability_type: cap.capability_type.clone(),
+                settings: settings.clone(),
+            });
+        }
+    }
+    for (capability_type, settings) in wanted {
+        if !existing
+            .iter()
+            .any(|cap| cap.capability_type == *capability_type)
+        {
+            changes.push(CapabilityChange::Create {
+                capability_type: (*capability_type).to_owned(),
+                settings: settings.clone(),
+            });
+        }
+    }
+    changes
+}
+
+/// Drop the capability entitlements a personal team cannot have, the way
+/// upstream does before registering an app: entitlements that name no capability
+/// stay, free capabilities stay, the rest are dropped — and the signature is
+/// written from the filtered set, so the app never asks for what it cannot get.
+/// A personal team gets one app group.
+pub fn filter_free_team(ents: &Dictionary, bundle_id: &str) -> Result<Dictionary> {
+    let kept: Dictionary = ents
+        .iter()
+        .filter(|(key, _)| capability_for(key).is_none_or(|capability| capability.is_free))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let groups = kept
+        .get(APP_GROUPS)
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if groups.len() > 1 {
+        return Err(Error::msg(format!(
+            "App '{bundle_id}' requests multiple app groups: {}, which is not permitted when \
+             using a free team.",
+            groups.join(", ")
+        )));
+    }
+    Ok(kept)
 }
 
 /// One bundle's provisioned state: the id it must sign as, and the profile that
@@ -152,7 +333,7 @@ async fn create_certificate(client: &AscClient, team_id: Option<&str>) -> Result
 }
 
 /// Register the app's App ID, if it is missing, and return its portal id.
-async fn ensure_bundle_id(
+pub(crate) async fn ensure_bundle_id(
     client: &AscClient,
     bundle_id: &str,
     identity_id: &str,
@@ -173,17 +354,70 @@ async fn ensure_bundle_id(
         .id)
 }
 
-/// Give one bundle an App ID and a development profile. The profile covers every
-/// registered device and the certificate just secured, which is what lets one
-/// build run on any device the team knows.
-pub async fn ensure_profile(
+/// Make the App ID's capabilities match what the entitlements ask for: enable
+/// what is missing, fix what has drifted, and drop what is no longer wanted.
+async fn ensure_capabilities(
+    client: &AscClient,
+    app_id_id: &str,
+    entitlements: &Dictionary,
+) -> Result<()> {
+    let wanted = wanted_capabilities(entitlements);
+    let existing = client.capabilities(app_id_id).await?;
+    for change in plan_capabilities(&existing, &wanted) {
+        match change {
+            CapabilityChange::Update {
+                id,
+                capability_type,
+                settings,
+            } => {
+                client
+                    .update_capability(&id, &capability_type, &settings)
+                    .await?
+            }
+            CapabilityChange::Delete { id } => client.delete_capability(&id).await?,
+            CapabilityChange::Create {
+                capability_type,
+                settings,
+            } => {
+                client
+                    .create_capability(app_id_id, &capability_type, &settings)
+                    .await?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give one bundle an App ID, the capabilities its entitlements ask for, and a
+/// development profile. The profile covers every registered device and the
+/// certificate just secured, which is what lets one build run on any device the
+/// team knows.
+async fn ensure_profile(
     client: &AscClient,
     identity: &Identity,
     bundle_id: &str,
     identity_id: &str,
+    entitlements: &Dictionary,
 ) -> Result<Provisioned> {
     let app_id_id = ensure_bundle_id(client, bundle_id, identity_id).await?;
+    ensure_capabilities(client, &app_id_id, entitlements).await?;
+    create_profile(
+        client,
+        identity,
+        &app_id_id,
+        &identifier(&sanitize(bundle_id), identity_id),
+    )
+    .await
+}
 
+/// Create the development profile for an App ID, replacing the single profile an
+/// earlier run left behind.
+async fn create_profile(
+    client: &AscClient,
+    identity: &Identity,
+    app_id_id: &str,
+    bundle_id: &str,
+) -> Result<Provisioned> {
     // An App ID holding exactly one profile from an earlier run gets it replaced:
     // that profile may not name the current certificate. Several profiles belong
     // to the user, so they are left alone.
@@ -191,7 +425,7 @@ pub async fn ensure_profile(
         .profiles()
         .await?
         .into_iter()
-        .filter(|profile| profile.bundle_id.as_deref() == Some(app_id_id.as_str()))
+        .filter(|profile| profile.bundle_id.as_deref() == Some(app_id_id))
         .map(|profile| profile.id)
         .collect();
     if existing.len() == 1 {
@@ -216,7 +450,7 @@ pub async fn ensure_profile(
     let created = client
         .create_profile(
             &format!("XTL profile {app_id_id}"),
-            &app_id_id,
+            app_id_id,
             &certificate_ids,
             &device_ids,
         )
@@ -225,14 +459,15 @@ pub async fn ensure_profile(
         .der
         .ok_or_else(|| Error::msg("Apple returned a profile with no content"))?;
     Ok(Provisioned {
-        bundle_id: identifier(&sanitize(bundle_id), identity_id),
+        bundle_id: bundle_id.to_owned(),
         profile: Mobileprovision::from_der(&der)?,
     })
 }
 
 /// Provision a built bundle and its app extensions: register the device, secure a
-/// certificate, give every bundle an App ID and a profile, and rewrite each bundle
-/// to sign as the id it was issued.
+/// certificate, give every bundle an App ID, the capabilities its entitlements
+/// ask for, and a profile, then rewrite each bundle to sign as the id it was
+/// issued.
 ///
 /// The caller signs with the returned identity and the app's profile; a nested
 /// bundle signs with the profile written into it, which is where signing looks.
@@ -265,8 +500,21 @@ pub async fn provision_app(
 
     let mut app = None;
     for dir in &bundles {
+        let bundle_id = sign::bundle_id_of(dir)?;
+        // What the bundle declares is what the portal is asked to authorise; a
+        // bundle that declares nothing asks for no capabilities.
+        let mut entitlements = sign::declared_entitlements(dir)?.unwrap_or_default();
+        if is_free {
+            // A personal team signs with the reduced set, so the signature asks
+            // for what the issued profile can actually grant.
+            let filtered = filter_free_team(&entitlements, &bundle_id)?;
+            if filtered.len() != entitlements.len() {
+                sign::write_entitlements(dir, &sign::executable_of(dir)?, &filtered)?;
+            }
+            entitlements = filtered;
+        }
         let provisioned =
-            ensure_profile(client, &identity, &sign::bundle_id_of(dir)?, identity_id).await?;
+            ensure_profile(client, &identity, &bundle_id, identity_id, &entitlements).await?;
         retarget_bundle(dir, &provisioned)?;
         if app.is_none() {
             app = Some(provisioned);

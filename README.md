@@ -163,12 +163,16 @@ a device paired by `xtool` is usable by other tools and vice versa.
 ## Status: what is not implemented
 
 - **Provisioning on an Xcode session.** Signing provisions (certificate, App ID,
-  profile) when an App Store Connect API key is in use. The legacy
+  capabilities, profile) when an App Store Connect API key is in use. The legacy
   `developerservices2` endpoint that an Xcode session authenticates to answers
   reads only, so provisioning there reports that a key is required.
-  Capability and app-group registration on the App ID are not implemented; the
-  grants a project declares in its entitlements file are signed, and the portal
-  is what decides whether the issued profile covers them.
+- **App-group entities.** The capabilities an app's entitlements ask for are
+  registered on its App ID, as upstream does. Creating the app-group *entities*
+  themselves and attaching them to the App ID goes through the legacy
+  `addApplicationGroup`/`assignApplicationGroupToAppId` actions, which upstream
+  only reaches with an Xcode session and which this port's session client cannot
+  write to. App groups are signed as the project declares them, and a personal
+  team is held to one group, as upstream requires.
 - **Personalized developer disk images (iOS 17+)**. Only the classic
   `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
   request-based TSS personalised flow is not — and it is not in the original

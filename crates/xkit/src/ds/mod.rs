@@ -17,7 +17,9 @@ pub mod asc;
 pub mod jwt;
 pub mod legacy;
 
-pub use asc::{AscBundleId, AscCertificate, AscClient, AscDevice, AscProfile};
+pub use asc::{
+    AscBundleId, AscCapability, AscCertificate, AscClient, AscDevice, AscProfile, CapabilitySetting,
+};
 pub use jwt::JwtSigner;
 pub use legacy::{LegacyClient, Team};
 

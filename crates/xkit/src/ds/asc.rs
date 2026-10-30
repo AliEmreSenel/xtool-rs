@@ -58,6 +58,23 @@ pub struct AscProfile {
     pub der: Option<Vec<u8>>,
 }
 
+/// One setting on a capability, and the option keys chosen for it. The portal
+/// answers with names, descriptions and flags on top of these; only the keys are
+/// sent back, and only the keys decide whether a capability needs a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilitySetting {
+    pub key: String,
+    pub options: Vec<String>,
+}
+
+/// A capability registered on an App ID.
+#[derive(Debug, Clone)]
+pub struct AscCapability {
+    pub id: String,
+    pub capability_type: String,
+    pub settings: Vec<CapabilitySetting>,
+}
+
 enum Mode {
     Key {
         signer: JwtSigner,
@@ -334,6 +351,87 @@ impl AscClient {
         Ok(bundle_id_of(value.get("data").unwrap_or(&Json::Null)))
     }
 
+    // ---- capabilities ----
+
+    /// The capabilities registered on an App ID.
+    pub async fn capabilities(&self, bundle_id_id: &str) -> Result<Vec<AscCapability>> {
+        let items = self
+            .paginate(&format!("/v1/bundleIds/{bundle_id_id}/capabilities"), &[])
+            .await?;
+        Ok(items.iter().map(capability_of).collect())
+    }
+
+    /// Enable a capability on an App ID.
+    ///
+    /// Upstream's client also links the `capabilities` relationship, which the
+    /// legacy ds2 endpoint requires and the public API forbids. Our session mode
+    /// answers reads only, so this request is never sent there and the link is
+    /// never needed.
+    pub async fn create_capability(
+        &self,
+        bundle_id_id: &str,
+        capability_type: &str,
+        settings: &[CapabilitySetting],
+    ) -> Result<()> {
+        self.reject_write("register a capability")?;
+        let body = json!({
+            "data": {
+                "type": "bundleIdCapabilities",
+                "attributes": {
+                    "capabilityType": capability_type,
+                    "settings": settings_json(settings),
+                },
+                "relationships": {
+                    "bundleId": { "data": { "type": "bundleIds", "id": bundle_id_id } },
+                }
+            }
+        });
+        self.request("POST", "/v1/bundleIdCapabilities", &[], Some(body))
+            .await?;
+        Ok(())
+    }
+
+    /// Replace a capability's settings.
+    pub async fn update_capability(
+        &self,
+        id: &str,
+        capability_type: &str,
+        settings: &[CapabilitySetting],
+    ) -> Result<()> {
+        self.reject_write("change a capability")?;
+        let body = json!({
+            "data": {
+                "type": "bundleIdCapabilities",
+                "id": id,
+                "attributes": {
+                    "capabilityType": capability_type,
+                    "settings": settings_json(settings),
+                }
+            }
+        });
+        self.request(
+            "PATCH",
+            &format!("/v1/bundleIdCapabilities/{id}"),
+            &[],
+            Some(body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Remove a capability from an App ID.
+    pub async fn delete_capability(&self, id: &str) -> Result<()> {
+        self.reject_write("remove a capability")?;
+        self.request(
+            "DELETE",
+            &format!("/v1/bundleIdCapabilities/{id}"),
+            &[],
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
     // ---- profiles ----
 
     pub async fn profiles(&self) -> Result<Vec<AscProfile>> {
@@ -470,6 +568,54 @@ fn bundle_id_of(item: &Json) -> AscBundleId {
         name: string(item, "name"),
         platform: string(item, "platform"),
     }
+}
+
+fn capability_of(item: &Json) -> AscCapability {
+    AscCapability {
+        id: id(item),
+        capability_type: string(item, "capabilityType"),
+        settings: item
+            .get("attributes")
+            .and_then(|a| a.get("settings"))
+            .and_then(Json::as_array)
+            .map(|items| items.iter().filter_map(setting_of).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// A setting as the portal describes it: only the keys are kept, the rest is
+/// display text.
+fn setting_of(item: &Json) -> Option<CapabilitySetting> {
+    let key = item.get("key").and_then(Json::as_str)?.to_owned();
+    let options = item
+        .get("options")
+        .and_then(Json::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|option| option.get("key").and_then(Json::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(CapabilitySetting { key, options })
+}
+
+/// Settings as the API takes them.
+fn settings_json(settings: &[CapabilitySetting]) -> Json {
+    settings
+        .iter()
+        .map(|setting| {
+            json!({
+                "key": setting.key,
+                "options": setting
+                    .options
+                    .iter()
+                    .map(|option| json!({ "key": option }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect()
 }
 
 fn profile_of(item: &Json) -> AscProfile {

@@ -1535,3 +1535,193 @@ fn a_provisioned_bundle_signs_as_the_id_it_was_issued() {
         "the bundle carries the profile that authorises it"
     );
 }
+
+// ---------- capabilities ----------------------------------------------------
+
+fn setting(key: &str, options: &[&str]) -> xkit::ds::CapabilitySetting {
+    xkit::ds::CapabilitySetting {
+        key: key.to_owned(),
+        options: options.iter().map(|option| (*option).to_owned()).collect(),
+    }
+}
+
+fn portal_capability(
+    id: &str,
+    capability_type: &str,
+    settings: &[xkit::ds::CapabilitySetting],
+) -> xkit::ds::AscCapability {
+    xkit::ds::AscCapability {
+        id: id.to_owned(),
+        capability_type: capability_type.to_owned(),
+        settings: settings.to_vec(),
+    }
+}
+
+#[test]
+fn entitlements_name_the_capabilities_the_portal_understands() {
+    use xkit::provision::{capability_for, wanted_capabilities};
+
+    let healthkit = capability_for("com.apple.developer.healthkit").unwrap();
+    assert_eq!(healthkit.capability_type, "HEALTHKIT");
+    assert!(healthkit.is_free, "a personal team can enable HealthKit");
+    assert!(healthkit.settings.is_empty());
+
+    let push = capability_for("aps-environment").unwrap();
+    assert_eq!(
+        (push.capability_type, push.is_free),
+        ("PUSH_NOTIFICATIONS", false)
+    );
+    assert_eq!(
+        capability_for("com.apple.developer.wifi-aware")
+            .unwrap()
+            .capability_type,
+        "WIFI_AWARE",
+        "the raw name is sent: the API enum has no case for it"
+    );
+
+    let sign_in = capability_for("com.apple.developer.applesignin").unwrap();
+    assert_eq!(sign_in.capability_type, "APPLE_ID_AUTH");
+    assert_eq!(
+        sign_in.settings,
+        vec![setting(
+            "APPLE_ID_AUTH_APP_CONSENT",
+            &["PRIMARY_APP_CONSENT"]
+        )],
+        "Sign in with Apple is registered as a primary App ID, as upstream does"
+    );
+
+    // Upstream's entitlement decoder does not read these, so no capability is
+    // registered for them.
+    for key in [
+        "com.apple.developer.associated-domains",
+        "com.apple.developer.networking.networkextension",
+        "com.apple.developer.default-data-protection",
+    ] {
+        assert!(
+            capability_for(key).is_none(),
+            "{key} registers no capability"
+        );
+    }
+    // Entitlements that name no capability are not "unknown" in a special way.
+    assert!(capability_for("application-identifier").is_none());
+    assert!(capability_for("get-task-allow").is_none());
+
+    let ents = plistx::dict_of(|d| {
+        d.insert("com.apple.developer.healthkit".into(), Value::from(true));
+        d.insert(
+            "com.apple.security.application-groups".into(),
+            Value::Array(vec![Value::from("group.shared")]),
+        );
+        d.insert("get-task-allow".into(), Value::from(true));
+        d.insert("com.apple.developer.siri".into(), Value::from(true));
+    });
+    let types: Vec<&str> = wanted_capabilities(&ents)
+        .iter()
+        .map(|(capability_type, _)| *capability_type)
+        .collect();
+    assert_eq!(types, ["HEALTHKIT", "APP_GROUPS", "SIRIKIT"]);
+}
+
+#[test]
+fn the_plan_updates_deletes_and_creates_what_the_entitlements_ask_for() {
+    use provision::CapabilityChange;
+
+    let push = setting("APPLE_ID_AUTH_APP_CONSENT", &["PRIMARY_APP_CONSENT"]);
+    let existing = [
+        portal_capability("iap", "IN_APP_PURCHASE", &[]),
+        portal_capability("push", "PUSH_NOTIFICATIONS", &[]),
+        portal_capability("gc", "GAME_CENTER", &[]),
+    ];
+    let wanted = [
+        ("PUSH_NOTIFICATIONS", vec![push.clone()]),
+        ("APP_GROUPS", Vec::new()),
+    ];
+    assert_eq!(
+        provision::plan_capabilities(&existing, &wanted),
+        vec![
+            CapabilityChange::Update {
+                id: "push".to_owned(),
+                capability_type: "PUSH_NOTIFICATIONS".to_owned(),
+                settings: vec![push],
+            },
+            CapabilityChange::Delete {
+                id: "gc".to_owned()
+            },
+            CapabilityChange::Create {
+                capability_type: "APP_GROUPS".to_owned(),
+                settings: Vec::new(),
+            },
+        ],
+        "in-app purchase is never deleted, the rest is made to match"
+    );
+
+    // Key-for-key equality is enough: the portal's copy carries display names and
+    // flags, and a run that asks for what is already there writes nothing.
+    let wanted = [
+        ("PUSH_NOTIFICATIONS", Vec::new()),
+        ("GAME_CENTER", Vec::new()),
+    ];
+    assert!(
+        provision::plan_capabilities(&existing, &wanted).is_empty(),
+        "an App ID that already matches is left alone"
+    );
+}
+
+#[test]
+fn a_personal_team_signs_with_only_the_grants_it_can_have() {
+    let ents = plistx::dict_of(|d| {
+        d.insert(
+            "application-identifier".into(),
+            Value::from("OLDTEAM.com.example.Hello"),
+        );
+        d.insert("get-task-allow".into(), Value::from(true));
+        d.insert(
+            "com.apple.security.application-groups".into(),
+            Value::Array(vec![Value::from("group.shared")]),
+        );
+        d.insert("aps-environment".into(), Value::from("development"));
+        d.insert("com.apple.developer.healthkit".into(), Value::from(true));
+    });
+    let kept = provision::filter_free_team(&ents, "com.example.Hello").unwrap();
+    let keys: Vec<&str> = kept.keys().map(String::as_str).collect();
+    // Dictionaries keep the order the file declared, so the filter keeps it too.
+    assert_eq!(
+        keys,
+        [
+            "application-identifier",
+            "get-task-allow",
+            "com.apple.security.application-groups",
+            "com.apple.developer.healthkit",
+        ],
+        "push is dropped, free capabilities and plain entitlements stay"
+    );
+
+    let ents = plistx::dict_of(|d| {
+        d.insert(
+            "com.apple.security.application-groups".into(),
+            Value::Array(vec![Value::from("group.a"), Value::from("group.b")]),
+        );
+    });
+    let error = provision::filter_free_team(&ents, "com.example.Hello")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("multiple app groups: group.a, group.b"),
+        "{error}"
+    );
+}
+
+#[test]
+fn signing_rewrites_the_keychain_group_to_the_issued_app_id() {
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let profile = Mobileprovision::from_der(&test_profile(certificate.der(), &key_pem)).unwrap();
+    let dict =
+        sign::entitlements_for_bundle(&profile, "XTL-ABCD.com.example.Hello", "TEAMID1234", true);
+    let expected = [Value::from("TEAMID1234.XTL-ABCD.com.example.Hello")];
+    assert_eq!(
+        dict.array("keychain-access-groups"),
+        Some(&expected[..]),
+        "keychain access follows the App ID, as upstream's update(teamID:bundleID:) does"
+    );
+}

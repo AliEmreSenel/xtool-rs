@@ -143,8 +143,9 @@ pub fn entitlements_for_bundle(
     retarget(profile.entitlements(), bundle_id, team_id, debug)
 }
 
-/// Point the App ID and team at one bundle, and set `get-task-allow` to match
-/// the configuration. Shared by the profile-derived and file-based entitlements.
+/// Point the App ID, team and keychain group at one bundle, and set
+/// `get-task-allow` to match the configuration. Shared by the profile-derived
+/// and file-based entitlements.
 fn retarget(
     mut entitlements: Dictionary,
     bundle_id: &str,
@@ -159,9 +160,46 @@ fn retarget(
         "com.apple.developer.team-identifier".to_owned(),
         Value::from(team_id),
     );
+    // Keychain access follows the App ID: the group named after the bundle is
+    // the one a development profile authorises. Anything the file declared for
+    // another App ID is replaced, as upstream's `update(teamID:bundleID:)` does.
+    entitlements.insert(
+        "keychain-access-groups".to_owned(),
+        Value::Array(vec![Value::from(format!("{team_id}.{bundle_id}"))]),
+    );
     // Development signing has to let the debugger attach; distribution must not.
     entitlements.insert("get-task-allow".to_owned(), Value::from(debug));
     entitlements
+}
+
+/// The entitlements a bundle declares in its `<Executable>.entitlements` file,
+/// when it has one. This is what provisioning asks the portal to authorise —
+/// the counterpart of reading the entitlements off a built binary.
+pub fn declared_entitlements(dir: &Path) -> Result<Option<Dictionary>> {
+    entitlements_file(dir, &executable_of(dir)?)
+}
+
+/// Write a bundle's declared entitlements, so signing carries the exact set
+/// provisioning settled on.
+pub fn write_entitlements(dir: &Path, executable: &str, entitlements: &Dictionary) -> Result<()> {
+    let xml = crate::plistx::encode_xml(&Value::Dictionary(entitlements.clone()))?;
+    let path = dir.join(format!("{executable}.entitlements"));
+    std::fs::write(&path, xml)
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))
+}
+
+/// An `<Executable>.entitlements` file, when the bundle has one.
+fn entitlements_file(dir: &Path, executable: &str) -> Result<Option<Dictionary>> {
+    let path = dir.join(format!("{executable}.entitlements"));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let value = plist::Value::from_file(&path)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| Error::msg(format!("{} is not a plist dictionary", path.display())))?;
+    Ok(Some(dict.clone()))
 }
 
 /// Entitlements for one bundle on disk: an `<Executable>.entitlements` file
@@ -174,14 +212,8 @@ fn bundle_entitlements(
     bundle_id: &str,
     executable: &str,
 ) -> Result<Vec<u8>> {
-    let path = dir.join(format!("{executable}.entitlements"));
-    if path.is_file() {
-        let value = plist::Value::from_file(&path)
-            .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
-        let dict = value
-            .as_dictionary()
-            .ok_or_else(|| Error::msg(format!("{} is not a plist dictionary", path.display())))?;
-        let dict = retarget(dict.clone(), bundle_id, recipe.team, recipe.debug);
+    if let Some(dict) = entitlements_file(dir, executable)? {
+        let dict = retarget(dict, bundle_id, recipe.team, recipe.debug);
         return crate::plistx::encode_xml(&Value::Dictionary(dict));
     }
     // No file: the profile issued for this bundle carries its grants. Signing
