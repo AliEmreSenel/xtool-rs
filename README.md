@@ -135,10 +135,11 @@ settings expanded), its resources and its entitlements. `--sign` provisions and
 signs the bundle and `--install` puts it on a device, as `dev` does for SwiftPM
 projects.
 
-Two Xcode build tools have no Linux equivalent, so a bundle that needs them
+Three Xcode build tools have no Linux equivalent, so a bundle that needs them
 hears it as a build warning, never as a silent gap: an asset catalog is not
-compiled (there is no `actool`; the app icon is extracted as a PNG) and
-`.metal` sources are not compiled.
+compiled (there is no `actool`; the app icon is extracted as a PNG), a
+storyboard or XIB is not compiled (there is no `ibtool`), and `.metal` sources
+are not compiled.
 
 Project settings come from `xtool.yml` in the working directory (`version`,
 `orgID`/`orgId`, `bundleID`/`bundleId`, `product`, `iconPath`, `resources`,
