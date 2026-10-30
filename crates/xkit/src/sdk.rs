@@ -954,11 +954,21 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 }
 
 /// Create `link` pointing at `target`, replacing anything already there.
+///
+/// A real Xcode keeps a `plugins` directory under `usr/lib/swift/host`, and
+/// the builder copies it, so clearing the name must take down a directory
+/// whole; unlinking suits files and links, and a directory refuses `unlink`.
 fn symlink(link: &Path, target: &str) -> Result<()> {
     if let Some(parent) = link.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_file(link);
+    match std::fs::symlink_metadata(link) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(link)?,
+        Ok(_) => {
+            std::fs::remove_file(link)?;
+        }
+        Err(_) => {}
+    }
     std::os::unix::fs::symlink(target, link)?;
     Ok(())
 }

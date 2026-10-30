@@ -103,6 +103,14 @@ pub fn fake_xcode(root: &Path) -> PathBuf {
             "private",
         );
         touch(&dir.join("Developer/usr/lib/libx.a"), "lib");
+        // Xcode 27 ships a real plugin server binary and a real `plugins`
+        // directory; finalize replaces both with links to OpenAppleMacros.
+        // The directory is the hard case: a directory refuses `unlink`.
+        touch(&dir.join("Developer/usr/bin/swift-plugin-server"), "server");
+        touch(
+            &dir.join("Developer/usr/lib/swift/host/plugins/Macro.swiftmacro"),
+            "plugin",
+        );
     }
     app
 }

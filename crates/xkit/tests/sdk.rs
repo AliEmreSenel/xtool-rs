@@ -445,6 +445,18 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
         "the link itself is hard-linked into Xcode.app"
     );
 
+    // The macro server replaces Xcode's real `swift-plugin-server` binary, and
+    // the `plugins` link takes the place of a real directory.
+    let platform_dir = output.join("Developer/Platforms/iPhoneOS.platform");
+    assert!(is_symlink_to(
+        &platform_dir.join("Developer/usr/bin/swift-plugin-server"),
+        "../../../../../../OpenAppleMacrosServer"
+    ));
+    assert!(is_symlink_to(
+        &platform_dir.join("Developer/usr/lib/swift/host/plugins"),
+        "../../../../../../../../OpenAppleMacrosPlugins"
+    ));
+
     // The copy is untouched: only the SDK's manifest is patched.
     let app_manifest =
         output.join("Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Info.plist");
