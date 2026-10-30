@@ -50,14 +50,7 @@ impl LegacyClient {
         Ok(teams
             .iter()
             .filter_map(|value| value.as_dictionary())
-            .map(|team| Team {
-                id: team.str("teamId").unwrap_or_default().to_owned(),
-                name: team.str("name").unwrap_or_default().to_owned(),
-                // A free "Personal Team" carries the IS_F membership.
-                is_free: team
-                    .array("memberships")
-                    .is_some_and(|m| m.iter().any(|m| m.as_string() == Some("IS_F"))),
-            })
+            .map(team_of)
             .collect())
     }
 
@@ -67,9 +60,9 @@ impl LegacyClient {
             .action(adsid, token, "viewDeveloper", Dictionary::new())
             .await?;
         response
-            .dict("developerInfo")
+            .dict("developer")
             .cloned()
-            .ok_or_else(|| Error::msg("viewDeveloper returned no developerInfo"))
+            .ok_or_else(|| Error::msg("viewDeveloper returned no developer"))
     }
 
     async fn action(
@@ -120,7 +113,8 @@ impl LegacyClient {
             for (key, value) in parameters {
                 d.insert(key, value);
             }
-        }))?;
+        }))
+        .map_err(|e| Error::msg(format!("cannot encode the request: {e}")))?;
         let response = builder
             .header(reqwest::header::CONTENT_TYPE, "text/x-xml-plist")
             .body(body)
@@ -135,12 +129,151 @@ impl LegacyClient {
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
-        plistx::expect_dict(plistx::decode(&bytes)?)
+        let value = plistx::decode(&bytes)?;
+        let dict = plistx::expect_dict(value)?;
+        check_result(&dict)?;
+        Ok(dict)
     }
+}
+
+/// One team from a `listTeams` record.
+fn team_of(team: &Dictionary) -> Team {
+    // A membership names a program for one platform. A personal team enrols in
+    // nothing on iOS, so the paid "Apple Developer Program" membership is the
+    // test — as in upstream's `DeveloperServicesTeam.isFree`.
+    let is_free = !team
+        .array("memberships")
+        .map(|memberships| {
+            memberships
+                .iter()
+                .filter_map(Value::as_dictionary)
+                .any(|membership| {
+                    membership.str("platform") == Some("ios")
+                        && membership
+                            .str("name")
+                            .is_some_and(|name| name.contains("Apple Developer Program"))
+                })
+        })
+        .unwrap_or(false);
+    Team {
+        id: team.str("teamId").unwrap_or_default().to_owned(),
+        name: team.str("name").unwrap_or_default().to_owned(),
+        is_free,
+    }
+}
+
+/// The service answers every action with a `resultCode`; a non-zero one carries
+/// the reason and no payload. The number arrives as an integer or as a string,
+/// and older replies omit the key entirely — there the payload is the answer.
+fn check_result(response: &Dictionary) -> Result<()> {
+    let code = match response.get("resultCode") {
+        Some(value @ Value::Integer(_)) => value.as_signed_integer(),
+        Some(Value::String(code)) => code.parse().ok(),
+        Some(_) => None,
+        None => return Ok(()),
+    };
+    let Some(code) = code else {
+        return Err(Error::msg(format!(
+            "developer services answered an unreadable resultCode: {}",
+            plistx::summarize(&response["resultCode"])
+        )));
+    };
+    if code == 0 {
+        return Ok(());
+    }
+    let reason = response
+        .str("userString")
+        .or_else(|| response.str("resultString"))
+        .unwrap_or("unknown error");
+    Err(Error::msg(format!("developer services: {reason} ({code})")))
 }
 
 impl Default for LegacyClient {
     fn default() -> Self {
         Self::new().expect("default legacy client")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plistx::dict_of;
+
+    fn membership(name: &str, platform: &str) -> Value {
+        Value::Dictionary(dict_of(|m| {
+            m.insert("name".into(), Value::from(name));
+            m.insert("platform".into(), Value::from(platform));
+        }))
+    }
+
+    #[test]
+    fn a_personal_team_has_no_paid_membership_on_ios() {
+        let paid = dict_of(|t| {
+            t.insert("teamId".into(), Value::from("TEAMID1234"));
+            t.insert("name".into(), Value::from("Ada Lovelace"));
+            t.insert(
+                "memberships".into(),
+                Value::Array(vec![
+                    membership("Member", "ios"),
+                    membership("Apple Developer Program", "ios"),
+                ]),
+            );
+        });
+        assert!(!team_of(&paid).is_free, "an enrolled team is not personal");
+
+        let free = dict_of(|t| {
+            t.insert("teamId".into(), Value::from("TEAM5678"));
+            t.insert("name".into(), Value::from("Ada Lovelace (Personal Team)"));
+            t.insert(
+                "memberships".into(),
+                Value::Array(vec![membership("Member", "ios")]),
+            );
+        });
+        let team = team_of(&free);
+        assert!(team.is_free, "no Apple Developer Program: a personal team");
+        assert_eq!(team.id, "TEAM5678");
+
+        // A paid membership for another platform does not enrol the team on iOS.
+        let other = dict_of(|t| {
+            t.insert("teamId".into(), Value::from("TEAM9"));
+            t.insert("name".into(), Value::from("Ada"));
+            t.insert(
+                "memberships".into(),
+                Value::Array(vec![membership("Apple Developer Program", "mac")]),
+            );
+        });
+        assert!(team_of(&other).is_free, "the test is per platform");
+    }
+
+    #[test]
+    fn a_nonzero_result_code_carries_the_reason() {
+        assert!(
+            check_result(&dict_of(|_| {})).is_ok(),
+            "no code: the payload is the answer"
+        );
+        assert!(check_result(&dict_of(|d| {
+            d.insert("resultCode".into(), Value::from(0i64));
+        }))
+        .is_ok());
+        // The service stringifies the code as readily as it sends an integer.
+        assert!(check_result(&dict_of(|d| {
+            d.insert("resultCode".into(), Value::from("0"));
+        }))
+        .is_ok());
+
+        let error = check_result(&dict_of(|d| {
+            d.insert("resultCode".into(), Value::from(611i64));
+            d.insert("resultString".into(), Value::from("An error occurred"));
+            d.insert(
+                "userString".into(),
+                Value::from("You have no permission to access this resource"),
+            );
+        }))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error, "developer services: You have no permission to access this resource (611)",
+            "the user-facing reason wins over the technical one"
+        );
     }
 }
