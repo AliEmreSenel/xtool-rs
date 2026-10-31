@@ -69,10 +69,13 @@ struct PackageFlags {
 }
 
 /// One package's build: its product directory, the scratch the build wrote
-/// (which holds its generated module maps) and the products in it.
+/// (which holds its generated module maps), the module maps its sources
+/// carry, and the products in it.
 struct PackageBuild {
     dir: PathBuf,
     scratch: PathBuf,
+    root: PathBuf,
+    maps: Vec<PathBuf>,
     products: BTreeSet<String>,
 }
 
@@ -1001,6 +1004,17 @@ impl<'a> Context<'a> {
             }
             if let Some(done) = self.package_builds.get(&id) {
                 flags.module_maps.extend(module_maps(&done.scratch));
+                // A package's sources carry their own module maps: the Store
+                // target's module answers `import Store` through the map
+                // beside its headers, the way SwiftPM hands that target's
+                // module to an importer. The map's directory answers the
+                // `Name/...` includes its headers make.
+                for map in &done.maps {
+                    if let Some(dir) = map.parent() {
+                        flags.includes.push(dir.to_path_buf());
+                    }
+                    flags.module_maps.push(map.clone());
+                }
             }
             // A product arrives with the products it needs: the target names
             // StoreSwift, whose module imports the Store framework, and the
@@ -1143,6 +1157,8 @@ impl<'a> Context<'a> {
             PackageBuild {
                 dir: dir.clone(),
                 scratch: scratch.clone(),
+                root: root.clone(),
+                maps: source_module_maps(&root),
                 products: all,
             },
         );
@@ -2421,6 +2437,35 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The module maps a package's sources carry. SwiftPM hands a C-family
+/// target's module to its importer through one, and an app target's sources
+/// read the same modules. A map inside a framework bundle answers through
+/// that framework's own search path, not this list.
+fn source_module_maps(root: &Path) -> Vec<PathBuf> {
+    let mut maps = Vec::new();
+    collect_module_maps(root, &mut maps);
+    maps.sort();
+    maps
+}
+
+fn collect_module_maps(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !(name.starts_with('.')
+                || name.ends_with(".framework")
+                || name.ends_with(".xcframework")
+                || name.ends_with(".build"))
+            {
+                collect_module_maps(&path, out);
+            }
+        } else if name == "module.modulemap" {
+            out.push(path);
+        }
+    }
 }
 
 /// Every object file under one directory, recursively: the code a package's
