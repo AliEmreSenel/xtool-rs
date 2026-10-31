@@ -22,9 +22,18 @@ pub const TOOLS: [&str; 3] = ["actool", "ibtool", "xcstringstool"];
 
 /// Install one stub per tool in the package root: a script that answers as
 /// `program` tells it to, under the tool's own name.
+///
+/// A stub that is already there is left standing. Writing in place truncates
+/// the file first, and the new file carries the default mode until the
+/// chmod: a spawn that lands inside that window reports the tool as "not an
+/// executable file", which fails the package build of whichever build
+/// probes at that moment.
 pub fn install(root: &Path, program: &Path) -> Result<()> {
     for tool in TOOLS {
         let file = root.join(tool);
+        if file.is_file() {
+            continue;
+        }
         std::fs::write(
             &file,
             format!(
@@ -253,6 +262,18 @@ mod tests {
                 "stub names its tool: {text}"
             );
         }
+    }
+
+    #[test]
+    fn an_installed_stub_stands_through_the_next_install() {
+        let root = temp("keep");
+        install(&root, Path::new("/bin/xtool")).expect("installs");
+        let file = root.join("actool");
+        std::fs::write(&file, "kept").expect("replaced");
+        install(&root, Path::new("/bin/other")).expect("installs again");
+        // A rewrite truncates the stub first: a build's tool probe that
+        // lands in that window fails the spawn. The stub is left standing.
+        assert_eq!(std::fs::read_to_string(&file).expect("text"), "kept");
     }
 
     #[test]
