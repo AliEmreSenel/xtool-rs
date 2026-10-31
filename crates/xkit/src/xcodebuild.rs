@@ -1282,11 +1282,7 @@ impl<'a> Context<'a> {
         // project's own directory, and is left untouched.
         let exe = std::env::current_exe()?;
         if root.starts_with(&self.packages) {
-            let checkouts = self.packages.join("checkouts");
-            resourcetools::install_all(&checkouts, &exe)?;
-            for checkout in std::fs::read_dir(&checkouts)?.flatten() {
-                resourcetools::install_all(&checkout.path(), &exe)?;
-            }
+            resourcetools::install_all(&self.packages.join("checkouts"), &exe)?;
         }
         // Rebuilding one package for more products keeps the first ones: the
         // build is with the union, so no product is lost from the record.
@@ -1303,7 +1299,7 @@ impl<'a> Context<'a> {
         if root.starts_with(&self.packages) {
             if let Ok(nested) = std::fs::read_dir(scratch.join("checkouts")) {
                 for checkout in nested.flatten() {
-                    resourcetools::install_all(&checkout.path(), &exe)?;
+                    resourcetools::install(&checkout.path(), &exe)?;
                 }
             }
         }
