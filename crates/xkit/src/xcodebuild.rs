@@ -951,9 +951,6 @@ impl<'a> Context<'a> {
     ) -> PackageFlags {
         let mut flags = PackageFlags::default();
         let products = target.product_dependencies();
-        if products.is_empty() {
-            return flags;
-        }
         let configuration = match configuration {
             Some(name) if name.eq_ignore_ascii_case("debug") => toolchain::Configuration::Debug,
             _ => toolchain::Configuration::Release,
@@ -981,6 +978,7 @@ impl<'a> Context<'a> {
                 linked.insert(name);
             }
         }
+        let mut declared: BTreeSet<String> = BTreeSet::new();
         for (id, names) in wanted {
             let dir = match self.build_package(&id, &names, configuration) {
                 Ok(dir) => dir,
@@ -989,6 +987,7 @@ impl<'a> Context<'a> {
                     continue;
                 }
             };
+            declared.insert(id.clone());
             // The swift-build backend writes `.swiftmodule` files into the
             // product directory itself, and one module map per C target,
             // named for it, under the build's intermediates.
@@ -1076,31 +1075,7 @@ impl<'a> Context<'a> {
                     flags
                         .framework_dirs
                         .push(framework.parent().unwrap_or(dir.as_path()).to_path_buf());
-                    // macOS answers a framework's include in any case: its
-                    // filesystem is case-insensitive, so an app's
-                    // `#include <openssl/provider.h>` finds `OpenSSL.framework`
-                    // through the framework's headers. Linux is case-sensitive:
-                    // leave an alias beside the framework for the include's
-                    // spelling.
-                    let stem = framework
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let lower = stem.to_lowercase();
-                    if lower != stem {
-                        let alias = framework.with_file_name(format!("{lower}.framework"));
-                        if alias.symlink_metadata().is_err() {
-                            if let Err(e) = std::os::unix::fs::symlink(
-                                framework.file_name().unwrap_or_default(),
-                                &alias,
-                            ) {
-                                self.warn(format!(
-                                    "cannot alias {stem} for its lowercase includes: {e}"
-                                ));
-                            }
-                        }
-                    }
+                    self.alias_framework(&framework);
                     flags.frameworks.push(framework);
                     dynamic = true;
                 } else {
@@ -1121,10 +1096,112 @@ impl<'a> Context<'a> {
                 }
             }
         }
+        // Xcode compiles every target with the workspace's whole package
+        // graph visible: one app's networking file imports OpenSSL, and the
+        // extension targets that compile it declare only the other packages.
+        // Build every product any target declares, hand this compile the
+        // graph's module paths, and link the graph's objects, the way a macOS
+        // build answers the import.
+        let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for target in self.root.targets() {
+            for product in target.product_dependencies() {
+                if let Some(package) = product.package() {
+                    graph
+                        .entry(package.id().to_owned())
+                        .or_default()
+                        .insert(product.product_name().to_owned());
+                }
+            }
+        }
+        for (id, names) in &graph {
+            if let Err(e) = self.build_package(id, names, configuration) {
+                self.warn(format!("package {id}: {e}"));
+                continue;
+            }
+            let (dir, scratch, maps) = match self.package_builds.get(id) {
+                Some(done) => (done.dir.clone(), done.scratch.clone(), done.maps.clone()),
+                None => continue,
+            };
+            flags.modules.push(dir.clone());
+            let modules = dir.join("Modules");
+            if modules.is_dir() {
+                flags.modules.push(modules);
+            }
+            let includes = dir.join("include");
+            if includes.is_dir() {
+                flags.includes.push(includes);
+            }
+            flags.module_maps.extend(module_maps(&scratch));
+            for map in &maps {
+                if let Some(parent) = map.parent() {
+                    flags.includes.push(parent.to_path_buf());
+                }
+                flags.module_maps.push(map.clone());
+            }
+            for framework in [dir.clone(), dir.join("PackageFrameworks")]
+                .into_iter()
+                .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir() && path.extension().is_some_and(|e| e == "framework"))
+            {
+                flags
+                    .framework_dirs
+                    .push(framework.parent().unwrap_or(dir.as_path()).to_path_buf());
+                self.alias_framework(&framework);
+            }
+            // A declared product's objects are already collected above, with
+            // its link flags; here only the packages this target's phases do
+            // not name, so no object enters the link twice.
+            if !declared.contains(id) {
+                collect_objects(
+                    &scratch.join("out/Intermediates.noindex"),
+                    &mut flags.objects,
+                );
+            }
+        }
         // Directory walks arrive in whatever order the filesystem keeps, and
-        // the link's symbol resolution should not depend on it.
+        // the link's symbol resolution should not depend on it. The graph
+        // hands the same paths to both walks, so each list is made unique.
+        for list in [
+            &mut flags.modules,
+            &mut flags.includes,
+            &mut flags.module_maps,
+            &mut flags.framework_dirs,
+        ] {
+            list.sort();
+            list.dedup();
+        }
         flags.objects.sort();
+        flags.objects.dedup();
         flags
+    }
+
+    /// macOS answers a framework's include in any case: its filesystem is
+    /// case-insensitive, so an app's `#include <openssl/provider.h>` finds
+    /// `OpenSSL.framework` through the framework's headers. Linux is
+    /// case-sensitive: leave an alias beside the framework for the include's
+    /// spelling.
+    fn alias_framework(&mut self, framework: &Path) {
+        let stem = framework
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let lower = stem.to_lowercase();
+        if lower == stem {
+            return;
+        }
+        let alias = framework.with_file_name(format!("{lower}.framework"));
+        if alias.symlink_metadata().is_ok() {
+            return;
+        }
+        if let Err(e) =
+            std::os::unix::fs::symlink(framework.file_name().unwrap_or_default(), &alias)
+        {
+            self.warn(format!(
+                "cannot alias {stem} for its lowercase includes: {e}"
+            ));
+        }
     }
 
     /// Build one package's products with `swift build` and the bundle's iOS
