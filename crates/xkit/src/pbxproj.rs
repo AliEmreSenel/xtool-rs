@@ -755,8 +755,15 @@ impl<'a> Target<'a> {
             .into_iter()
             .filter(|(file, _)| file.file_type().is_compilable())
             .filter_map(|(file, _)| {
+                // A sources phase may name a variant group: one definition in
+                // many locales. It is compiled once, from its Base localization.
+                let path = if file.is_variant_group() {
+                    file.localizations(&locator).into_iter().next()?.1
+                } else {
+                    file.resolve(&locator)?
+                };
                 Some(Source {
-                    path: file.resolve(&locator)?,
+                    path,
                     kind: file.file_type(),
                 })
             })
@@ -2392,6 +2399,63 @@ mod tests {
 }
 "#;
 
+    /// A project that puts an intent definition, a variant group, in a sources
+    /// phase: one file in many locales.
+    const VARIANTS: &str = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		AA01 = {
+			isa = PBXProject;
+			attributes = {};
+			buildConfigurationList = AA10;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = AA20;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA02);
+		};
+		AA02 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA10;
+			buildPhases = (AA30);
+			dependencies = ();
+			name = App;
+			productName = App;
+			productReference = AA50;
+			productType = "com.apple.product-type.application";
+		};
+		AA30 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA32);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA32 = {isa = PBXBuildFile; fileRef = AA70 /* Intent.intentdefinition */; };
+		AA50 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA70 = {
+			isa = PBXVariantGroup;
+			children = (AA71, AA72);
+			name = Intent.intentdefinition;
+			sourceTree = "<group>";
+		};
+		AA71 = {isa = PBXFileReference; lastKnownFileType = file.intentdefinition; name = Base; path = Base.lproj/Intent.intentdefinition; sourceTree = "<group>"; };
+		AA72 = {isa = PBXFileReference; lastKnownFileType = file.intentdefinition; name = en; path = en.lproj/Intent.intentdefinition; sourceTree = "<group>"; };
+		AA10 = {isa = XCConfigurationList; buildConfigurations = (AA11); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		AA11 = {isa = XCBuildConfiguration; buildSettings = {PRODUCT_NAME = App; }; name = Release; };
+		AA20 = {isa = PBXGroup; children = (AA80 /* Widget */); sourceTree = "<group>"; };
+		AA80 = {isa = PBXGroup; children = (AA90 /* Intent */); path = Widget; sourceTree = "<group>"; };
+		AA90 = {isa = PBXGroup; children = (AA70 /* Intent.intentdefinition */); path = Intent; sourceTree = "<group>"; };
+	};
+	rootObject = AA01;
+}
+"#;
+
     #[test]
     fn a_build_rule_builds_the_file_of_its_kind() {
         let project =
@@ -2428,6 +2492,29 @@ mod tests {
                 ),
                 (PathBuf::from("/p/hook.c"), FileType::C),
             ]
+        );
+    }
+
+    #[test]
+    fn a_source_that_is_a_variant_group_compiles_its_base() {
+        let project =
+            Project::parse(VARIANTS, Path::new("/p/V.xcodeproj/project.pbxproj")).expect("parses");
+        let target = project.target("App").expect("App");
+
+        // The sources phase names the group, not a locale. The definition is
+        // compiled once, from its Base localization.
+        let sources: Vec<(PathBuf, FileType)> = target
+            .sources(&settings(Dictionary::new()))
+            .into_iter()
+            .map(|source| (source.path, source.kind))
+            .collect();
+        assert_eq!(
+            sources,
+            [(
+                PathBuf::from("/p/Widget/Intent/Base.lproj/Intent.intentdefinition"),
+                FileType::IntentDefinition
+            )],
+            "the group yields its Base localization, once"
         );
     }
 
