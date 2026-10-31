@@ -32,6 +32,7 @@ pub mod paths;
 pub mod pbxproj;
 pub mod plistx;
 pub mod provision;
+pub mod resourcetools;
 pub mod sdk;
 pub mod sign;
 mod tls;

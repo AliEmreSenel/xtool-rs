@@ -63,6 +63,14 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    #[command(name = "__resource-tool", hide = true)]
+    ResourceTool {
+        /// The tool's own name, as it was spawned
+        tool: String,
+        /// The tool's own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Interact with Apple Developer Services
     Ds {
         #[command(subcommand)]
@@ -449,6 +457,7 @@ async fn main() -> Result<()> {
         }
         Command::Project { cmd } => project(cmd.unwrap_or(ProjectCmd::List { path: None })).await,
         Command::Mig { args } => mig(&args),
+        Command::ResourceTool { tool, args } => resource_tool(&tool, &args),
         Command::Ds { cmd } => ds(cmd).await,
         Command::Devices {
             conn,
@@ -1336,6 +1345,10 @@ fn installed_sdk() -> Option<PathBuf> {
 /// runs.
 fn mig(args: &[String]) -> Result<()> {
     xkit::mig::run(args).map_err(anyhow::Error::from)
+}
+
+fn resource_tool(tool: &str, args: &[String]) -> Result<()> {
+    xkit::resourcetools::run(tool, args).map_err(anyhow::Error::from)
 }
 
 async fn project(cmd: ProjectCmd) -> Result<()> {

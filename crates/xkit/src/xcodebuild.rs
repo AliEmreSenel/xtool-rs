@@ -39,6 +39,7 @@ use crate::pbxproj::{
     TargetKind,
 };
 use crate::plistx::{dict_with, DictExt};
+use crate::resourcetools;
 use crate::sdk::SdkPaths;
 use crate::{toolchain, Error, Result};
 
@@ -1272,6 +1273,13 @@ impl<'a> Context<'a> {
             if names.is_subset(&done.products) {
                 return Ok(done.dir.clone());
             }
+        }
+        // SwiftBuild spawns the resource tools from the package root, and
+        // Linux carries none: leave a stub in a checkout of this build so a
+        // package's resources do not fail its build. A path package is the
+        // project's own directory, and is left untouched.
+        if root.starts_with(&self.packages) {
+            resourcetools::install(&root, &std::env::current_exe()?)?;
         }
         // Rebuilding one package for more products keeps the first ones: the
         // build is with the union, so no product is lost from the record.
