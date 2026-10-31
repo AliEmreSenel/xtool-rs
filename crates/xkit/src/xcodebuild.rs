@@ -1281,7 +1281,10 @@ impl<'a> Context<'a> {
         // its dependencies too, from their roots. A path package is the
         // project's own directory, and is left untouched.
         if root.starts_with(&self.packages) {
-            resourcetools::install_all(&self.packages.join("checkouts"), &std::env::current_exe()?)?;
+            resourcetools::install_all(
+                &self.packages.join("checkouts"),
+                &std::env::current_exe()?,
+            )?;
         }
         // Rebuilding one package for more products keeps the first ones: the
         // build is with the union, so no product is lost from the record.
@@ -1660,16 +1663,34 @@ impl<'a> Context<'a> {
         work: &Path,
     ) -> Result<Vec<PathBuf>> {
         let mut swift = Vec::new();
+        let mut protocols: Vec<String> = Vec::new();
         for source in target.sources(settings) {
             match source.kind {
                 FileType::Swift => swift.push(source.path),
                 FileType::IntentDefinition => {
+                    protocols.extend(intents::protocol_names(&std::fs::read(&source.path)?)?);
                     swift.push(self.generate_intents(&source.path, work)?)
                 }
                 _ => {}
             }
         }
+        if !protocols.is_empty() {
+            swift.push(self.write_intent_shims(&protocols, work)?);
+        }
         Ok(swift)
+    }
+
+    /// Write the shim of the handling protocols: the `@objc` view the app's
+    /// conformances compile against. One file in the target's build directory.
+    fn write_intent_shims(&self, protocols: &[String], work: &Path) -> Result<PathBuf> {
+        let dir = work.join("Generated");
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("IntentShims.swift");
+        let mut names = protocols.to_vec();
+        names.sort();
+        names.dedup();
+        std::fs::write(&file, intents::shims(&names))?;
+        Ok(file)
     }
 
     /// Write the Swift of one intent definition, and name the file it went to.
