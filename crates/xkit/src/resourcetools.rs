@@ -110,6 +110,35 @@ fn catalog(args: &[String]) -> Result<()> {
         // a producer version and no dependencies to track.
         std::fs::write(path, b"\0actool-15.4\0")?;
     }
+    // The symbols task names its generated files with these flags; the
+    // module's Swift compile lists the Swift source among its inputs, so
+    // leave a compilable file at every path. A catalog that names no
+    // symbols compiles to a source with no declarations.
+    for flag in [
+        "--generate-swift-asset-symbols",
+        "--generate-objc-asset-symbols",
+        "--generate-asset-symbol-index",
+        "--generate-asset-symbol-backwards-deployment-support",
+    ] {
+        let Some(path) = value(args, flag) else {
+            continue;
+        };
+        if let Some(parent) = Path::new(path).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let source = matches!(
+            Path::new(path).extension().and_then(|ext| ext.to_str()),
+            Some("swift") | Some("h")
+        );
+        std::fs::write(
+            path,
+            if source {
+                "// xtool: no asset symbols.\n"
+            } else {
+                "{}"
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -293,6 +322,29 @@ mod tests {
         // dep-info format: a version record first, NUL-terminated operands,
         // NUL-terminated file. An empty file fails that parser.
         assert_eq!(std::fs::read(&deps).expect("read deps"), b"\0actool-15.4\0");
+    }
+
+    #[test]
+    fn a_symbols_task_leaves_sources_where_the_compile_looks() {
+        let dir = temp("symbols");
+        let swift = dir.join("DerivedSources/GeneratedAssetSymbols.swift");
+        let index = dir.join("symindex");
+        run(
+            "actool",
+            &[
+                "--compile".to_owned(),
+                dir.join("out").display().to_string(),
+                "--generate-swift-asset-symbols".to_owned(),
+                swift.display().to_string(),
+                "--generate-asset-symbol-index".to_owned(),
+                index.display().to_string(),
+            ],
+        )
+        .expect("answers");
+        // The module's Swift compile lists the generated source as an input,
+        // in a directory that does not exist until the tool makes it.
+        assert!(swift.is_file());
+        assert!(index.is_file());
     }
 
     #[test]
