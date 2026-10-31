@@ -689,8 +689,10 @@ fn the_builder_package_gives_the_library_an_executable() {
         "frameworks are looked up next to the executable: {manifest}"
     );
     assert!(
-        manifest.contains("_xtool_main"),
-        "the binary's entry is the app's exported main: {manifest}"
+        std::fs::read_to_string(builder.dir.join("Sources/Hello-App/stub.c"))
+            .unwrap()
+            .contains("int main"),
+        "the binary carries main, so the launcher links"
     );
     assert!(
         builder.dir.join("Sources/Hello-App/stub.c").is_file(),

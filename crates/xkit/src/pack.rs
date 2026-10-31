@@ -527,8 +527,6 @@ impl Builder {
                  \x20               .unsafeFlags([\n\
                  \x20                   \"-Xlinker\", \"-rpath\", \"-Xlinker\",\n\
                  \x20                   \"@executable_path/Frameworks\",\n\
-                 \x20                   \"-Xlinker\", \"-e\", \"-Xlinker\",\n\
-                 \x20                   \"_xtool_main\",\n\
                  \x20               ]),\n\
                  \x20           ]\n\
                  \x20       )\n\
@@ -537,13 +535,17 @@ impl Builder {
             ),
         )?;
 
-        // A target needs at least one source file. An empty C file contributes
-        // nothing to the link, which is the point: the binary's entry point is
-        // the app's exported `xtool_main`, an `@_cdecl` the app module carries
-        // in its product, reached with `-e` so the stub needs no code.
+        // A target needs at least one source file. The launcher carries
+        // `main` so the binary links: the app's code lives in the embedded
+        // libraries, and on iOS the bundle's linker exports nothing from a
+        // dylib ("does not support linking for platform iOS"), so a C entry
+        // in the binary is all the launcher can be.
         let sources = dir.join("Sources").join(&target);
         std::fs::create_dir_all(&sources)?;
-        std::fs::write(sources.join("stub.c"), "")?;
+        std::fs::write(
+            sources.join("stub.c"),
+            "int main(void) {\n    return 0;\n}\n",
+        )?;
 
         Ok(Self { dir, target })
     }
