@@ -1280,11 +1280,13 @@ impl<'a> Context<'a> {
         // graph is armed, because a package's build compiles the targets of
         // its dependencies too, from their roots. A path package is the
         // project's own directory, and is left untouched.
+        let exe = std::env::current_exe()?;
         if root.starts_with(&self.packages) {
-            resourcetools::install_all(
-                &self.packages.join("checkouts"),
-                &std::env::current_exe()?,
-            )?;
+            let checkouts = self.packages.join("checkouts");
+            resourcetools::install_all(&checkouts, &exe)?;
+            for checkout in std::fs::read_dir(&checkouts)?.flatten() {
+                resourcetools::install_all(&checkout.path(), &exe)?;
+            }
         }
         // Rebuilding one package for more products keeps the first ones: the
         // build is with the union, so no product is lost from the record.
@@ -1296,6 +1298,15 @@ impl<'a> Context<'a> {
             .packages
             .join("build")
             .join(root.file_name().unwrap_or_default());
+        // A package's dependencies are checked out under its scratch, and
+        // the package's build spawns the tools from those roots too.
+        if root.starts_with(&self.packages) {
+            if let Ok(nested) = std::fs::read_dir(scratch.join("checkouts")) {
+                for checkout in nested.flatten() {
+                    resourcetools::install_all(&checkout.path(), &exe)?;
+                }
+            }
+        }
         let swift = toolchain::swift_binary()?;
         let mut cmd = Command::new(&swift);
         cmd.args(toolchain::build_args(
