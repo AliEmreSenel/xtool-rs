@@ -801,6 +801,7 @@ fn build_products_separate_bundles_dylibs_and_dynamic_frameworks() {
     std::fs::create_dir_all(build.join("Hello_Hello.bundle")).unwrap();
     std::fs::write(build.join("Hello_Hello.bundle/Info.plist"), b"<plist/>").unwrap();
     std::fs::write(build.join("libKit.dylib"), b"\xcf\xfa\xed\xfe dylib").unwrap();
+    std::fs::write(build.join("libAndroid.so"), b"\xcf\xfa\xed\xfe dylib").unwrap();
     std::fs::create_dir_all(build.join("Kit.framework")).unwrap();
     std::fs::write(build.join("Kit.framework/Kit"), b"\xcf\xfa\xed\xfe dylib").unwrap();
     // A framework whose binary is a static archive is already linked into the
@@ -813,7 +814,7 @@ fn build_products_separate_bundles_dylibs_and_dynamic_frameworks() {
     assert_eq!(base_names(&products.bundles), ["Hello_Hello.bundle"]);
     assert_eq!(
         base_names(&products.frameworks),
-        ["Kit.framework", "libKit.dylib"]
+        ["Kit.framework", "libAndroid.so", "libKit.dylib"]
     );
 }
 

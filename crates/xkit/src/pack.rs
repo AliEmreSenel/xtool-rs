@@ -401,7 +401,8 @@ pub struct BuildProducts {
 /// Read a SwiftPM build directory for the products that ship with the app.
 ///
 /// A target's resources land in `<package>_<target>.bundle`, a dynamic library
-/// product as `lib<name>.dylib`, and a binary target as `<name>.framework`. A
+/// product as `lib<name>.dylib` (or `lib<name>.so`, the Android-style name the
+/// stack gives Mach-O dylibs), and a binary target as `<name>.framework`. A
 /// framework whose binary is a static archive is skipped: it is already linked
 /// into the executable, and iOS refuses to load a fat/static framework.
 pub fn swift_build_products(bin_dir: &Path) -> Result<BuildProducts> {
@@ -421,7 +422,8 @@ pub fn swift_build_products(bin_dir: &Path) -> Result<BuildProducts> {
                     out.frameworks.push(path);
                 }
             }
-        } else if name.starts_with("lib") && name.ends_with(".dylib") {
+        } else if name.starts_with("lib") && (name.ends_with(".dylib") || name.ends_with(".so")) {
+            // The stack names Mach-O dylibs `lib<name>.so` (Android naming).
             out.frameworks.push(path);
         }
     }
