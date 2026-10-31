@@ -1204,21 +1204,28 @@ impl<'a> Context<'a> {
             Some(name) => module_names.insert(name),
             None => true,
         });
-        // The same object built for two packages enters a link once: its name
-        // carries its module and its size its code, so the first path of each
-        // pair answers.
+        // The same object built for two packages enters a link once. Its name
+        // is its source file, and two modules can name a file the same, so
+        // the module's build directory joins the key: a shared dependency
+        // leaves that pair in every scratch that builds it, and the first
+        // path answers. The debug info writes each scratch's paths into the
+        // object, so its bytes, and its size, are not equal across scratches.
         flags.objects.sort();
-        let mut code: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut code: BTreeSet<(String, String)> = BTreeSet::new();
         flags.objects.retain(|object| {
             let name = object
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let size = std::fs::metadata(object)
-                .map(|m| m.len())
+            let module = object
+                .ancestors()
+                .find_map(|dir| {
+                    let name = dir.file_name()?.to_string_lossy().into_owned();
+                    name.ends_with("-t.build").then_some(name)
+                })
                 .unwrap_or_default();
-            code.insert((name, size))
+            code.insert((module, name))
         });
         flags
     }
@@ -2618,7 +2625,11 @@ fn collect_module_maps(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        // A symlinked directory can point back into the tree that holds it:
+        // one package's test directory links the repository's own root, and a walk
+        // that follows it never ends, handing one compile an endless list of
+        // include directories.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             if !(name.starts_with('.')
                 || name.ends_with(".framework")
                 || name.ends_with(".xcframework")
