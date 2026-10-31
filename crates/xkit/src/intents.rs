@@ -281,17 +281,12 @@ impl Intent {
                 }
             }
         }
-        // The app's handlers are Objective-C classes - an extension is an
-        // `INExtension`, a widget's is `@objcMembers` - so the protocol they
-        // conform to must be visible in Objective-C. Xcode's generated
-        // headers declare it `@protocol`; every requirement is a method with
-        // an Objective-C signature. They answer as optional: the protocol
-        // extension below defaults every one, as the generated headers'
-        // handlers answer only what they resolve themselves.
-        let _ = writeln!(
-            out,
-            "\n@objc public protocol {protocol}: NSObjectProtocol {{\n{requirements}}}"
-        );
+        // The protocol is Swift-only, as intentbuilderc's own Swift output
+        // is: the app's handlers are plain Swift classes, and Swift-only
+        // requirements keep their methods Swift - two of the app's handlers
+        // share a name for two intents, which is legal in Swift and one
+        // Objective-C selector's worth of collision in Objective-C.
+        let _ = writeln!(out, "\npublic protocol {protocol} {{\n{requirements}}}");
         let _ = writeln!(out, "\npublic extension {protocol} {{\n{defaults}}}");
         Ok(())
     }
@@ -388,15 +383,17 @@ mod tests {
             "{swift}"
         );
         assert!(swift.contains("public var accounts: Accounts?"), "{swift}");
-        // The handling protocol is Objective-C - the app's handlers are
-        // Objective-C classes - with requirements that answer defaults, so a
-        // handler that only enumerates and defaults a parameter conforms.
+        // The handling protocol is Swift-only, as intentbuilderc's own Swift
+        // output is: its requirements' witnesses are Swift methods, so the
+        // app's two handlers that share a name for two intents - legal
+        // overloads in Swift - share one Objective-C selector when the
+        // protocol is Objective-C, which the compiler refuses.
         assert!(
-            swift.contains("@objc public protocol AccountIntentHandling: NSObjectProtocol"),
+            swift.contains("public protocol AccountIntentHandling"),
             "{swift}"
         );
         assert!(
-            swift.contains("@objc optional func provideAccountsOptionsCollection(for intent: AccountIntent, with completion: @escaping (INObjectCollection<Accounts>?, (any Error)?) -> Void)"),
+            swift.contains("func provideAccountsOptionsCollection(for intent: AccountIntent, with completion: @escaping (INObjectCollection<Accounts>?, (any Error)?) -> Void)"),
             "{swift}"
         );
         assert!(
