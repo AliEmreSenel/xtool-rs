@@ -527,6 +527,8 @@ impl Builder {
                  \x20               .unsafeFlags([\n\
                  \x20                   \"-Xlinker\", \"-rpath\", \"-Xlinker\",\n\
                  \x20                   \"@executable_path/Frameworks\",\n\
+                 \x20                   \"-Xlinker\", \"-e\", \"-Xlinker\",\n\
+                 \x20                   \"_xtool_main\",\n\
                  \x20               ]),\n\
                  \x20           ]\n\
                  \x20       )\n\
@@ -536,7 +538,9 @@ impl Builder {
         )?;
 
         // A target needs at least one source file. An empty C file contributes
-        // nothing to the link, which is the point.
+        // nothing to the link, which is the point: the binary's entry point is
+        // the app's exported `xtool_main`, an `@_cdecl` the app module carries
+        // in its product, reached with `-e` so the stub needs no code.
         let sources = dir.join("Sources").join(&target);
         std::fs::create_dir_all(&sources)?;
         std::fs::write(sources.join("stub.c"), "")?;

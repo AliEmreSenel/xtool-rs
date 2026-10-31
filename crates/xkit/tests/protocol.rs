@@ -689,6 +689,10 @@ fn the_builder_package_gives_the_library_an_executable() {
         "frameworks are looked up next to the executable: {manifest}"
     );
     assert!(
+        manifest.contains("_xtool_main"),
+        "the binary's entry is the app's exported main: {manifest}"
+    );
+    assert!(
         builder.dir.join("Sources/Hello-App/stub.c").is_file(),
         "SwiftPM refuses a target with no sources; an empty C file is the filler"
     );
