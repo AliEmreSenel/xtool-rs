@@ -1674,7 +1674,11 @@ impl<'a> Context<'a> {
     fn generate_intents(&self, path: &Path, work: &Path) -> Result<PathBuf> {
         let dir = work.join("Generated");
         std::fs::create_dir_all(&dir)?;
-        let file = dir.join(path.file_stem().unwrap_or_default());
+        // swiftc reads a source by its `.swift` suffix: a stem without it is
+        // an "unexpected input file".
+        let mut name = path.file_stem().unwrap_or_default().to_os_string();
+        name.push(".swift");
+        let file = dir.join(name);
         std::fs::write(&file, intents::generate(&std::fs::read(path)?)?)?;
         Ok(file)
     }
