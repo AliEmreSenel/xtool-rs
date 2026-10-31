@@ -23,7 +23,7 @@ use crate::{Error, Result};
 
 /// Bumped whenever the builder's layout changes, so an installed SDK knows it
 /// has to be rebuilt.
-pub const SDK_EPOCH: u32 = 14;
+pub const SDK_EPOCH: u32 = 15;
 /// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
 pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
 /// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
@@ -1230,14 +1230,18 @@ impl Builder {
             // The SDK's own Swift libraries. The driver builds its search
             // paths from the toolset's install directory, which on Linux is a
             // host directory, and never adds the SDK's `usr/lib/swift`: the
-            // `.tbd` files there carry the runtime's C entry points
-            // (`swift_once` and friends) that ObjC++ code references, and a
-            // link without them fails on undefined symbols.
+            // `.tbd` files there carry the full runtime ABI, the C entry
+            // points (`swift_once` and friends) that ObjC++ code and the
+            // toolchain's compatibility libraries reference. The SDK's
+            // directory leads: a `-lswiftCore` resolves to the first match,
+            // and the toolchain's own, older copies of those `.tbd` files
+            // list only today's ABI, leaving the compatibility entry points
+            // undefined.
             library_search_paths: vec![
-                format!("Developer/Platforms/{platform}.platform/Developer/usr/lib"),
                 format!(
                     "Developer/Platforms/{platform}.platform/Developer/SDKs/{sdk}/usr/lib/swift"
                 ),
+                format!("Developer/Platforms/{platform}.platform/Developer/usr/lib"),
             ],
             swift_resources_path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
                 .to_owned(),

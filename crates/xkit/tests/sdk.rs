@@ -16,7 +16,7 @@ use xkit::sdk;
 fn the_version_string_names_the_epoch_and_pinned_releases() {
     assert_eq!(
         sdk::current_sdk_version(),
-        "epoch=14,darwinTools=1.1.0,oam=1.4.1"
+        "epoch=15,darwinTools=1.1.0,oam=1.4.1"
     );
 }
 
@@ -289,11 +289,12 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
     );
     assert_eq!(
         triples["arm64-apple-ios"]["librarySearchPaths"][0],
-        "Developer/Platforms/iPhoneOS.platform/Developer/usr/lib"
+        "Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/usr/lib/swift",
+        "the SDK's `.tbd` files carry the full ABI, so `-lswiftCore` must find them first"
     );
     assert_eq!(
         triples["arm64-apple-ios"]["librarySearchPaths"][1],
-        "Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/usr/lib/swift"
+        "Developer/Platforms/iPhoneOS.platform/Developer/usr/lib"
     );
 
     assert_eq!(
