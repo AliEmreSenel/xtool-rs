@@ -23,7 +23,7 @@ use crate::{Error, Result};
 
 /// Bumped whenever the builder's layout changes, so an installed SDK knows it
 /// has to be rebuilt.
-pub const SDK_EPOCH: u32 = 15;
+pub const SDK_EPOCH: u32 = 16;
 /// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
 pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
 /// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
@@ -492,6 +492,59 @@ const INFO_JSON: &str = r#"{
 ///
 /// Swift's swift-build backend assumes an Apple-flavoured librarian for Apple
 /// platforms, and accepts `llvm-lib` when it is named explicitly.
+/// The Swift runtime and overlay dylibs a Mach-O link needs. Swift objects
+/// carry their needs as autolink metadata, which the bundle's `ld64.lld`
+/// ignores for iOS, so every Swift link names the libraries itself.
+const SWIFT_LINK_LIBRARIES: [&str; 16] = [
+    "swiftCore",
+    "swift_Concurrency",
+    "swiftDispatch",
+    "swiftFoundation",
+    "swiftDarwin",
+    "swiftObjectiveC",
+    "swiftos",
+    "swiftXPC",
+    "swift_StringProcessing",
+    "swift_RegexParser",
+    "swiftObservation",
+    "swiftSynchronization",
+    "swiftDistributed",
+    "swift_DarwinFoundation1",
+    "swift_DarwinFoundation2",
+    "swift_DarwinFoundation3",
+];
+
+/// The libraries as JSON array elements. With `xlinker` each `-l` is wrapped
+/// so a Swift driver passes it to the linker.
+fn link_options(xlinker: bool) -> String {
+    SWIFT_LINK_LIBRARIES
+        .iter()
+        .map(|l| {
+            if xlinker {
+                format!("-Xlinker, \"-l{l}\"")
+            } else {
+                format!("\"-l{l}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+        .replace("-Xlinker, ", "\"-Xlinker\", ")
+}
+
+/// The toolset for the SwiftPM build, with the Swift libraries expanded.
+fn toolset_json() -> String {
+    TOOLSET_JSON
+        .replace("{LINK_LIBS}", &link_options(false))
+        .replace("{XLINKER_LIBS}", &link_options(true))
+}
+
+/// The toolset for the swift-build backend.
+fn toolset_swb_json() -> String {
+    TOOLSET_SWB_JSON
+        .replace("{LINK_LIBS}", &link_options(false))
+        .replace("{XLINKER_LIBS}", &link_options(true))
+}
+
 ///
 /// The compiler is named by path so SwiftBuild runs this bin's `swiftc`: a
 /// driver resolves the tools it runs - `swift-frontend` above all - beside
@@ -502,7 +555,8 @@ const TOOLSET_JSON: &str = r#"{
     "schemaVersion": "1.0",
     "rootPath": "toolset/bin",
     "linker": {
-        "path": "ld64.lld"
+        "path": "ld64.lld",
+        "extraCLIOptions": [{LINK_LIBS}]
     },
     "librarian": {
         "path": "llvm-lib"
@@ -512,7 +566,8 @@ const TOOLSET_JSON: &str = r#"{
         "extraCLIOptions": [
             "-Xfrontend", "-enable-cross-import-overlays",
             "-package-name", "xtool-package",
-            "-use-ld=lld"
+            "-use-ld=lld",
+            {XLINKER_LIBS}
         ]
     }
 }"#;
@@ -554,7 +609,8 @@ const TOOLSET_SWB_JSON: &str = r#"{
     "schemaVersion": "1.0",
     "rootPath": "toolset/bin",
     "linker": {
-        "path": "ld64.lld"
+        "path": "ld64.lld",
+        "extraCLIOptions": [{LINK_LIBS}]
     },
     "librarian": {
         "path": "llvm-lib"
@@ -562,7 +618,8 @@ const TOOLSET_SWB_JSON: &str = r#"{
     "swiftCompiler": {
         "path": "swiftc",
         "extraCLIOptions": [
-            "-Xfrontend", "-enable-cross-import-overlays"
+            "-Xfrontend", "-enable-cross-import-overlays",
+            {XLINKER_LIBS}
         ]
     }
 }"#;
@@ -1219,8 +1276,8 @@ impl Builder {
 
         println!("[Writing metadata]");
         std::fs::write(self.output.join("info.json"), INFO_JSON)?;
-        std::fs::write(self.output.join("toolset.json"), TOOLSET_JSON)?;
-        std::fs::write(self.output.join("toolset-swb.json"), TOOLSET_SWB_JSON)?;
+        std::fs::write(self.output.join("toolset.json"), toolset_json())?;
+        std::fs::write(self.output.join("toolset-swb.json"), toolset_swb_json())?;
 
         let triple = |platform: &str, sdk: &str| Triple {
             sdk_root_path: format!("Developer/Platforms/{platform}.platform/Developer/SDKs/{sdk}"),
@@ -1928,7 +1985,7 @@ mod path_tests {
                 "toolsetPaths":["toolset.json"]}}}"#,
         )
         .unwrap();
-        std::fs::write(bundle.join("toolset.json"), TOOLSET_JSON).unwrap();
+        std::fs::write(bundle.join("toolset.json"), toolset_json()).unwrap();
         let bin = bundle.join("toolset/bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("ld64.lld"), "#!/bin/sh\n").unwrap();

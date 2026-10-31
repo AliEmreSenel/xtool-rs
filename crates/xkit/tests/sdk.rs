@@ -16,7 +16,7 @@ use xkit::sdk;
 fn the_version_string_names_the_epoch_and_pinned_releases() {
     assert_eq!(
         sdk::current_sdk_version(),
-        "epoch=15,darwinTools=1.1.0,oam=1.4.1"
+        "epoch=16,darwinTools=1.1.0,oam=1.4.1"
     );
 }
 
@@ -246,6 +246,21 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
             .as_array()
             .unwrap()
             .contains(&serde_json::json!("-use-ld=lld"))
+    );
+    assert!(
+        json(&output.join("toolset.json"))["swiftCompiler"]["extraCLIOptions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("-lswiftCore")),
+        "the bundle's ld64.lld ignores Swift's autolink metadata for iOS, so
+         every Swift link names the runtime libraries itself"
+    );
+    assert!(
+        json(&output.join("toolset.json"))["linker"]["extraCLIOptions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("-lswiftCore")),
+        "a clang link of a Swift app binary needs the same libraries"
     );
     assert!(
         json(&output.join("toolset.json"))["swiftCompiler"]["extraCLIOptions"]
