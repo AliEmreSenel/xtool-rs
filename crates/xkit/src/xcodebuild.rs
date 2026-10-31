@@ -74,7 +74,6 @@ struct PackageFlags {
 struct PackageBuild {
     dir: PathBuf,
     scratch: PathBuf,
-    root: PathBuf,
     maps: Vec<PathBuf>,
     products: BTreeSet<String>,
 }
@@ -1077,6 +1076,31 @@ impl<'a> Context<'a> {
                     flags
                         .framework_dirs
                         .push(framework.parent().unwrap_or(dir.as_path()).to_path_buf());
+                    // macOS answers a framework's include in any case: its
+                    // filesystem is case-insensitive, so an app's
+                    // `#include <openssl/provider.h>` finds `OpenSSL.framework`
+                    // through the framework's headers. Linux is case-sensitive:
+                    // leave an alias beside the framework for the include's
+                    // spelling.
+                    let stem = framework
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let lower = stem.to_lowercase();
+                    if lower != stem {
+                        let alias = framework.with_file_name(format!("{lower}.framework"));
+                        if alias.symlink_metadata().is_err() {
+                            if let Err(e) = std::os::unix::fs::symlink(
+                                framework.file_name().unwrap_or_default(),
+                                &alias,
+                            ) {
+                                self.warn(format!(
+                                    "cannot alias {stem} for its lowercase includes: {e}"
+                                ));
+                            }
+                        }
+                    }
                     flags.frameworks.push(framework);
                     dynamic = true;
                 } else {
@@ -1157,7 +1181,6 @@ impl<'a> Context<'a> {
             PackageBuild {
                 dir: dir.clone(),
                 scratch: scratch.clone(),
-                root: root.clone(),
                 maps: source_module_maps(&root),
                 products: all,
             },
