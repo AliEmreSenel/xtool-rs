@@ -37,6 +37,23 @@ pub fn install(root: &Path, program: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Install the stubs in every checkout of a build's SourcePackages. A
+/// package's build compiles the targets of the packages it depends on, and
+/// SwiftBuild spawns the tool from the root of the dependency being built -
+/// not only from the root the build was asked for.
+pub fn install_all(checkouts: &Path, program: &Path) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(checkouts) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            install(&path, program)?;
+        }
+    }
+    Ok(())
+}
+
 /// Answer one tool's invocation: `xtool __resource-tool actool --version ...`.
 pub fn run(tool: &str, args: &[String]) -> Result<()> {
     match tool {

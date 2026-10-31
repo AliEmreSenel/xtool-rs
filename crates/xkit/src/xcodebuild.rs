@@ -1276,10 +1276,12 @@ impl<'a> Context<'a> {
         }
         // SwiftBuild spawns the resource tools from the package root, and
         // Linux carries none: leave a stub in a checkout of this build so a
-        // package's resources do not fail its build. A path package is the
+        // package's resources do not fail its build. Every checkout of the
+        // graph is armed, because a package's build compiles the targets of
+        // its dependencies too, from their roots. A path package is the
         // project's own directory, and is left untouched.
         if root.starts_with(&self.packages) {
-            resourcetools::install(&root, &std::env::current_exe()?)?;
+            resourcetools::install_all(&self.packages.join("checkouts"), &std::env::current_exe()?)?;
         }
         // Rebuilding one package for more products keeps the first ones: the
         // build is with the union, so no product is lost from the record.
