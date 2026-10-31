@@ -62,10 +62,7 @@ pub fn shims(names: &[String]) -> String {
          import Intents\n",
     );
     for name in names {
-        let _ = writeln!(
-            out,
-            "\n@objc public protocol {name}: NSObjectProtocol {{}}"
-        );
+        let _ = writeln!(out, "\n@objc public protocol {name}: NSObjectProtocol {{}}");
     }
     out
 }
@@ -184,7 +181,7 @@ impl Type {
         let _ = writeln!(
             out,
             "    public init(identifier: String, display: String) {{\n\
-             \x20   super.init(identifier: identifier, displayString: display, pronunciationHint: nil)\n\
+             \x20   super.init(identifier: identifier, display: display, pronunciationHint: nil)\n\
              \x20   }}"
         );
         for property in &self.properties {
