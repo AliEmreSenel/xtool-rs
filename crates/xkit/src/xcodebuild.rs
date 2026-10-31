@@ -1225,8 +1225,23 @@ impl<'a> Context<'a> {
         let executable = settings.executable_name();
         let layout = Layout::bundle(&dir, &executable, settings.info_plist().as_deref());
 
+        // Swift compiles before the phases run, the way Xcode orders a mixed
+        // target: the interface header its compile writes under `Generated`
+        // answers the Objective-C sources' `#import <Module-Swift.h>`, and
+        // the object it writes joins the link below.
         let mut swift = Vec::new();
+        for source in target.sources(settings) {
+            if source.kind == FileType::Swift {
+                swift.push(source.path);
+            }
+        }
         let mut objects = Vec::new();
+        if !swift.is_empty() {
+            let job = self.job(settings, work, target.kind());
+            let object = work.join(format!("{}.o", module_name(&settings.product_name())));
+            job.compile_swift(&swift, &object)?;
+            objects.push(object);
+        }
         let mut links = Vec::new();
         let mut icon = None;
         for phase in target.phases() {
@@ -1234,7 +1249,8 @@ impl<'a> Context<'a> {
                 Phase::Sources { .. } => {
                     for source in target.sources(settings) {
                         match source.kind {
-                            FileType::Swift => swift.push(source.path),
+                            // Swift compiled before the phases ran.
+                            FileType::Swift => {}
                             FileType::Metal => self.warn(format!(
                                 "no Metal compiler on Linux: not compiled: {}",
                                 source.path.display()
@@ -1260,12 +1276,11 @@ impl<'a> Context<'a> {
         // it, which is Xcode's implicit dependency at work.
         self.build_implicit(&links, settings.configuration())?;
         let binary = dir.join(&executable);
+        let job = self.job(settings, work, target.kind());
         if swift.is_empty() {
-            let job = self.job(settings, work, target.kind());
             job.link_c(&objects, &links, &binary)?;
         } else {
-            let job = self.job(settings, work, target.kind());
-            job.link_swift(&swift, &objects, &links, &binary)?;
+            job.link_swift(&objects, &links, &binary)?;
         }
 
         // A package product built as a dynamic library rides in the bundle,
@@ -1303,23 +1318,31 @@ impl<'a> Context<'a> {
             }
         }
 
+        // Swift compiles before the Objective-C sources read its interface
+        // header, the way Xcode orders a mixed target.
         let mut swift = Vec::new();
+        for source in target.sources(settings) {
+            if source.kind == FileType::Swift {
+                swift.push(source.path);
+            }
+        }
         let mut objects = Vec::new();
+        if !swift.is_empty() {
+            let object = work.join(format!("{}.o", module_name(&settings.product_name())));
+            let job = self.job(settings, work, target.kind());
+            job.compile_swift(&swift, &object)?;
+            objects.push(object);
+        }
         for source in target.sources(settings) {
             match source.kind {
-                FileType::Swift => swift.push(source.path),
+                // Swift compiled before the sources ran.
+                FileType::Swift => {}
                 FileType::Metal => self.warn(format!(
                     "no Metal compiler on Linux: not compiled: {}",
                     source.path.display()
                 )),
                 _ => objects.extend(self.compile_source(target, &source, settings, work)?),
             }
-        }
-        if !swift.is_empty() {
-            let object = work.join(format!("{}.o", module_name(&settings.product_name())));
-            let job = self.job(settings, work, target.kind());
-            job.compile_swift(&swift, &object)?;
-            objects.push(object);
         }
 
         let file = target
@@ -1956,35 +1979,13 @@ impl Job<'_> {
         cmd
     }
 
-    /// Compile every Swift source as one module and link the binary, the objects
-    /// and the libraries with it. One swiftc job is what makes a single-module
-    /// app work: `@main` is found, and the objects the bridging header exposed
-    /// are visible to it.
-    fn link_swift(
-        &self,
-        swift: &[PathBuf],
-        objects: &[PathBuf],
-        links: &[Link],
-        binary: &Path,
-    ) -> Result<()> {
+    /// Link a target whose Swift sources compiled to objects, with swiftc as
+    /// the driver: the Swift runtime the objects need and the entry point
+    /// they carry reach the link the way a Swift compile's own link job
+    /// would give them.
+    fn link_swift(&self, objects: &[PathBuf], links: &[Link], binary: &Path) -> Result<()> {
         check_files(links)?;
         let mut cmd = self.swift_base();
-        cmd.arg("-wmo");
-        // `main.swift` *is* the entry point when a target has one: passing
-        // `-parse-as-library` forbids the top-level code in it. A target whose
-        // entry is an `@main` type needs the flag, so it goes in without one.
-        if !swift
-            .iter()
-            .any(|source| source.file_name().is_some_and(|name| name == "main.swift"))
-        {
-            cmd.arg("-parse-as-library");
-        }
-        if let Some(level) = self.settings.swift_optimization() {
-            if !level.is_empty() {
-                cmd.arg(level);
-            }
-        }
-        cmd.args(swift);
         cmd.args(objects);
         // A package's static products are linked by path; its dynamic ones by
         // name, from the directory they were built in, and the rpath below is
@@ -2016,6 +2017,12 @@ impl Job<'_> {
         for flag in self.settings.other_ld_flags() {
             cmd.arg("-Xlinker").arg(flag);
         }
+        // Swift objects record the runtime they need as autolink metadata,
+        // which the bundle's ld64.lld ignores for iOS: the link names the
+        // libraries itself, as the toolset's SwiftPM links do.
+        for lib in crate::sdk::swift_link_libraries() {
+            cmd.arg("-Xlinker").arg(format!("-l{lib}"));
+        }
         // The platform's compiler-rt, as clang's driver ends a link with it.
         if let Some(runtime) = &self.sdk.runtime {
             cmd.arg("-Xlinker").arg(runtime);
@@ -2026,10 +2033,38 @@ impl Job<'_> {
         run(&mut cmd, "swiftc")
     }
 
-    /// Compile every Swift source of a library as one module, into one object.
+    /// Compile every Swift source of a module as one object, and write the
+    /// Objective-C interface header under `Generated`, the directory
+    /// `header_dirs` answers a bare include with. Xcode orders a mixed target
+    /// the same way: the Swift compile runs first and its `<Module>-Swift.h`
+    /// answers the Objective-C sources that import it.
     fn compile_swift(&self, swift: &[PathBuf], object: &Path) -> Result<()> {
         let mut cmd = self.swift_base();
         cmd.arg("-c").arg("-wmo");
+        // `main.swift` *is* the entry point when a target has one: passing
+        // `-parse-as-library` forbids the top-level code in it. A target whose
+        // entry is an `@main` type needs the flag, so it goes in without one.
+        if !swift
+            .iter()
+            .any(|source| source.file_name().is_some_and(|name| name == "main.swift"))
+        {
+            cmd.arg("-parse-as-library");
+        }
+        if let Some(level) = self.settings.swift_optimization() {
+            if !level.is_empty() {
+                cmd.arg(level);
+            }
+        }
+        let header = self.work.join("Generated").join(format!(
+            "{}-Swift.h",
+            module_name(&self.settings.product_name())
+        ));
+        std::fs::create_dir_all(
+            header
+                .parent()
+                .ok_or_else(|| Error::msg("the generated header has no directory"))?,
+        )?;
+        cmd.arg("-emit-objc-header-path").arg(header);
         cmd.args(swift);
         cmd.arg("-o").arg(object);
         tracing::debug!("compiling {} Swift sources", swift.len());

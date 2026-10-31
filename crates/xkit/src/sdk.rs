@@ -514,6 +514,13 @@ const SWIFT_LINK_LIBRARIES: [&str; 16] = [
     "swift_DarwinFoundation3",
 ];
 
+/// The Swift runtime and overlay libraries a Mach-O Swift link needs, for
+/// the links that run outside SwiftPM's toolset: xkit's own app-target links
+/// give the Swift objects a runtime no toolset file named them.
+pub fn swift_link_libraries() -> &'static [&'static str] {
+    &SWIFT_LINK_LIBRARIES
+}
+
 /// The libraries as JSON array elements. With `xlinker` each `-l` is wrapped
 /// so a Swift driver passes it to the linker.
 fn link_options(xlinker: bool) -> String {
