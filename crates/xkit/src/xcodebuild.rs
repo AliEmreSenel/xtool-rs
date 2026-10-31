@@ -62,6 +62,10 @@ struct PackageFlags {
     framework_dirs: Vec<PathBuf>,
     /// Binary-target frameworks: linked by name, embedded as bundles.
     frameworks: Vec<PathBuf>,
+    /// The objects behind the package's dynamic products: the build mirrors
+    /// them into the product directory, and an app binary binds their code
+    /// statically, as the toolchain's linker writes no export trie for iOS.
+    objects: Vec<PathBuf>,
 }
 
 /// One package's build: its product directory, the scratch the build wrote
@@ -998,35 +1002,69 @@ impl<'a> Context<'a> {
             if let Some(done) = self.package_builds.get(&id) {
                 flags.module_maps.extend(module_maps(&done.scratch));
             }
+            let mut dynamic = false;
             for name in names.intersection(&linked) {
                 let stem = dir.join(format!("lib{name}"));
                 let archive = stem.with_extension("a");
                 let dylib = stem.with_extension("dylib");
                 let so = stem.with_extension("so");
-                let framework = dir.join(format!("{name}.framework"));
+                let framework = dir
+                    .join(format!("{name}.framework"))
+                    .is_dir()
+                    .then(|| dir.join(format!("{name}.framework")))
+                    .or_else(|| {
+                        // The swift-build backend writes frameworks into the
+                        // `PackageFrameworks` directory below the products,
+                        // not among them.
+                        let nested = dir
+                            .join("PackageFrameworks")
+                            .join(format!("{name}.framework"));
+                        nested.is_dir().then_some(nested)
+                    });
                 if archive.is_file() {
                     flags.archives.push(archive);
                 } else if dylib.is_file() {
                     flags.lib_dirs.push(dir.clone());
                     flags.libs.push(name.clone());
                     flags.dylibs.push(dylib);
+                    dynamic = true;
                 } else if so.is_file() {
                     // The stack names Mach-O dylibs `lib<name>.so`, the naming
                     // the Android toolchain has always used.
                     flags.lib_dirs.push(dir.clone());
                     flags.libs.push(name.clone());
                     flags.dylibs.push(so);
-                } else if framework.is_dir() {
+                    dynamic = true;
+                } else if let Some(framework) = framework {
                     // A binary target arrives as a framework bundle: the driver
-                    // links it by name from the product directory, and the
-                    // bundle carries the whole directory.
-                    flags.framework_dirs.push(dir.clone());
+                    // links it by name from the directory that holds it, and
+                    // the bundle carries the whole directory.
+                    flags
+                        .framework_dirs
+                        .push(framework.parent().unwrap_or(dir.as_path()).to_path_buf());
                     flags.frameworks.push(framework);
+                    dynamic = true;
                 } else {
                     self.warn(format!("the package build has no product named {name}"));
                 }
             }
+            // The toolchain's linker writes no export trie for the dylibs it
+            // links for iOS, so an app binary cannot bind their symbols at a
+            // dynamic link; it takes the package's code statically instead.
+            // Every object the build compiled is under the intermediates,
+            // dependency targets included: the product's whole closure.
+            if dynamic {
+                if let Some(done) = self.package_builds.get(&id) {
+                    collect_objects(
+                        &done.scratch.join("out/Intermediates.noindex"),
+                        &mut flags.objects,
+                    );
+                }
+            }
         }
+        // Directory walks arrive in whatever order the filesystem keeps, and
+        // the link's symbol resolution should not depend on it.
+        flags.objects.sort();
         flags
     }
 
@@ -1987,6 +2025,9 @@ impl Job<'_> {
         check_files(links)?;
         let mut cmd = self.swift_base();
         cmd.args(objects);
+        // The package's objects come after the target's own: they carry the
+        // code its dylibs would have exported.
+        cmd.args(&self.pkgs.objects);
         // A package's static products are linked by path; its dynamic ones by
         // name, from the directory they were built in, and the rpath below is
         // where the bundle's `Frameworks` directory answers them at run time.
@@ -2086,6 +2127,12 @@ impl Job<'_> {
             cmd.arg("-L").arg(path);
         }
         cmd.args(objects);
+        // The package's objects come after the target's own: they carry the
+        // code its dylibs would have exported.
+        cmd.args(&self.pkgs.objects);
+        cmd.args(&self.pkgs.objects);
+        // The package's objects come after the target's own: they carry the
+        // code its dylibs would have exported.
         // A package's static products link by path; its dynamic ones by name,
         // from the directory they were built in.
         cmd.args(&self.pkgs.archives);
@@ -2353,6 +2400,19 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Every object file under one directory, recursively: the code a package's
+/// build compiled, which is what its dynamic products are made of.
+fn collect_objects(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_objects(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "o") {
+            out.push(path);
+        }
+    }
 }
 
 /// One clang flag for the importer. swiftc's `-Xcc` carries a single argument,
