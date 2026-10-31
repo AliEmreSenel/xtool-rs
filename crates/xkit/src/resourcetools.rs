@@ -182,58 +182,35 @@ fn languages(catalog: &serde_json::Value) -> Vec<String> {
 }
 
 /// The tool's own version probe answer, in the format the probe asks for.
-fn version(tool: &str) -> &'static str {
+///
+/// The build decodes the answer into its own record, not into a free dict:
+/// it looks for a dict keyed by the tool's name - `com.apple.actool.version`
+/// for the tool standing as `actool` - and reads the two versions under it.
+/// An answer carrying the keys the old tool printed (`productVersion` and
+/// friends) is a record it cannot find, and the package build dies with
+/// "Failed to decode version info". A string catalog's tool is not probed
+/// this way, so it answers a plain line.
+fn version(tool: &str) -> String {
     match tool {
-        "ibtool" => IBTOOL_VERSION,
-        "xcstringstool" => "xcstringstool version 15.4 (15F31d)\n",
-        _ => ACTOOL_VERSION,
+        "xcstringstool" => "xcstringstool version 15.4 (15F31d)\n".to_owned(),
+        _ => format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.{tool}.version</key>
+	<dict>
+		<key>bundle-version</key>
+		<string>15.4</string>
+		<key>short-bundle-version</key>
+		<string>15.4</string>
+	</dict>
+</dict>
+</plist>
+"#
+        ),
     }
 }
-
-/// `actool --version --output-format xml1`, as the real tool answers. The
-/// build decodes every key the real answer carries, so the stub answers all
-/// of them: `productUserVersionString` is one it refuses to build without.
-const ACTOOL_VERSION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>actoolVersionComponents</key>
-	<array>
-		<integer>1</integer>
-		<integer>333</integer>
-	</array>
-	<key>buildVersion</key>
-	<string>15F31d</string>
-	<key>productUserVersionString</key>
-	<string>15.4</string>
-	<key>productVersion</key>
-	<string>235164</string>
-</dict>
-</plist>
-"#;
-
-/// `ibtool --version --output-format xml1`, as the real tool answers. The
-/// build decodes every key the real answer carries.
-const IBTOOL_VERSION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>com.apple.ibtool.document-formats</key>
-	<dict>
-		<key>storyboard</key>
-		<real>1.0</real>
-		<key>xib</key>
-		<real>1.0</real>
-	</dict>
-	<key>buildVersion</key>
-	<string>15F31d</string>
-	<key>productUserVersionString</key>
-	<string>15.4</string>
-	<key>productVersion</key>
-	<string>235164</string>
-</dict>
-</plist>
-"#;
 
 /// The partial Info.plist a resource compile leaves for the bundle's plist.
 const EMPTY_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -347,9 +324,18 @@ mod tests {
     }
 
     #[test]
-    fn the_version_probe_answers_as_xml_plist() {
-        // The probe must be parseable by the build: a dict carrying a version.
-        assert!(version("actool").contains("<key>productVersion</key>"));
-        assert!(version("ibtool").contains("<key>productVersion</key>"));
+    fn the_version_probe_answers_the_record_the_build_decodes() {
+        // The build decodes the answer as a record keyed by the tool's name,
+        // carrying the two versions it reads. An answer without them dies at
+        // the probe: "Failed to decode version info".
+        for tool in ["actool", "ibtool"] {
+            let answer = version(tool);
+            assert!(
+                answer.contains(&format!("<key>com.apple.{tool}.version</key>")),
+                "{tool} names its own record: {answer}"
+            );
+            assert!(answer.contains("<key>bundle-version</key>"), "{tool}");
+            assert!(answer.contains("<key>short-bundle-version</key>"), "{tool}");
+        }
     }
 }
