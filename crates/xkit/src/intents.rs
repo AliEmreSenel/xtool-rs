@@ -246,7 +246,7 @@ impl Intent {
             let resolution = resolution_type(&parameter.kind)?;
             let _ = writeln!(
                 requirements,
-                "    @objc optional func resolve{name}(for intent: {class}, with completion: @escaping ({resolution}) -> Void)"
+                "    func resolve{name}(for intent: {class}, with completion: @escaping ({resolution}) -> Void)"
             );
             let _ = writeln!(
                 defaults,
@@ -259,7 +259,7 @@ impl Intent {
             if let Some(object) = &parameter.object {
                 let _ = writeln!(
                     requirements,
-                    "    @objc optional func default{name}(for intent: {class}) -> {object}?"
+                    "    func default{name}(for intent: {class}) -> {object}?"
                 );
                 let _ = writeln!(
                     defaults,
@@ -270,7 +270,7 @@ impl Intent {
                 if parameter.enumerable {
                     let _ = writeln!(
                         requirements,
-                        "    @objc optional func provide{name}OptionsCollection(for intent: {class}, with completion: @escaping (INObjectCollection<{object}>?, (any Error)?) -> Void)"
+                        "    func provide{name}OptionsCollection(for intent: {class}, with completion: @escaping (INObjectCollection<{object}>?, (any Error)?) -> Void)"
                     );
                     let _ = writeln!(
                         defaults,
