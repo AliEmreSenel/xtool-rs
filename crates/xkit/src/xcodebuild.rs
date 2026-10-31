@@ -213,6 +213,30 @@ fn module_maps(scratch: &Path) -> Vec<PathBuf> {
     maps
 }
 
+/// The module a module map defines: its first `module <name>` declaration,
+/// `framework module` included. A dependency built for two packages leaves
+/// the same module in both scratches, and clang defines a module once.
+fn module_map_name(map: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(map).ok()?;
+    for line in text.lines() {
+        for keyword in ["framework module", "module"] {
+            let Some(rest) = line.trim().strip_prefix(keyword) else {
+                continue;
+            };
+            // The keyword is one word: `module-map` and `module-blocklist`
+            // are not declarations.
+            if !rest.starts_with([' ', '\t', '{', ':']) {
+                continue;
+            }
+            let name = rest.trim().split([' ', '\t', '{', ':']).next()?;
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// The directory a scratch build's products for one configuration live in.
 /// The swift-build backend writes them under `out/Products`, named by the
 /// configuration, platform and architecture (`Release-iphoneos-arm64`), and
@@ -1165,14 +1189,37 @@ impl<'a> Context<'a> {
         for list in [
             &mut flags.modules,
             &mut flags.includes,
-            &mut flags.module_maps,
             &mut flags.framework_dirs,
         ] {
             list.sort();
             list.dedup();
         }
+        // A dependency built for two packages leaves its module map in both
+        // scratches. clang defines a module once, so one map of each name
+        // enters the compile: the paths are sorted, so every compile reads
+        // the same copy.
+        flags.module_maps.sort();
+        let mut module_names: BTreeSet<String> = BTreeSet::new();
+        flags.module_maps.retain(|map| match module_map_name(map) {
+            Some(name) => module_names.insert(name),
+            None => true,
+        });
+        // The same object built for two packages enters a link once: its name
+        // carries its module and its size its code, so the first path of each
+        // pair answers.
         flags.objects.sort();
-        flags.objects.dedup();
+        let mut code: BTreeSet<(String, u64)> = BTreeSet::new();
+        flags.objects.retain(|object| {
+            let name = object
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let size = std::fs::metadata(object)
+                .map(|m| m.len())
+                .unwrap_or_default();
+            code.insert((name, size))
+        });
         flags
     }
 
