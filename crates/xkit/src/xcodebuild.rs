@@ -1847,6 +1847,11 @@ impl Job<'_> {
         for dir in &self.pkgs.includes {
             cmd.arg("-I").arg(dir);
         }
+        // A binary target's headers answer `#include <Name/Name.h>` from the
+        // framework, the same search path the link's `-F` names.
+        for dir in &self.pkgs.framework_dirs {
+            cmd.arg("-F").arg(dir);
+        }
         for map in &self.pkgs.module_maps {
             // clang's driver takes the path joined to the flag: passed as a
             // separate argument, `-fmodule-map-file` is an unknown argument,
@@ -1923,6 +1928,13 @@ impl Job<'_> {
         for dir in &self.pkgs.includes {
             cmd.arg("-I").arg(dir);
             clang_flag(&mut cmd, "-I", dir);
+        }
+        // The framework's headers answer `#include <Name/Name.h>`, and its
+        // clang module answers `import Name`, from this search path - in the
+        // importer's view as well as swiftc's.
+        for dir in &self.pkgs.framework_dirs {
+            cmd.arg("-F").arg(dir);
+            clang_flag(&mut cmd, "-F", dir);
         }
         for map in &self.pkgs.module_maps {
             // Joined, not a pair: clang's driver knows only the `=` form.
