@@ -94,13 +94,17 @@ fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 /// An asset catalog's compile: the archive the task declares, in the
-/// directory it was told to write.
+/// directory it was told to write, and the dependency file naming what the
+/// catalog was built from - the link task reads it, and fails on its absence.
 fn catalog(args: &[String]) -> Result<()> {
     let Some(dir) = value(args, "--compile") else {
         return Ok(());
     };
     std::fs::create_dir_all(dir)?;
     std::fs::write(Path::new(dir).join("Assets.car"), "")?;
+    if let Some(path) = value(args, "--export-dependency-info") {
+        std::fs::write(path, "")?;
+    }
     Ok(())
 }
 
@@ -265,6 +269,7 @@ mod tests {
         let dir = temp("catalog");
         let out = dir.join("out");
         let plist = dir.join("partial.plist");
+        let deps = dir.join("deps");
         run(
             "actool",
             &[
@@ -272,11 +277,15 @@ mod tests {
                 out.display().to_string(),
                 "--output-partial-info-plist".to_owned(),
                 plist.display().to_string(),
+                "--export-dependency-info".to_owned(),
+                deps.display().to_string(),
             ],
         )
         .expect("answers");
         assert!(out.join("Assets.car").is_file());
         assert!(plist.is_file());
+        // The link task reads the dependency file; its absence fails the task.
+        assert!(deps.is_file());
     }
 
     #[test]
