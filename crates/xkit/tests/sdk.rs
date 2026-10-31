@@ -16,7 +16,7 @@ use xkit::sdk;
 fn the_version_string_names_the_epoch_and_pinned_releases() {
     assert_eq!(
         sdk::current_sdk_version(),
-        "epoch=5,darwinTools=1.1.0,oam=1.4.1"
+        "epoch=13,darwinTools=1.1.0,oam=1.4.1"
     );
 }
 
@@ -180,6 +180,7 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
     let dir = tempfile::tempdir().unwrap();
     let toolset = fake_toolset(dir.path());
     let macros = fake_macros(dir.path());
+    let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
     let output = dir.path().join("out/darwin.xtoolsdk");
@@ -188,7 +189,7 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
         output: output.clone(),
         arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildSlim,
-        overrides: overrides(&toolset, &macros),
+        overrides: overrides(&toolset, &macros, &clang),
     };
     builder.build().await.unwrap();
 
@@ -315,10 +316,10 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
         .exists(),
         "prebuilt modules are excluded"
     );
-    assert!(
-        !dev.join("Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/include")
-            .exists(),
-        "the host's clang resource dir is copied in at install"
+    assert_eq!(
+        read(&dev.join("Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/include/stdarg.h")),
+        "builtin stdarg",
+        "the clang builtin headers ride inside the bundle"
     );
 
     for platform in ["iPhoneOS", "MacOSX", "iPhoneSimulator"] {
@@ -402,6 +403,7 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
     let dir = tempfile::tempdir().unwrap();
     let toolset = fake_toolset(dir.path());
     let macros = fake_macros(dir.path());
+    let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
     let output = dir.path().join("normal");
@@ -410,7 +412,7 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
         output: output.clone(),
         arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildNormal,
-        overrides: overrides(&toolset, &macros),
+        overrides: overrides(&toolset, &macros, &clang),
     };
     builder.build().await.unwrap();
 

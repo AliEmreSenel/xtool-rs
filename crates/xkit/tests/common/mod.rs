@@ -115,12 +115,20 @@ pub fn fake_xcode(root: &Path) -> PathBuf {
     app
 }
 
-/// The downloads, served from local directories.
-pub fn overrides(toolset: &Path, macros: &Path) -> xkit::sdk::Overrides {
+/// The downloads and the clang builtin headers, served from local directories.
+pub fn overrides(toolset: &Path, macros: &Path, clang_headers: &Path) -> xkit::sdk::Overrides {
     xkit::sdk::Overrides {
         toolset: Some(toolset.to_path_buf()),
         macros: Some(macros.to_path_buf()),
+        clang_headers: Some(clang_headers.to_path_buf()),
     }
+}
+
+/// Stand-in clang builtin headers, so a build needs no Swift toolchain.
+pub fn fake_clang_headers(root: &Path) -> PathBuf {
+    let dir = root.join("clang-headers");
+    touch(&dir.join("stdarg.h"), "builtin stdarg");
+    dir
 }
 
 /// A toolset directory as the release archive unpacks it.

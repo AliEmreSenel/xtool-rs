@@ -322,6 +322,7 @@ async fn a_slim_sdk_is_built_from_an_installer() {
     let dir = tempfile::tempdir().unwrap();
     let toolset = fake_toolset(dir.path());
     let macros = fake_macros(dir.path());
+    let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
     let xip_path = dir.path().join("Xcode.xip");
@@ -337,7 +338,7 @@ async fn a_slim_sdk_is_built_from_an_installer() {
         output: output.clone(),
         arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildSlim,
-        overrides: overrides(&toolset, &macros),
+        overrides: overrides(&toolset, &macros, &clang),
     };
     builder.build().await.unwrap();
 
@@ -383,6 +384,7 @@ async fn an_installer_cannot_update_an_installed_sdk() {
     let dir = tempfile::tempdir().unwrap();
     let toolset = fake_toolset(dir.path());
     let macros = fake_macros(dir.path());
+    let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
     let xip_path = dir.path().join("Xcode.xip");
@@ -393,7 +395,7 @@ async fn an_installer_cannot_update_an_installed_sdk() {
         output: dir.path().join("out"),
         arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::Update,
-        overrides: overrides(&toolset, &macros),
+        overrides: overrides(&toolset, &macros, &clang),
     };
     let error = builder.build().await.unwrap_err().to_string();
     assert_eq!(error, "Can't update with xip input");
@@ -405,6 +407,7 @@ async fn a_normal_sdk_from_an_installer_keeps_the_app_it_unpacked() {
     let dir = tempfile::tempdir().unwrap();
     let toolset = fake_toolset(dir.path());
     let macros = fake_macros(dir.path());
+    let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
     let xip_path = dir.path().join("Xcode.xip");
@@ -416,7 +419,7 @@ async fn a_normal_sdk_from_an_installer_keeps_the_app_it_unpacked() {
         output: output.clone(),
         arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildNormal,
-        overrides: overrides(&toolset, &macros),
+        overrides: overrides(&toolset, &macros, &clang),
     };
     builder.build().await.unwrap();
 
