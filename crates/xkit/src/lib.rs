@@ -20,6 +20,7 @@
 pub mod ds;
 pub mod error;
 pub mod gs;
+pub mod intents;
 pub mod lsp;
 pub mod macho;
 pub mod mig;

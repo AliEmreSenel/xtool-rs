@@ -32,6 +32,7 @@ use std::rc::Rc;
 use plist::{Dictionary, Value};
 use serde::Deserialize;
 
+use crate::intents;
 use crate::pack::{self, AppBundle};
 use crate::pbxproj::{
     self, Dependency, FileType, Link, Phase, Project, Requirement, Rule, Settings, Source, Target,
@@ -1458,12 +1459,7 @@ impl<'a> Context<'a> {
         // target: the interface header its compile writes under `Generated`
         // answers the Objective-C sources' `#import <Module-Swift.h>`, and
         // the object it writes joins the link below.
-        let mut swift = Vec::new();
-        for source in target.sources(settings) {
-            if source.kind == FileType::Swift {
-                swift.push(source.path);
-            }
-        }
+        let swift = self.swift_sources(target, settings, work)?;
         let mut objects = Vec::new();
         if !swift.is_empty() {
             let job = self.job(settings, work, target.kind());
@@ -1478,8 +1474,9 @@ impl<'a> Context<'a> {
                 Phase::Sources { .. } => {
                     for source in target.sources(settings) {
                         match source.kind {
-                            // Swift compiled before the phases ran.
-                            FileType::Swift => {}
+                            // Swift, and the Swift an intent definition
+                            // generated, compiled before the phases ran.
+                            FileType::Swift | FileType::IntentDefinition => {}
                             FileType::Metal => self.warn(format!(
                                 "no Metal compiler on Linux: not compiled: {}",
                                 source.path.display()
@@ -1549,12 +1546,7 @@ impl<'a> Context<'a> {
 
         // Swift compiles before the Objective-C sources read its interface
         // header, the way Xcode orders a mixed target.
-        let mut swift = Vec::new();
-        for source in target.sources(settings) {
-            if source.kind == FileType::Swift {
-                swift.push(source.path);
-            }
-        }
+        let swift = self.swift_sources(target, settings, work)?;
         let mut objects = Vec::new();
         if !swift.is_empty() {
             let object = work.join(format!("{}.o", module_name(&settings.product_name())));
@@ -1564,8 +1556,9 @@ impl<'a> Context<'a> {
         }
         for source in target.sources(settings) {
             match source.kind {
-                // Swift compiled before the sources ran.
-                FileType::Swift => {}
+                // Swift, and the Swift an intent definition generated,
+                // compiled before the sources ran.
+                FileType::Swift | FileType::IntentDefinition => {}
                 FileType::Metal => self.warn(format!(
                     "no Metal compiler on Linux: not compiled: {}",
                     source.path.display()
@@ -1644,6 +1637,38 @@ impl<'a> Context<'a> {
             }
         }
         Ok(Product::Nothing)
+    }
+
+    /// The Swift a target's sources build: its own files, and the code its
+    /// intent definitions declare. Xcode runs `intentbuilderc` to write that
+    /// code, a tool of the macOS toolchain a Linux build has no copy of, so
+    /// the classes are generated from the definition here.
+    fn swift_sources(
+        &self,
+        target: &Target,
+        settings: &Settings,
+        work: &Path,
+    ) -> Result<Vec<PathBuf>> {
+        let mut swift = Vec::new();
+        for source in target.sources(settings) {
+            match source.kind {
+                FileType::Swift => swift.push(source.path),
+                FileType::IntentDefinition => {
+                    swift.push(self.generate_intents(&source.path, work)?)
+                }
+                _ => {}
+            }
+        }
+        Ok(swift)
+    }
+
+    /// Write the Swift of one intent definition, and name the file it went to.
+    fn generate_intents(&self, path: &Path, work: &Path) -> Result<PathBuf> {
+        let dir = work.join("Generated");
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(path.file_stem().unwrap_or_default());
+        std::fs::write(&file, intents::generate(&std::fs::read(path)?)?)?;
+        Ok(file)
     }
 
     /// Compile one source of a sources phase. A file a build rule claims is not
@@ -2338,9 +2363,6 @@ impl Job<'_> {
         // The package's objects come after the target's own: they carry the
         // code its dylibs would have exported.
         cmd.args(&self.pkgs.objects);
-        cmd.args(&self.pkgs.objects);
-        // The package's objects come after the target's own: they carry the
-        // code its dylibs would have exported.
         // A package's static products link by path; its dynamic ones by name,
         // from the directory they were built in.
         cmd.args(&self.pkgs.archives);

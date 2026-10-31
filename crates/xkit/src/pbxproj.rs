@@ -1775,6 +1775,9 @@ pub enum FileType {
     /// A Mach interface definition. Not compiled: a build rule runs `mig` over
     /// it to write the C file and headers the phases then read.
     Mig,
+    /// An intent definition. Not compiled as it stands: the Swift its classes
+    /// are built from is generated before the target's Swift compiles.
+    IntentDefinition,
     /// App bundle, app extension, app clip: a product, not an input.
     Product,
     Other,
@@ -1806,6 +1809,9 @@ impl FileType {
             ) => return Product,
             Some("wrapper.cfbundle" | "wrapper.plug-in" | "folder") => return Bundle,
             Some("sourcecode.mig") => return Mig,
+            Some("file.intentdefinition" | "text.json.intentdefinition") => {
+                return IntentDefinition
+            }
             _ => {}
         }
         // Xcode infers the type from the extension when the file carries none.
@@ -1827,6 +1833,7 @@ impl FileType {
             "plist" | "xcprivacy" => Plist,
             "bundle" => Bundle,
             "defs" => Mig,
+            "intentdefinition" => IntentDefinition,
             "app" | "appex" | "appclip" => Product,
             _ => Other,
         }
@@ -1844,6 +1851,8 @@ impl FileType {
                 | FileType::Metal
                 | FileType::Assembly
                 | FileType::Mig
+                // The Swift its classes are built from is generated, then compiled.
+                | FileType::IntentDefinition
         )
     }
 
@@ -1867,6 +1876,7 @@ impl FileType {
             Plist => "text.plist.xml",
             Bundle => "wrapper.cfbundle",
             Mig => "sourcecode.mig",
+            IntentDefinition => "file.intentdefinition",
             Product => "wrapper.application",
             Other => "file",
         }
@@ -2480,6 +2490,16 @@ mod tests {
         assert!(FileType::from_pbx(Some("sourcecode.asm"), "x.s").is_compilable());
         assert!(FileType::from_pbx(None, "setjmp.S").is_compilable());
         assert_eq!(FileType::from_pbx(None, "libresolv.tbd"), FileType::Dylib);
+    }
+
+    #[test]
+    fn an_intent_definition_is_compiled_as_generated_swift() {
+        let kind = FileType::from_pbx(Some("file.intentdefinition"), "Intent.intentdefinition");
+        assert_eq!(kind, FileType::IntentDefinition);
+        assert_eq!(FileType::from_pbx(None, "Intent.intentdefinition"), kind);
+        // The sources phase has it to compile, as the generated Swift.
+        assert!(kind.is_compilable());
+        assert_eq!(kind.pbx_name(), "file.intentdefinition");
     }
 
     #[test]
