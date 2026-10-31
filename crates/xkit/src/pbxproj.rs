@@ -1630,7 +1630,7 @@ impl<'a> ProductDependency<'a> {
 
     /// The product's name, as the package spells it.
     pub fn product_name(&self) -> &str {
-        self.dict.str("name").unwrap_or_default()
+        self.dict.str("productName").unwrap_or_default()
     }
 
     /// The package reference the product belongs to.
@@ -2199,7 +2199,7 @@ mod tests {
 		};
 		AA30 = {
 			isa = XCSwiftPackageProductDependency;
-			name = BitCollections;
+			productName = BitCollections;
 			package = AA50;
 		};
 		AA40 = {isa = PBXSourcesBuildPhase; files = (); };
