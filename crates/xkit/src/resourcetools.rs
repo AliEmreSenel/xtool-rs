@@ -164,12 +164,32 @@ fn interface(args: &[String]) -> Result<()> {
 
 /// A string catalog's compile: one `.strings` per language the catalog
 /// declares, in the layouts Xcode's naming has for them. The dry run is a
-/// probe: it reads the catalog and writes nothing.
+/// probe: it reads the catalog and writes nothing. The symbol generation is
+/// a different verb: the module's compile lists the Swift source it names,
+/// so leave a compilable file at that path.
 fn strings(args: &[String]) -> Result<()> {
     let Some(dir) = value(args, "--output-directory") else {
         return Ok(());
     };
     if args.iter().any(|arg| arg == "--dry-run") {
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "generate-symbols") {
+        // The task names its output after the catalog, in the directory it
+        // was given. A catalog whose code uses no symbols compiles to a
+        // source with no declarations.
+        for input in args.iter().filter(|arg| arg.ends_with(".xcstrings")) {
+            let base = Path::new(input.as_str())
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(
+                Path::new(dir).join(format!("GeneratedStringSymbols_{base}.swift")),
+                "// xtool: no string symbols.\n",
+            )?;
+        }
         return Ok(());
     }
     for input in args.iter().filter(|arg| arg.ends_with(".xcstrings")) {
@@ -345,6 +365,31 @@ mod tests {
         // in a directory that does not exist until the tool makes it.
         assert!(swift.is_file());
         assert!(index.is_file());
+    }
+
+    #[test]
+    fn a_string_symbols_task_leaves_the_source_the_compile_lists() {
+        let dir = temp("stringsymbols");
+        let catalog = dir.join("Localizable.xcstrings");
+        std::fs::write(&catalog, r#"{"sourceLanguage":"en","version":"1.0"}"#).expect("write");
+        let out = dir.join("DerivedSources");
+        run(
+            "xcstringstool",
+            &[
+                "generate-symbols".to_owned(),
+                "--language".to_owned(),
+                "swift".to_owned(),
+                "--output-directory".to_owned(),
+                out.display().to_string(),
+                catalog.display().to_string(),
+            ],
+        )
+        .expect("answers");
+        // The task names its output after the catalog; the module's compile
+        // lists that source among its inputs.
+        assert!(out
+            .join("GeneratedStringSymbols_Localizable.swift")
+            .is_file());
     }
 
     #[test]
