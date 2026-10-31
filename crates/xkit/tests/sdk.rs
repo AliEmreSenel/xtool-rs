@@ -16,7 +16,7 @@ use xkit::sdk;
 fn the_version_string_names_the_epoch_and_pinned_releases() {
     assert_eq!(
         sdk::current_sdk_version(),
-        "epoch=13,darwinTools=1.1.0,oam=1.4.1"
+        "epoch=14,darwinTools=1.1.0,oam=1.4.1"
     );
 }
 
@@ -248,6 +248,14 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
             .contains(&serde_json::json!("-use-ld=lld"))
     );
     assert!(
+        json(&output.join("toolset.json"))["swiftCompiler"]["extraCLIOptions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("xtool-package")),
+        "SwiftBuild's Linux plan carries no package name, so a package's
+         `package`-access sources fail to compile"
+    );
+    assert!(
         !json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]
             .as_array()
             .unwrap()
@@ -282,6 +290,10 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
     assert_eq!(
         triples["arm64-apple-ios"]["librarySearchPaths"][0],
         "Developer/Platforms/iPhoneOS.platform/Developer/usr/lib"
+    );
+    assert_eq!(
+        triples["arm64-apple-ios"]["librarySearchPaths"][1],
+        "Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/usr/lib/swift"
     );
 
     assert_eq!(

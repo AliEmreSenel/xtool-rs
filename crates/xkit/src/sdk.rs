@@ -23,7 +23,7 @@ use crate::{Error, Result};
 
 /// Bumped whenever the builder's layout changes, so an installed SDK knows it
 /// has to be rebuilt.
-pub const SDK_EPOCH: u32 = 13;
+pub const SDK_EPOCH: u32 = 14;
 /// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
 pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
 /// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
@@ -511,6 +511,7 @@ const TOOLSET_JSON: &str = r#"{
         "path": "swiftc",
         "extraCLIOptions": [
             "-Xfrontend", "-enable-cross-import-overlays",
+            "-package-name", "xtool-package",
             "-use-ld=lld"
         ]
     }
@@ -1226,9 +1227,18 @@ impl Builder {
             include_search_paths: vec![format!(
                 "Developer/Platforms/{platform}.platform/Developer/usr/lib"
             )],
-            library_search_paths: vec![format!(
-                "Developer/Platforms/{platform}.platform/Developer/usr/lib"
-            )],
+            // The SDK's own Swift libraries. The driver builds its search
+            // paths from the toolset's install directory, which on Linux is a
+            // host directory, and never adds the SDK's `usr/lib/swift`: the
+            // `.tbd` files there carry the runtime's C entry points
+            // (`swift_once` and friends) that ObjC++ code references, and a
+            // link without them fails on undefined symbols.
+            library_search_paths: vec![
+                format!("Developer/Platforms/{platform}.platform/Developer/usr/lib"),
+                format!(
+                    "Developer/Platforms/{platform}.platform/Developer/SDKs/{sdk}/usr/lib/swift"
+                ),
+            ],
             swift_resources_path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
                 .to_owned(),
             swift_static_resources_path:
