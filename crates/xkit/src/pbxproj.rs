@@ -324,6 +324,29 @@ impl Project {
         })
     }
 
+    /// One package reference by its object id.
+    pub fn package_reference(&self, id: &str) -> Option<PackageReference<'_>> {
+        let dict = self.object(id)?;
+        matches!(
+            dict.str("isa").unwrap_or_default(),
+            "XCRemoteSwiftPackageReference" | "XCLocalSwiftPackageReference"
+        )
+        .then(|| PackageReference {
+            id: id.to_owned(),
+            dict,
+        })
+    }
+
+    /// One package product dependency by its object id.
+    pub fn product_dependency(&self, id: &str) -> Option<ProductDependency<'_>> {
+        let dict = self.object(id)?;
+        (dict.str("isa")? == "XCSwiftPackageProductDependency").then(|| ProductDependency {
+            id: id.to_owned(),
+            dict,
+            project: self,
+        })
+    }
+
     /// What a `PBXTargetDependency` points at. A container portal naming the
     /// project itself refers to a target here; one naming a nested
     /// `.xcodeproj` refers to a target of that project.
@@ -550,6 +573,17 @@ impl<'a> Target<'a> {
             .collect()
     }
 
+    /// The package products this target imports.
+    pub fn product_dependencies(&self) -> Vec<ProductDependency<'a>> {
+        self.dict
+            .array("packageProductDependencies")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| id.as_string())
+            .filter_map(|id| self.project.product_dependency(id))
+            .collect()
+    }
+
     /// What this target builds, and how.
     pub fn kind(&self) -> TargetKind {
         use TargetKind::*;
@@ -731,7 +765,8 @@ impl<'a> Target<'a> {
             settings.built_products(),
             settings.developer_dir(),
         );
-        self.files(PhaseKind::Frameworks, &locator)
+        let mut links: Vec<Link> = self
+            .files(PhaseKind::Frameworks, &locator)
             .into_iter()
             .filter_map(|(file, build_file)| {
                 let name = file.file_name();
@@ -756,7 +791,23 @@ impl<'a> Target<'a> {
                     _ => None,
                 }
             })
-            .collect()
+            .collect();
+        // A frameworks entry that carries a `productRef` and no file reference
+        // links a product of a Swift package, which comes from the package's
+        // build, not from a file the project points at.
+        if let Some(phase) = self.phase(PhaseKind::Frameworks) {
+            for build_file in phase.files() {
+                if build_file.file_ref().is_some() {
+                    continue;
+                }
+                if let Some(product) = build_file.product_ref() {
+                    links.push(Link::Package {
+                        name: product.product_name().to_owned(),
+                    });
+                }
+            }
+        }
+        links
     }
 
     /// The resource files of the resources phase.
@@ -1510,6 +1561,82 @@ impl<'a> BuildFile<'a> {
             project: self.project,
         })
     }
+
+    /// The package product a frameworks entry links.
+    pub fn product_ref(&self) -> Option<ProductDependency<'a>> {
+        self.project
+            .product_dependency(self.dict.str("productRef")?)
+    }
+}
+
+/// A Swift package the project depends on: `XCRemoteSwiftPackageReference`
+/// (a git URL) or `XCLocalSwiftPackageReference` (a directory on disk).
+#[derive(Clone)]
+pub struct PackageReference<'a> {
+    id: String,
+    dict: &'a Dictionary,
+}
+
+impl<'a> PackageReference<'a> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The `repositoryURL` of a remote reference.
+    pub fn repository_url(&self) -> Option<&str> {
+        self.dict.str("repositoryURL")
+    }
+
+    /// The directory of a local reference, relative to the project.
+    pub fn relative_path(&self) -> Option<&str> {
+        self.dict.str("relativePath")
+    }
+
+    /// What the reference requires of its package.
+    pub fn requirement(&self) -> Requirement {
+        Requirement::of(self.dict)
+    }
+
+    /// The package's SwiftPM identity. A local reference has none.
+    pub fn identity(&self) -> Option<String> {
+        self.repository_url().map(package_identity)
+    }
+}
+
+/// The SwiftPM identity of a package URL: the last path component without its
+/// `.git`, lowercased — the name `Package.resolved` pins are keyed by.
+pub fn package_identity(url: &str) -> String {
+    url.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(".git")
+        .to_lowercase()
+}
+
+/// An `XCSwiftPackageProductDependency`: one product of a package a target
+/// imports and links.
+#[derive(Clone)]
+pub struct ProductDependency<'a> {
+    id: String,
+    dict: &'a Dictionary,
+    project: &'a Project,
+}
+
+impl<'a> ProductDependency<'a> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The product's name, as the package spells it.
+    pub fn product_name(&self) -> &str {
+        self.dict.str("name").unwrap_or_default()
+    }
+
+    /// The package reference the product belongs to.
+    pub fn package(&self) -> Option<PackageReference<'a>> {
+        self.project.package_reference(self.dict.str("package")?)
+    }
 }
 
 /// A `PBXFileReference`: a path on disk, seen through its source tree.
@@ -1742,8 +1869,54 @@ pub struct Source {
     pub kind: FileType,
 }
 
+/// What a package reference requires of its package: a version range, a
+/// branch, a commit, or a directory on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Requirement {
+    Exact(String),
+    UpToNextMajor(String),
+    UpToNextMinor(String),
+    Branch(String),
+    Revision(String),
+    /// A local package: the directory it lives in, relative to the project.
+    Path(String),
+    AnyVersion,
+}
+
+impl Requirement {
+    /// The requirement a package reference declares. A reference with no
+    /// `requirement` dictionary is a local package, and its `relativePath` is
+    /// the whole of it.
+    fn of(dict: &Dictionary) -> Requirement {
+        let Some(requirement) = dict.dict("requirement") else {
+            return match dict.str("relativePath") {
+                Some(path) => Requirement::Path(path.to_owned()),
+                None => Requirement::AnyVersion,
+            };
+        };
+        let text = |key: &str| requirement.str(key).unwrap_or_default().to_owned();
+        match requirement.str("kind").unwrap_or_default() {
+            "exactVersion" => Requirement::Exact(text("version")),
+            "upToNextMinorVersion" => Requirement::UpToNextMinor(text("minimumVersion")),
+            "branch" => Requirement::Branch(text("branch")),
+            "revision" => Requirement::Revision(text("revision")),
+            _ => {
+                // `upToNextMajorVersion` is what a reference with a version
+                // floor means; a kind this reader does not know, with no floor
+                // to read, asks for the latest release.
+                let minimum = text("minimumVersion");
+                if minimum.is_empty() {
+                    Requirement::AnyVersion
+                } else {
+                    Requirement::UpToNextMajor(minimum)
+                }
+            }
+        }
+    }
+}
+
 /// One entry of a frameworks phase.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Link {
     /// A system framework, linked by name with `-framework`.
     Framework {
@@ -1753,6 +1926,10 @@ pub enum Link {
     StaticLibrary(PathBuf),
     Dylib(PathBuf),
     XcFramework(PathBuf),
+    /// A product of a Swift package, linked from the package's build.
+    Package {
+        name: String,
+    },
 }
 
 /// One entry of a resources phase.
@@ -1985,6 +2162,106 @@ mod tests {
 	rootObject = AA01;
 }
 "#;
+
+    /// A project that uses a Swift package: a remote reference, a product the
+    /// app imports, and the frameworks entry that links it.
+    const PACKAGES: &str = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		AA01 = {
+			isa = PBXProject;
+			attributes = {};
+			buildConfigurationList = AA10;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en);
+			mainGroup = AA20;
+			packageProductDependencies = (AA30);
+			packageReferences = (AA50);
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA02);
+		};
+		AA02 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA10;
+			buildPhases = (AA40, AA41);
+			dependencies = ();
+			name = App;
+			packageProductDependencies = (AA30);
+			productName = App;
+			productReference = AA60;
+			productType = "com.apple.product-type.application";
+		};
+		AA30 = {
+			isa = XCSwiftPackageProductDependency;
+			name = BitCollections;
+			package = AA50;
+		};
+		AA40 = {isa = PBXSourcesBuildPhase; files = (); };
+		AA41 = {isa = PBXFrameworksBuildPhase; files = (BB02); };
+		AA50 = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-collections";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.1.4;
+			};
+		};
+		AA60 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = App.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		AA10 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AA11);
+			defaultConfigurationName = Release;
+		};
+		AA11 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {};
+			name = Release;
+		};
+		AA20 = {isa = PBXGroup; children = (); sourceTree = "<group>"; };
+		BB02 = {isa = PBXBuildFile; productRef = AA30; };
+	};
+	rootObject = AA01;
+}
+"#;
+
+    #[test]
+    fn package_products_import_and_link() {
+        let project =
+            Project::parse(PACKAGES, Path::new("Packages.xcodeproj/project.pbxproj")).unwrap();
+        let target = project.app_target().unwrap();
+        let settings = target.settings_with(None, None, None, None).unwrap();
+        assert_eq!(
+            target.links(&settings),
+            [Link::Package {
+                name: "BitCollections".to_owned()
+            }]
+        );
+        let products = target.product_dependencies();
+        assert_eq!(products.len(), 1);
+        assert_eq!(products[0].product_name(), "BitCollections");
+        let package = products[0].package().unwrap();
+        assert_eq!(
+            package.repository_url(),
+            Some("https://github.com/apple/swift-collections")
+        );
+        assert_eq!(package.identity().as_deref(), Some("swift-collections"));
+        assert_eq!(
+            package.requirement(),
+            Requirement::UpToNextMajor("1.1.4".to_owned())
+        );
+    }
 
     /// A target that builds a Mach interface definition with a script rule,
     /// the way one app's library does.

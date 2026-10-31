@@ -1419,6 +1419,7 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                     pbxproj::Link::XcFramework(path) => {
                         println!("  xcframework: {}", path.display())
                     }
+                    pbxproj::Link::Package { name } => println!("  package: {name}"),
                 }
             }
             for resource in target.resources(&settings) {

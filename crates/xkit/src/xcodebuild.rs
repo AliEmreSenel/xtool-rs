@@ -23,7 +23,7 @@
 //! storyboard is not compiled (no `ibtool`), and `.metal` sources are not
 //! compiled.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,11 +34,223 @@ use serde::Deserialize;
 
 use crate::pack::{self, AppBundle};
 use crate::pbxproj::{
-    self, Dependency, FileType, Link, Phase, Project, Rule, Settings, Source, Target, TargetKind,
+    self, Dependency, FileType, Link, Phase, Project, Requirement, Rule, Settings, Source, Target,
+    TargetKind,
 };
 use crate::plistx::{dict_with, DictExt};
 use crate::sdk::SdkPaths;
 use crate::{toolchain, Error, Result};
+
+/// The flags one target's compiles and links read for its Swift packages.
+#[derive(Debug, Default)]
+struct PackageFlags {
+    /// Directories of `.swiftmodule` files, for Swift compiles.
+    modules: Vec<PathBuf>,
+    /// Directories of C headers, for both languages.
+    includes: Vec<PathBuf>,
+    /// Module maps that name the packages' C targets.
+    module_maps: Vec<PathBuf>,
+    /// Static products, linked by path.
+    archives: Vec<PathBuf>,
+    /// The directory dynamic products are searched in.
+    lib_dirs: Vec<PathBuf>,
+    /// Dynamic products, linked by name.
+    libs: Vec<String>,
+    /// Dynamic products, embedded in the bundle's `Frameworks`.
+    dylibs: Vec<PathBuf>,
+}
+
+/// One package's build: its product directory, the scratch the build wrote
+/// (which holds its generated module maps) and the products in it.
+struct PackageBuild {
+    dir: PathBuf,
+    scratch: PathBuf,
+    products: BTreeSet<String>,
+}
+
+/// A `Package.resolved` pin: the commit a package's checkout is fixed to.
+#[derive(Deserialize)]
+struct Resolved {
+    pins: Vec<ResolvedPin>,
+}
+
+#[derive(Deserialize)]
+struct ResolvedPin {
+    identity: String,
+    state: ResolvedState,
+}
+
+#[derive(Deserialize)]
+struct ResolvedState {
+    revision: String,
+}
+
+/// The pins of the workspace a project belongs to, by package identity.
+/// Xcode keeps the shared resolved file in the workspace, next to the project
+/// for a single-project workspace, one level up for a multi-project one.
+fn load_pins(project: &Project) -> BTreeMap<String, String> {
+    let dir = project.project_dir();
+    let mut files = vec![dir.join("project.xcworkspace")];
+    if let Some(parent) = dir.parent() {
+        files.extend(
+            std::fs::read_dir(parent)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|x| x == "xcworkspace")),
+        );
+    }
+    for workspace in files {
+        let file = workspace.join("xcshareddata/swiftpm/Package.resolved");
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(resolved) = serde_json::from_str::<Resolved>(&text) else {
+            continue;
+        };
+        return resolved
+            .pins
+            .into_iter()
+            .map(|pin| (pin.identity, pin.state.revision))
+            .collect();
+    }
+    BTreeMap::new()
+}
+
+/// The version of a tag name: its last run of digits and dots, so `v1.2.0`
+/// and `prefix-1.3.0` read as `1.2.0` and `1.3.0`.
+fn tag_version(tag: &str) -> Option<Vec<u64>> {
+    let runs = tag
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|run| run.contains(|c: char| c.is_ascii_digit()))
+        .map(|run| {
+            run.trim_matches('.')
+                .split('.')
+                .map(|part| part.parse::<u64>().unwrap_or(0))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    runs.into_iter().max()
+}
+
+/// The highest tag a requirement allows, the way a version requirement picks
+/// a release. A requirement is a half-open range of versions; an exact one is
+/// a range of one, so its tag must match the version itself.
+fn pick_tag(tags: &[String], requirement: &Requirement) -> Option<String> {
+    let (floor, ceiling) = match requirement {
+        Requirement::Exact(version) => {
+            let mut ceiling = version_parts(version);
+            ceiling.resize(3, 0);
+            ceiling[2] += 1;
+            (version_parts(version), ceiling)
+        }
+        Requirement::UpToNextMajor(version) | Requirement::UpToNextMinor(version) => {
+            let mut parts = version_parts(version);
+            parts.resize(3, 0);
+            let floor = version_parts(version);
+            let ceiling = match requirement {
+                Requirement::UpToNextMajor(_) => vec![parts[0] + 1, 0, 0],
+                _ => vec![parts[0], parts[1] + 1, 0],
+            };
+            (floor, ceiling)
+        }
+        _ => return None,
+    };
+    tags.iter()
+        .filter_map(|tag| tag_version(tag).map(|version| (version, tag.clone())))
+        .filter(|(version, _)| *version >= floor && *version < ceiling)
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, tag)| tag)
+}
+
+/// A version name as numbers, missing parts read as zero.
+fn version_parts(version: &str) -> Vec<u64> {
+    version
+        .trim_start_matches('v')
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// The module maps a package build generated for its C targets: one per
+/// target, named for it, in the `GeneratedModuleMaps` directory the
+/// swift-build backend writes under the build's intermediates.
+fn module_maps(scratch: &Path) -> Vec<PathBuf> {
+    let mut maps = Vec::new();
+    let intermediates = scratch.join("out/Intermediates.noindex");
+    for entry in std::fs::read_dir(&intermediates)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let dir = entry.path();
+        if dir.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("GeneratedModuleMaps")
+        {
+            for map in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let map = map.path();
+                if map.extension().is_some_and(|ext| ext == "modulemap") {
+                    maps.push(map);
+                }
+            }
+        }
+    }
+    maps.sort();
+    maps
+}
+
+/// The directory a scratch build's products for one configuration live in.
+/// The swift-build backend writes them under `out/Products`, named by the
+/// configuration, platform and architecture (`Release-iphoneos-arm64`), and
+/// mirrors them in a directory named for the configuration alone; a plain
+/// SwiftPM build names its directory by the SDK's triple.
+fn product_dir(scratch: &Path, configuration: toolchain::Configuration) -> Result<PathBuf> {
+    let name = configuration.as_str();
+    let mirror = scratch.join(name);
+    if mirror.is_dir() {
+        return Ok(mirror);
+    }
+    for entry in std::fs::read_dir(scratch.join("out/Products"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = entry.path();
+        let stem = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        // A simulator build's name carries `iphonesimulator`, a platform
+        // with its own directory.
+        if path.is_dir()
+            && stem.starts_with(name)
+            && stem.contains("iphoneos")
+            && !stem.contains("simulator")
+        {
+            return Ok(path);
+        }
+    }
+    for entry in std::fs::read_dir(scratch)
+        .map_err(|e| Error::msg(format!("{}: {e}", scratch.display())))?
+        .flatten()
+    {
+        let path = entry.path();
+        let stem = entry.file_name().to_string_lossy().into_owned();
+        // The iOS SDK's directory is named by its triple; a simulator build's
+        // name ends in `-simulator` and answers for a different platform.
+        if path.is_dir() && stem.contains("apple-ios") && !stem.contains("simulator") {
+            let dir = path.join(name);
+            if dir.is_dir() {
+                return Ok(dir);
+            }
+        }
+    }
+    Err(Error::msg(format!(
+        "{} has no {name} directory for an iOS build",
+        scratch.display()
+    )))
+}
 
 /// The compiler drivers one build runs.
 pub struct Tools {
@@ -378,6 +590,15 @@ struct Context<'a> {
     triple: String,
     arch: String,
     sdk_version: String,
+    /// Swift package checkouts and builds: the root SwiftPM's `--scratch-path`
+    /// writes under, kept out of the project the way Xcode keeps it out.
+    packages: PathBuf,
+    /// `Package.resolved`: the commit each package identity is pinned to.
+    pins: BTreeMap<String, String>,
+    /// Packages this build has built: package id, its products and where.
+    package_builds: BTreeMap<String, PackageBuild>,
+    /// The package flags the current target's compiles and links read.
+    pkgs: PackageFlags,
     warnings: Vec<String>,
     built: Built,
     scripts: usize,
@@ -429,6 +650,10 @@ impl<'a> Context<'a> {
             triple,
             arch,
             sdk_version,
+            packages: request.out_dir.join("SourcePackages"),
+            pins: load_pins(request.target.project()),
+            package_builds: BTreeMap::new(),
+            pkgs: PackageFlags::default(),
             warnings: Vec::new(),
             built: Built::new(),
             scripts: 0,
@@ -576,6 +801,7 @@ impl<'a> Context<'a> {
             arch,
             work,
             kind,
+            pkgs: &self.pkgs,
         }
     }
 
@@ -638,6 +864,11 @@ impl<'a> Context<'a> {
             ));
         }
 
+        // The packages a target imports are built, and their flags are what
+        // this target's compiles and links read. A dependency built above ran
+        // with the outer target's flags, and restores them when it returns.
+        let pkgs = self.package_flags(target, &settings, configuration);
+        let outer = std::mem::replace(&mut self.pkgs, pkgs);
         let product = match kind {
             TargetKind::App => self.bundle(target, &settings, &work, PackageType::App),
             TargetKind::AppExtension => {
@@ -654,6 +885,7 @@ impl<'a> Context<'a> {
                 Ok(Product::Nothing)
             }
         }?;
+        self.pkgs = outer;
         self.built.insert(key, product.path());
         Ok(product)
     }
@@ -696,6 +928,245 @@ impl<'a> Context<'a> {
                 }
             }
         }
+    }
+
+    /// The flags one target reads for its Swift packages, building every
+    /// package it imports first. A package that fails to build is named as a
+    /// warning and left out; a product the link then misses is named there.
+    fn package_flags(
+        &mut self,
+        target: &Target,
+        settings: &Settings,
+        configuration: Option<&str>,
+    ) -> PackageFlags {
+        let mut flags = PackageFlags::default();
+        let products = target.product_dependencies();
+        if products.is_empty() {
+            return flags;
+        }
+        let configuration = match configuration {
+            Some(name) if name.eq_ignore_ascii_case("debug") => toolchain::Configuration::Debug,
+            _ => toolchain::Configuration::Release,
+        };
+        // Every imported product, grouped by the package it comes from: a
+        // package is built once, with the union of the products wanted.
+        let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for product in products {
+            let Some(package) = product.package() else {
+                self.warn(format!(
+                    "product {} names no package",
+                    product.product_name()
+                ));
+                continue;
+            };
+            wanted
+                .entry(package.id().to_owned())
+                .or_default()
+                .insert(product.product_name().to_owned());
+        }
+        // The frameworks phase's package entries name what the link reads.
+        let mut linked: BTreeSet<String> = BTreeSet::new();
+        for link in target.links(settings) {
+            if let Link::Package { name } = link {
+                linked.insert(name);
+            }
+        }
+        for (id, names) in wanted {
+            let dir = match self.build_package(&id, &names, configuration) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    self.warn(format!("package {id}: {e}"));
+                    continue;
+                }
+            };
+            // The swift-build backend writes `.swiftmodule` files into the
+            // product directory itself, and one module map per C target,
+            // named for it, under the build's intermediates.
+            flags.modules.push(dir.clone());
+            let modules = dir.join("Modules");
+            if modules.is_dir() {
+                flags.modules.push(modules);
+            }
+            let includes = dir.join("include");
+            if includes.is_dir() {
+                flags.includes.push(includes);
+            }
+            if let Some(done) = self.package_builds.get(&id) {
+                flags.module_maps.extend(module_maps(&done.scratch));
+            }
+            for name in names.intersection(&linked) {
+                let stem = dir.join(format!("lib{name}"));
+                let archive = stem.with_extension("a");
+                let dylib = stem.with_extension("dylib");
+                if archive.is_file() {
+                    flags.archives.push(archive);
+                } else if dylib.is_file() {
+                    flags.lib_dirs.push(dir.clone());
+                    flags.libs.push(name.clone());
+                    flags.dylibs.push(dylib);
+                } else {
+                    self.warn(format!("the package build has no product named {name}"));
+                }
+            }
+        }
+        flags
+    }
+
+    /// Build one package's products with `swift build` and the bundle's iOS
+    /// SDK, answering from the record of a build that has built them all.
+    fn build_package(
+        &mut self,
+        id: &str,
+        names: &BTreeSet<String>,
+        configuration: toolchain::Configuration,
+    ) -> Result<PathBuf> {
+        let root = self.package_root(id)?;
+        if let Some(done) = self.package_builds.get(id) {
+            if names.is_subset(&done.products) {
+                return Ok(done.dir.clone());
+            }
+        }
+        // Rebuilding one package for more products keeps the first ones: the
+        // build is with the union, so no product is lost from the record.
+        let all: BTreeSet<String> = match self.package_builds.get(id) {
+            Some(done) => names.union(&done.products).cloned().collect(),
+            None => names.clone(),
+        };
+        let scratch = self
+            .packages
+            .join("build")
+            .join(root.file_name().unwrap_or_default());
+        let swift = toolchain::swift_binary()?;
+        let mut cmd = Command::new(&swift);
+        cmd.args(toolchain::build_args(
+            &root,
+            toolchain::IOS_TRIPLE,
+            configuration,
+            &[],
+        ));
+        cmd.arg("--scratch-path").arg(&scratch);
+        for name in &all {
+            cmd.arg("--product").arg(name);
+        }
+        cmd.current_dir(&root);
+        // An inherited macOS SDKROOT makes the driver pick the wrong target.
+        cmd.env_remove("SDKROOT");
+        // SwiftBuild registers the platforms it finds in the toolchain's
+        // developer directory, and the Swift toolchain's carries none on
+        // Linux: the bundle's own platform manifests are added through this
+        // variable, the way Xcode's extra platform folders are on macOS.
+        cmd.env(
+            "XCODE_EXTRA_PLATFORM_FOLDERS",
+            self.sdk.bundle.join("Developer/Platforms"),
+        );
+        run(&mut cmd, "swift build")?;
+        let dir = product_dir(&scratch, configuration)?;
+        self.package_builds.insert(
+            id.to_owned(),
+            PackageBuild {
+                dir: dir.clone(),
+                scratch: scratch.clone(),
+                products: all,
+            },
+        );
+        Ok(dir)
+    }
+
+    /// The checkout of one package reference: cloned into the build's
+    /// SourcePackages and checked out to the commit its pins and requirement
+    /// name. A local reference is the directory it names.
+    fn package_root(&mut self, id: &str) -> Result<PathBuf> {
+        let Some(package) = self.root.package_reference(id) else {
+            return Err(Error::msg(format!("package reference {id} is missing")));
+        };
+        if let Requirement::Path(path) = package.requirement() {
+            return Ok(pbxproj::normalize(&self.root.src_root().join(path)));
+        }
+        let url = package
+            .repository_url()
+            .ok_or_else(|| Error::msg(format!("package reference {id} names no repository")))?;
+        let identity = pbxproj::package_identity(url);
+        let checkout = self.packages.join("checkouts").join(&identity);
+        if !checkout.join(".git").is_dir() {
+            std::fs::create_dir_all(checkout.parent().unwrap_or(Path::new(".")))?;
+            self.git(
+                Path::new("."),
+                &["clone", "--quiet", url, &checkout.display().to_string()],
+            )?;
+        }
+        let requirement = package.requirement();
+        let revision = match self.pins.get(&identity) {
+            Some(revision) => Some(revision.clone()),
+            None => match &requirement {
+                Requirement::Revision(revision) => Some(revision.clone()),
+                Requirement::Branch(branch) => Some(format!("refs/remotes/origin/{branch}")),
+                Requirement::Exact(_)
+                | Requirement::UpToNextMajor(_)
+                | Requirement::UpToNextMinor(_) => {
+                    let list = self.git(&checkout, &["tag", "--list"])?;
+                    let tags: Vec<String> = list.lines().map(str::to_owned).collect();
+                    pick_tag(&tags, &requirement).map(|tag| format!("refs/tags/{tag}"))
+                }
+                Requirement::Path(_) | Requirement::AnyVersion => None,
+            },
+        };
+        if let Some(revision) = revision {
+            self.check_out(&checkout, &revision)?;
+        }
+        Ok(checkout)
+    }
+
+    /// Move a checkout to one revision, fetching from the origin when the
+    /// clone predates it: a pin to a newer commit is real when a package is
+    /// updated between builds.
+    fn check_out(&mut self, checkout: &Path, revision: &str) -> Result<()> {
+        let probe = format!("{revision}^{{commit}}");
+        if self.git(checkout, &["cat-file", "-e", &probe]).is_err() {
+            let name = revision
+                .trim_start_matches("refs/tags/")
+                .trim_start_matches("refs/remotes/origin/");
+            let _ = self.git(checkout, &["fetch", "--quiet", "origin", name]);
+            let _ = self.git(checkout, &["fetch", "--quiet", "origin"]);
+        }
+        self.git(checkout, &["checkout", "--quiet", "--detach", revision])?;
+        Ok(())
+    }
+
+    /// One git command, reported by the arguments it ran with.
+    fn git(&self, dir: &Path, args: &[&str]) -> Result<String> {
+        let git = toolchain::which("git")
+            .ok_or_else(|| Error::msg("git is not installed; packages are cloned with it"))?;
+        let mut cmd = Command::new(&git);
+        cmd.arg("-C").arg(dir).args(args);
+        tracing::debug!("git: {cmd:?}");
+        let out = cmd
+            .output()
+            .map_err(|e| Error::msg(format!("cannot run git: {e}")))?;
+        if !out.status.success() {
+            return Err(Error::msg(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Copy the package products built as dynamic libraries into the bundle,
+    /// where the link's `@executable_path/Frameworks` rpath finds them.
+    fn embed_dylibs(&self, dir: &Path) -> Result<()> {
+        if self.pkgs.dylibs.is_empty() {
+            return Ok(());
+        }
+        let frameworks = dir.join("Frameworks");
+        std::fs::create_dir_all(&frameworks)?;
+        for dylib in &self.pkgs.dylibs {
+            std::fs::copy(
+                dylib,
+                frameworks.join(dylib.file_name().unwrap_or_default()),
+            )?;
+        }
+        Ok(())
     }
 
     /// Compile, link and bundle an app or app extension.
@@ -773,6 +1244,9 @@ impl<'a> Context<'a> {
             job.link_swift(&swift, &objects, &links, &binary)?;
         }
 
+        // A package product built as a dynamic library rides in the bundle,
+        // where the link's `@executable_path/Frameworks` rpath finds it.
+        self.embed_dylibs(&dir)?;
         let plist = self.bundle_plist(settings, work, icon.as_ref(), package)?;
         Value::Dictionary(plist).to_file_xml(dir.join("Info.plist"))?;
 
@@ -1283,6 +1757,8 @@ struct Job<'a> {
     /// What is being built, because a product type asks for things no build
     /// setting says: an app extension is entered at Foundation's `start`.
     kind: TargetKind,
+    /// The package flags the target's compiles and links read.
+    pkgs: &'a PackageFlags,
 }
 
 impl Job<'_> {
@@ -1341,6 +1817,14 @@ impl Job<'_> {
         // from a headermap, and no search path of the target says they exist.
         for dir in self.header_dirs() {
             cmd.arg("-I").arg(dir);
+        }
+        // A package's C targets are read through the module maps its build
+        // wrote, and its headers searched like any other.
+        for dir in &self.pkgs.includes {
+            cmd.arg("-I").arg(dir);
+        }
+        for map in &self.pkgs.module_maps {
+            cmd.arg("-fmodule-map-file").arg(map);
         }
         for path in &self.sdk.includes {
             cmd.arg("-I").arg(path);
@@ -1404,6 +1888,18 @@ impl Job<'_> {
             cmd.arg("-I").arg(&dir);
             clang_flag(&mut cmd, "-I", &dir);
         }
+        // A package's Swift modules answer `import` the way a built framework
+        // does; its C targets are read through the module maps its build wrote.
+        for dir in &self.pkgs.modules {
+            cmd.arg("-I").arg(dir);
+        }
+        for dir in &self.pkgs.includes {
+            cmd.arg("-I").arg(dir);
+            clang_flag(&mut cmd, "-I", dir);
+        }
+        for map in &self.pkgs.module_maps {
+            clang_flag(&mut cmd, "-fmodule-map-file", map);
+        }
         for path in self.search(self.settings.framework_search_paths()) {
             cmd.arg("-F").arg(&path);
             clang_flag(&mut cmd, "-F", &path);
@@ -1449,6 +1945,22 @@ impl Job<'_> {
         }
         cmd.args(swift);
         cmd.args(objects);
+        // A package's static products are linked by path; its dynamic ones by
+        // name, from the directory they were built in, and the rpath below is
+        // where the bundle's `Frameworks` directory answers them at run time.
+        cmd.args(&self.pkgs.archives);
+        for dir in &self.pkgs.lib_dirs {
+            cmd.arg("-L").arg(dir);
+        }
+        for name in &self.pkgs.libs {
+            cmd.arg("-l").arg(name);
+        }
+        if !self.pkgs.dylibs.is_empty() {
+            cmd.arg("-Xlinker")
+                .arg("-rpath")
+                .arg("-Xlinker")
+                .arg("@executable_path/Frameworks");
+        }
         self.link_flags(links, &mut cmd);
         for path in self.settings.runpath_search_paths() {
             cmd.arg("-Xlinker").arg("-rpath").arg("-Xlinker").arg(path);
@@ -1491,6 +2003,15 @@ impl Job<'_> {
             cmd.arg("-L").arg(path);
         }
         cmd.args(objects);
+        // A package's static products link by path; its dynamic ones by name,
+        // from the directory they were built in.
+        cmd.args(&self.pkgs.archives);
+        for dir in &self.pkgs.lib_dirs {
+            cmd.arg("-L").arg(dir);
+        }
+        for name in &self.pkgs.libs {
+            cmd.arg("-l").arg(name);
+        }
         // The driver knows `-l`, `-F` and `-framework`; linker-only words are
         // passed straight through, the way Xcode hands `OTHER_LDFLAGS` over.
         for flag in self.settings.other_ld_flags() {
@@ -1574,6 +2095,10 @@ impl Job<'_> {
                         .arg("-Xlinker")
                         .arg(name);
                 }
+                // A product of a Swift package is linked by the flags the
+                // package's build handed the job, not by a path the project
+                // names.
+                Link::Package { .. } => {}
             }
         }
     }
@@ -2204,5 +2729,57 @@ mod tests {
         assert!(is_storyboard(Path::new("/app/Terminal.storyboard")));
         assert!(is_storyboard(Path::new("/app/About.xib")));
         assert!(!is_storyboard(Path::new("/app/icon.png")));
+    }
+
+    #[test]
+    fn pins_come_from_the_workspace_resolved_file() {
+        let root = tempfile::tempdir().unwrap();
+        let project_dir = root.path().join("App.xcodeproj");
+        let shared = project_dir.join("project.xcworkspace/xcshareddata/swiftpm");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(
+            project_dir.join("project.pbxproj"),
+            "// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tclasses = {};\n\tobjectVersion = 56;\n\tobjects = {\n\t\tAA01 = {isa = PBXProject; attributes = {}; mainGroup = AA03; productRefGroup = AA04; projectDirPath = \"\"; projectRoot = \"\"; targets = (); };\n\t\tAA03 = {isa = PBXGroup; children = (); sourceTree = \"<group>\"; };\n\t};\n\trootObject = AA01;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("Package.resolved"),
+            r#"{"pins":[{"identity":"swift-collections","location":"https://github.com/apple/swift-collections","state":{"revision":"af2dbc5","version":"1.1.4"}}],"version":3}"#,
+        )
+        .unwrap();
+        let project = Project::open(&project_dir).unwrap();
+        let pins = load_pins(&project);
+        assert_eq!(
+            pins.get("swift-collections").map(String::as_str),
+            Some("af2dbc5")
+        );
+    }
+
+    #[test]
+    fn a_tag_version_is_its_last_number_run() {
+        assert_eq!(tag_version("v1.2.0"), Some(vec![1, 2, 0]));
+        assert_eq!(tag_version("prefix-1.3.0"), Some(vec![1, 3, 0]));
+        assert_eq!(tag_version("release/2"), Some(vec![2]));
+        assert_eq!(tag_version("no-digits"), None);
+    }
+
+    #[test]
+    fn a_requirement_picks_the_highest_tag_it_allows() {
+        let tags: Vec<String> = ["1.0.0", "1.1.4", "2.0.0", "v1.2.0", "prefix-1.3.0"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            pick_tag(&tags, &Requirement::Exact("1.2.0".into())).as_deref(),
+            Some("v1.2.0")
+        );
+        assert_eq!(
+            pick_tag(&tags, &Requirement::UpToNextMajor("1.0.0".into())).as_deref(),
+            Some("prefix-1.3.0")
+        );
+        assert_eq!(
+            pick_tag(&tags, &Requirement::UpToNextMinor("1.1.0".into())).as_deref(),
+            Some("1.1.4")
+        );
+        assert_eq!(pick_tag(&tags, &Requirement::Branch("main".into())), None);
     }
 }
