@@ -58,6 +58,10 @@ struct PackageFlags {
     libs: Vec<String>,
     /// Dynamic products, embedded in the bundle's `Frameworks`.
     dylibs: Vec<PathBuf>,
+    /// The directories binary-target frameworks are searched in.
+    framework_dirs: Vec<PathBuf>,
+    /// Binary-target frameworks: linked by name, embedded as bundles.
+    frameworks: Vec<PathBuf>,
 }
 
 /// One package's build: its product directory, the scratch the build wrote
@@ -998,12 +1002,26 @@ impl<'a> Context<'a> {
                 let stem = dir.join(format!("lib{name}"));
                 let archive = stem.with_extension("a");
                 let dylib = stem.with_extension("dylib");
+                let so = stem.with_extension("so");
+                let framework = dir.join(format!("{name}.framework"));
                 if archive.is_file() {
                     flags.archives.push(archive);
                 } else if dylib.is_file() {
                     flags.lib_dirs.push(dir.clone());
                     flags.libs.push(name.clone());
                     flags.dylibs.push(dylib);
+                } else if so.is_file() {
+                    // The stack names Mach-O dylibs `lib<name>.so`, the naming
+                    // the Android toolchain has always used.
+                    flags.lib_dirs.push(dir.clone());
+                    flags.libs.push(name.clone());
+                    flags.dylibs.push(so);
+                } else if framework.is_dir() {
+                    // A binary target arrives as a framework bundle: the driver
+                    // links it by name from the product directory, and the
+                    // bundle carries the whole directory.
+                    flags.framework_dirs.push(dir.clone());
+                    flags.frameworks.push(framework);
                 } else {
                     self.warn(format!("the package build has no product named {name}"));
                 }
@@ -1155,7 +1173,7 @@ impl<'a> Context<'a> {
     /// Copy the package products built as dynamic libraries into the bundle,
     /// where the link's `@executable_path/Frameworks` rpath finds them.
     fn embed_dylibs(&self, dir: &Path) -> Result<()> {
-        if self.pkgs.dylibs.is_empty() {
+        if self.pkgs.dylibs.is_empty() && self.pkgs.frameworks.is_empty() {
             return Ok(());
         }
         let frameworks = dir.join("Frameworks");
@@ -1164,6 +1182,12 @@ impl<'a> Context<'a> {
             std::fs::copy(
                 dylib,
                 frameworks.join(dylib.file_name().unwrap_or_default()),
+            )?;
+        }
+        for framework in &self.pkgs.frameworks {
+            copy_tree(
+                framework,
+                &frameworks.join(framework.file_name().unwrap_or_default()),
             )?;
         }
         Ok(())
@@ -1824,7 +1848,10 @@ impl Job<'_> {
             cmd.arg("-I").arg(dir);
         }
         for map in &self.pkgs.module_maps {
-            cmd.arg("-fmodule-map-file").arg(map);
+            // clang's driver takes the path joined to the flag: passed as a
+            // separate argument, `-fmodule-map-file` is an unknown argument,
+            // and the path falls out as a positional input.
+            cmd.arg(format!("-fmodule-map-file={}", map.display()));
         }
         for path in &self.sdk.includes {
             cmd.arg("-I").arg(path);
@@ -1898,7 +1925,9 @@ impl Job<'_> {
             clang_flag(&mut cmd, "-I", dir);
         }
         for map in &self.pkgs.module_maps {
-            clang_flag(&mut cmd, "-fmodule-map-file", map);
+            // Joined, not a pair: clang's driver knows only the `=` form.
+            cmd.arg("-Xcc")
+                .arg(format!("-fmodule-map-file={}", map.display()));
         }
         for path in self.search(self.settings.framework_search_paths()) {
             cmd.arg("-F").arg(&path);
@@ -1955,7 +1984,14 @@ impl Job<'_> {
         for name in &self.pkgs.libs {
             cmd.arg("-l").arg(name);
         }
-        if !self.pkgs.dylibs.is_empty() {
+        for dir in &self.pkgs.framework_dirs {
+            cmd.arg("-F").arg(dir);
+        }
+        for framework in &self.pkgs.frameworks {
+            cmd.arg("-framework")
+                .arg(framework.file_stem().unwrap_or_default());
+        }
+        if !self.pkgs.dylibs.is_empty() || !self.pkgs.frameworks.is_empty() {
             cmd.arg("-Xlinker")
                 .arg("-rpath")
                 .arg("-Xlinker")
@@ -2011,6 +2047,19 @@ impl Job<'_> {
         }
         for name in &self.pkgs.libs {
             cmd.arg("-l").arg(name);
+        }
+        for dir in &self.pkgs.framework_dirs {
+            cmd.arg("-F").arg(dir);
+        }
+        for framework in &self.pkgs.frameworks {
+            cmd.arg("-framework")
+                .arg(framework.file_stem().unwrap_or_default());
+        }
+        if !self.pkgs.dylibs.is_empty() || !self.pkgs.frameworks.is_empty() {
+            cmd.arg("-Xlinker")
+                .arg("-rpath")
+                .arg("-Xlinker")
+                .arg("@executable_path/Frameworks");
         }
         // The driver knows `-l`, `-F` and `-framework`; linker-only words are
         // passed straight through, the way Xcode hands `OTHER_LDFLAGS` over.
