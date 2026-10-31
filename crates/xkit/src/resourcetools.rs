@@ -103,7 +103,12 @@ fn catalog(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(Path::new(dir).join("Assets.car"), "")?;
     if let Some(path) = value(args, "--export-dependency-info") {
-        std::fs::write(path, "")?;
+        // The build system reads this file in llbuild's binary dep-info
+        // format: records of (opcode, NUL-terminated operand), the version
+        // record first, the whole file NUL-terminated. An empty file fails
+        // that parser and fails the task, so write the smallest valid one:
+        // a producer version and no dependencies to track.
+        std::fs::write(path, b"\0actool-15.4\0")?;
     }
     Ok(())
 }
@@ -284,8 +289,10 @@ mod tests {
         .expect("answers");
         assert!(out.join("Assets.car").is_file());
         assert!(plist.is_file());
-        // The link task reads the dependency file; its absence fails the task.
-        assert!(deps.is_file());
+        // The link task reads the dependency file in llbuild's binary
+        // dep-info format: a version record first, NUL-terminated operands,
+        // NUL-terminated file. An empty file fails that parser.
+        assert_eq!(std::fs::read(&deps).expect("read deps"), b"\0actool-15.4\0");
     }
 
     #[test]
