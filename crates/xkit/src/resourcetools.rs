@@ -190,7 +190,9 @@ fn version(tool: &str) -> &'static str {
     }
 }
 
-/// `actool --version --output-format xml1`, as the real tool answers.
+/// `actool --version --output-format xml1`, as the real tool answers. The
+/// build decodes every key the real answer carries, so the stub answers all
+/// of them: `productUserVersionString` is one it refuses to build without.
 const ACTOOL_VERSION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -202,13 +204,16 @@ const ACTOOL_VERSION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	</array>
 	<key>buildVersion</key>
 	<string>15F31d</string>
-	<key>productVersion</key>
+	<key>productUserVersionString</key>
 	<string>15.4</string>
+	<key>productVersion</key>
+	<string>235164</string>
 </dict>
 </plist>
 "#;
 
-/// `ibtool --version --output-format xml1`, as the real tool answers.
+/// `ibtool --version --output-format xml1`, as the real tool answers. The
+/// build decodes every key the real answer carries.
 const IBTOOL_VERSION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -222,8 +227,10 @@ const IBTOOL_VERSION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	</dict>
 	<key>buildVersion</key>
 	<string>15F31d</string>
-	<key>productVersion</key>
+	<key>productUserVersionString</key>
 	<string>15.4</string>
+	<key>productVersion</key>
+	<string>235164</string>
 </dict>
 </plist>
 "#;

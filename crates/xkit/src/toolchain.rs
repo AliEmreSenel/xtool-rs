@@ -139,6 +139,14 @@ pub fn build_args(
         sdk.to_owned(),
         "--configuration".to_owned(),
         config.as_str().to_owned(),
+        // The build's tasks run unsandboxed. A sandboxed task's spawn sees a
+        // mounted root, and on Linux the sandbox mounts none of the
+        // checkout's tree: the resource tool a package's build spawns is
+        // invisible to it, and the spawn fails as "not an executable file"
+        // for a stub the shell runs in one call. On macOS the tool lives in
+        // the toolchain, which the sandbox mounts; here it lives with the
+        // package, so the spawn runs outside the sandbox.
+        "--disable-sandbox".to_owned(),
         "--package-path".to_owned(),
         package.display().to_string(),
     ];
