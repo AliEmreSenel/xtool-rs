@@ -1002,8 +1002,29 @@ impl<'a> Context<'a> {
             if let Some(done) = self.package_builds.get(&id) {
                 flags.module_maps.extend(module_maps(&done.scratch));
             }
+            // A product arrives with the products it needs: the target names
+            // StoreSwift, whose module imports the Store framework, and the
+            // build wrote both. Xcode links and embeds a product's whole
+            // closure, so read every product the build left, named or not.
+            let names = names
+                .intersection(&linked)
+                .cloned()
+                .chain(
+                    [dir.clone(), dir.join("PackageFrameworks")]
+                        .into_iter()
+                        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+                        .filter_map(|entry| {
+                            let name = entry.path().file_name()?.to_string_lossy().into_owned();
+                            let rest = name.strip_prefix("lib")?;
+                            [".so", ".dylib", ".a", ".framework"]
+                                .into_iter()
+                                .find_map(|ext| rest.strip_suffix(ext))
+                                .map(|product| product.to_owned())
+                        }),
+                )
+                .collect::<BTreeSet<String>>();
             let mut dynamic = false;
-            for name in names.intersection(&linked) {
+            for name in &names {
                 let stem = dir.join(format!("lib{name}"));
                 let archive = stem.with_extension("a");
                 let dylib = stem.with_extension("dylib");
