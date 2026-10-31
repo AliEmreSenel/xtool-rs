@@ -1814,7 +1814,24 @@ exec "$BIN/$tool" "$@"
                 }
                 // A product reference is a build's output, not an input.
                 FileType::Product => {}
-                _ => copy_into(&resource.path, dir)?,
+                _ => {
+                    // Xcode warns about a missing resource and builds on.
+                    if !resource.path.exists() {
+                        self.warn(format!("resource not found: {}", resource.path.display()));
+                        continue;
+                    }
+                    // A variant group's file lands in the bundle's locale
+                    // directory, under the resource's name.
+                    let dir = match &resource.locale {
+                        Some(locale) => {
+                            let dir = dir.join(format!("{locale}.lproj"));
+                            std::fs::create_dir_all(&dir)?;
+                            dir
+                        }
+                        None => dir.to_path_buf(),
+                    };
+                    copy_into(&resource.path, &dir)?;
+                }
             }
         }
         if !skipped.is_empty() {

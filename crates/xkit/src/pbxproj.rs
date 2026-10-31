@@ -275,8 +275,13 @@ impl Project {
             let Some(group) = self.object(parent_id) else {
                 break;
             };
-            if let Some(path) = group.str("path") {
-                chain.push(path.to_owned());
+            // A variant group's `path` names the resource, not a directory:
+            // its files live off the group's parent, each in a locale's
+            // `.lproj` directory, which the child's own path carries.
+            if group.str("isa") != Some("PBXVariantGroup") {
+                if let Some(path) = group.str("path") {
+                    chain.push(path.to_owned());
+                }
             }
             if group.str("sourceTree") != Some("<group>") {
                 break;
@@ -819,11 +824,29 @@ impl<'a> Target<'a> {
         );
         self.files(PhaseKind::Resources, &locator)
             .into_iter()
-            .filter_map(|(file, _)| {
-                Some(Resource {
-                    path: file.resolve(&locator)?,
-                    kind: file.file_type(),
-                })
+            .flat_map(|(file, _)| {
+                // A variant group expands to one resource per locale; Xcode
+                // copies each into the bundle's `<locale>.lproj` directory.
+                let localizations = file.localizations(&locator);
+                if localizations.is_empty() {
+                    return file
+                        .resolve(&locator)
+                        .into_iter()
+                        .map(|path| Resource {
+                            path,
+                            kind: file.file_type(),
+                            locale: None,
+                        })
+                        .collect::<Vec<_>>();
+                }
+                localizations
+                    .into_iter()
+                    .map(|(locale, path)| Resource {
+                        path,
+                        kind: file.file_type(),
+                        locale: Some(locale),
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -1678,6 +1701,36 @@ impl<'a> FileReference<'a> {
         FileType::from_pbx(declared, &self.file_name())
     }
 
+    /// A localized resource group: the same resource in many locales. It is
+    /// not a `PBXFileReference` but stands in the phases where one is expected.
+    pub fn is_variant_group(&self) -> bool {
+        self.dict.str("isa") == Some("PBXVariantGroup")
+    }
+
+    /// The children of a variant group: each locale's name and file on disk.
+    /// Empty for a plain file reference.
+    pub fn localizations(&self, locator: &Locator) -> Vec<(String, PathBuf)> {
+        let Some(children) = self.dict.array("children") else {
+            return Vec::new();
+        };
+        children
+            .iter()
+            .filter_map(|child| child.as_string())
+            .filter_map(|id| {
+                let dict = self.project.object(id)?;
+                (dict.str("isa")? == "PBXFileReference").then_some(FileReference {
+                    id: id.to_owned(),
+                    dict,
+                    project: self.project,
+                })
+            })
+            .filter_map(|file| {
+                let locale = file.dict.str("name")?;
+                Some((locale.to_owned(), file.resolve(locator)?))
+            })
+            .collect()
+    }
+
     /// The file on disk, resolved through the source tree. `None` for a tree
     /// the locator cannot name (a developer directory, a product directory
     /// that is not being built).
@@ -1936,6 +1989,9 @@ pub enum Link {
 pub struct Resource {
     pub path: PathBuf,
     pub kind: FileType,
+    /// The locale of a variant group's file: Xcode copies it into the
+    /// bundle's `<locale>.lproj` directory, not beside the executable.
+    pub locale: Option<String>,
 }
 
 /// One shell script phase.
