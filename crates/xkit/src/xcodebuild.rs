@@ -4088,6 +4088,12 @@ impl Job<'_> {
                 "the SDK bundle names no librarian; rebuild it with this version of xtool",
             ));
         };
+        // The librarian opens the archive it writes; the products folder for
+        // this target's configuration has to exist first, the way every other
+        // step's output folder is made before its tool runs.
+        if let Some(dir) = out.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let mut cmd = Command::new(librarian);
         cmd.arg("-static").arg("-o").arg(out).args(objects);
         tracing::debug!("archiving {} objects", objects.len());
