@@ -3326,11 +3326,26 @@ impl Job<'_> {
                 .parent()
                 .ok_or_else(|| Error::msg("the generated header has no directory"))?,
         )?;
-        cmd.arg("-emit-objc-header-path").arg(header);
+        cmd.arg("-emit-objc-header-path").arg(&header);
         cmd.args(swift);
         cmd.arg("-o").arg(object);
         tracing::debug!("compiling {} Swift sources", swift.len());
-        run(&mut cmd, "swiftc")
+        run(&mut cmd, "swiftc")?;
+        // A framework's own Objective-C sources include the generated header
+        // by its module name, `<Module/Module-Swift.h>`, which Xcode's
+        // headermap answers. The module directory of the project headers
+        // carries it beside the public headers, and a bare include of the
+        // generated header keeps answering from `DerivedSources`.
+        let generated = self
+            .work
+            .join("ProjectHeaders")
+            .join(module_name(&self.settings.product_name()));
+        std::fs::create_dir_all(&generated)?;
+        std::fs::copy(
+            &header,
+            generated.join(header.file_name().unwrap_or_default()),
+        )?;
+        Ok(())
     }
 
     /// Link a target that has no Swift, through clang: the objects, the
