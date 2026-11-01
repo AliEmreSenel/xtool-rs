@@ -304,12 +304,20 @@ fn utf8_len(first: u8) -> usize {
 }
 
 /// Bare tokens that are numbers come back as numbers, as Xcode's reader
-/// coerces them: `objectVersion = 56`, `includeInIndex = 0`.
+/// coerces them: `objectVersion = 56`, `includeInIndex = 0`. Only an integer
+/// or a real with a dot: Rust reads a 24-hex object id like
+/// `504642E53053488800601248` as scientific notation, and a reader that takes
+/// an id for a number drops the entry it names — a source file lost from a
+/// build phase. The format's own reals carry a dot.
 fn number(token: &str) -> Option<Value> {
     if let Ok(i) = token.parse::<i64>() {
         return Some(Value::from(i));
     }
-    token.parse::<f64>().ok().map(Value::from)
+    token
+        .contains('.')
+        .then(|| token.parse::<f64>().ok())
+        .flatten()
+        .map(Value::from)
 }
 
 #[cfg(test)]
@@ -364,6 +372,29 @@ mod tests {
         assert_eq!(
             d.str("path"),
             Some("System/Library/Frameworks/UIKit.framework")
+        );
+    }
+
+    #[test]
+    fn an_object_id_that_reads_as_exponent_stays_a_string() {
+        // Xcode writes object ids as 24 hex chars, and Rust reads the digits
+        // before an `E` as scientific notation: `504642E53053488800601248` is
+        // 5.04642 × 10^53053488800601248. A reader that takes an id for a
+        // number drops the entry it names — one app's BannerStore.swift
+        // left its Sources phase, and the build, this way.
+        let d = dict(
+            r#"{
+            files = (
+                504642E53053488800601248 /* BannerHidingStore.swift in Sources */,
+            );
+            }"#,
+        );
+        let items = d.array("files").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].as_string(),
+            Some("504642E53053488800601248"),
+            "an id is a string, not a number"
         );
     }
 
