@@ -639,11 +639,11 @@ fn emit_symbols(
         }
     }
     out.push_str(availability);
-    out.push_str(&format!("public extension {ty} {{\n"));
+    out.push_str(&format!("internal extension {ty} {{\n"));
     out.push_str(&members(""));
     for (parent, name) in &structs {
         if parent.is_empty() {
-            out.push_str(&format!("    public struct {name} {{}}\n"));
+            out.push_str(&format!("    struct {name} {{}}\n"));
         }
     }
     out.push_str("}\n");
@@ -653,7 +653,7 @@ fn emit_symbols(
         }
         out.push_str(availability);
         out.push_str(&format!(
-            "public extension {ty}.{parent} {{\n    public struct {name} {{}}\n}}\n"
+            "internal extension {ty}.{parent} {{\n    struct {name} {{}}\n}}\n"
         ));
     }
     let mut paths: BTreeSet<&String> = BTreeSet::new();
@@ -665,7 +665,7 @@ fn emit_symbols(
     for ns in paths {
         out.push_str(availability);
         out.push_str(&format!(
-            "public extension {ty}.{ns} {{\n{}}}\n",
+            "internal extension {ty}.{ns} {{\n{}}}\n",
             members(ns)
         ));
     }
