@@ -1186,7 +1186,74 @@ impl<'a> Context<'a> {
             kind: target.kind(),
             pkgs: &self.pkgs,
             products: &self.products,
+            dep_framework_paths: self.dep_framework_paths(target, settings),
         }
+    }
+
+    /// The project targets a target's frameworks phase links, keyed by the
+    /// project's path and the target's id, so a producer's settings can be
+    /// read the way the consumer's are.
+    fn linked_products(&self, target: &Target, settings: &Settings) -> Vec<(PathBuf, String)> {
+        target
+            .links(settings)
+            .iter()
+            .filter_map(|link| match link {
+                Link::Framework { name, .. } => {
+                    self.producers.get(&format!("{name}.framework")).cloned()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The framework search paths of the frameworks a target links, and of
+    /// the frameworks those link, transitively. A consumer of a framework's
+    /// module reads the modules that module reads itself: one app's
+    /// ShareExtension imports ServiceKit, whose module publicly
+    /// imports MediaRTC, and the extension's own settings inherit no
+    /// path to that framework's bundle — no Pods xcconfig names one, and
+    /// the project's settings name none. Xcode's single-graph build hands a
+    /// consumer the directories its producers were built to read; copy them
+    /// from each producer's own settings here.
+    fn dep_framework_paths(&self, target: &Target, settings: &Settings) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let configuration = Some(settings.configuration());
+        let mut queue = self.linked_products(target, settings);
+        while let Some(key) = queue.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let project: &Project = if key.0 == *self.root.path() {
+                self.root
+            } else {
+                match self.projects.get(&key.0) {
+                    Some(project) => project,
+                    None => continue,
+                }
+            };
+            let Some(producer) = project.target_by_id(&key.1) else {
+                continue;
+            };
+            let Ok(producer) = producer.settings_with(
+                configuration,
+                Some(&self.sdk.sdk),
+                Some(&self.products),
+                Some(&self.developer),
+            ) else {
+                continue;
+            };
+            // A producer's relative entry answers from its own SRCROOT.
+            out.extend(producer.framework_search_paths().into_iter().map(|word| {
+                let path = Path::new(&word);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    pbxproj::normalize(&producer.src_root().join(path))
+                }
+            }));
+        }
+        out
     }
 
     /// Build a target and everything it depends on, once. A target already
@@ -3099,6 +3166,11 @@ struct Job<'a> {
     /// answers `import`, `-framework` and `#include <Name/Name.h>` from
     /// there, where its build wrote the bundle.
     products: &'a Path,
+    /// The framework search paths of the frameworks this target links, and
+    /// of the frameworks those link: a consumer of a framework's module
+    /// reads the modules that module reads itself, from the directories its
+    /// producer's own settings name.
+    dep_framework_paths: Vec<PathBuf>,
 }
 
 impl Job<'_> {
@@ -3319,8 +3391,17 @@ impl Job<'_> {
         // TargetConditionals.h, and its rtccore.h guards the iOS API with
         // `#if defined(TARGET_OS_IOS)` - read without it, the guarded types
         // are missing from scope entirely.
+        // The importer opens the header only when the file is there: a
+        // Swift compile hands it no source to compile with it, and Xcode
+        // reads a target's prefix header solely in clang compiles of its
+        // C-family sources. One app's ShareExtension declares a prefix
+        // header the repo never carried and compiles no C-family source,
+        // so Xcode never opens it — forcing the missing file in fails
+        // the module scan before a line of Swift is read.
         if let Some(header) = self.settings.prefix_header() {
-            clang_flag(&mut cmd, "-include", &header);
+            if header.is_file() {
+                clang_flag(&mut cmd, "-include", &header);
+            }
         }
         // A package's C modules answer this compile's imports by building in
         // the importer, which reads this line's flags - so they must carry
@@ -3373,6 +3454,14 @@ impl Job<'_> {
         for path in self.search(self.settings.framework_search_paths()) {
             cmd.arg("-F").arg(&path);
             clang_flag(&mut cmd, "-F", &path);
+        }
+        // The frameworks this target links are read with the search paths
+        // their own producers name: an extension's `import ServiceKit`
+        // reads the modules ServiceKit imports itself, and the
+        // extension's settings inherit no directory holding their bundles.
+        for dir in &self.dep_framework_paths {
+            cmd.arg("-F").arg(dir);
+            clang_flag(&mut cmd, "-F", dir);
         }
         // Xcode hands the compiler the target's own build directory: a
         // CocoaPods framework's sources read the clang submodules of their
@@ -3688,6 +3777,13 @@ impl Job<'_> {
 
     /// What the frameworks phase links, as linker arguments.
     fn link_flags(&self, links: &[Link], cmd: &mut Command) {
+        // A framework's binary autolinks the frameworks its own code links —
+        // ServiceKit carries `-framework MediaRTC` — and the link
+        // reads those names from the directories the producer's settings
+        // name, which the extension's own settings inherit nowhere.
+        for dir in &self.dep_framework_paths {
+            cmd.arg("-F").arg(dir);
+        }
         for link in links {
             match link {
                 Link::Framework { name, weak } => {
