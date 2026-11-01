@@ -3581,7 +3581,18 @@ fn collect_objects(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_objects(&path, out);
+            // A test bundle's objects answer no product's link: SwiftBuild
+            // names the bundle's target after the package with a `-t`
+            // suffix, and the tests' references - libcore's tests name
+            // `core_encrypt_base64` - belong to no product. `swift build
+            // --product` builds no test target; one left by a previous
+            // build's test run must not leak into this build's link.
+            if !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with("-t.build"))
+            {
+                collect_objects(&path, out);
+            }
         } else if path.extension().is_some_and(|ext| ext == "o") {
             out.push(path);
         }
