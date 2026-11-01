@@ -1983,13 +1983,10 @@ impl<'a> Context<'a> {
                 if map.is_absolute() {
                     map
                 } else {
-                    // The pod's settings spell the path beside its project.
-                    target
-                        .project()
-                        .path()
-                        .parent()
-                        .map(|root| root.join(&map))
-                        .unwrap_or(map)
+                    // The pod's settings spell the path beside its SRCROOT,
+                    // the directory that holds the project - not beside the
+                    // .xcodeproj bundle itself, which is one level deeper.
+                    target.project().src_root().join(&map)
                 }
             })
             .filter(|map| map.is_file());
