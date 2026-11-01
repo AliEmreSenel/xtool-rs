@@ -929,6 +929,29 @@ impl<'a> Target<'a> {
             .collect()
     }
 
+    /// The private headers of the headers build phase. Xcode copies these
+    /// into a framework's `PrivateHeaders`, and clang searches that directory
+    /// for the headers a framework module map names: MediaRTC's map
+    /// declares its RTCCore module on `rtccore.h`, a private header.
+    pub fn private_headers(&self, settings: &Settings) -> Vec<PathBuf> {
+        let locator = self.project.locator(
+            settings.sdk_root(),
+            settings.built_products(),
+            settings.developer_dir(),
+        );
+        self.files(PhaseKind::Headers, &locator)
+            .into_iter()
+            .filter(|(_, build)| {
+                build
+                    .dict
+                    .dict("settings")
+                    .and_then(|s| s.array("ATTRIBUTES"))
+                    .is_some_and(|a| a.iter().any(|v| v.as_string() == Some("Private")))
+            })
+            .filter_map(|(file, _)| file.resolve(&locator))
+            .collect()
+    }
+
     /// The resource files of the resources phase.
     pub fn resources(&self, settings: &Settings) -> Vec<Resource> {
         let locator = self.project.locator(

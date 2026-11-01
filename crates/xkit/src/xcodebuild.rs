@@ -1962,6 +1962,18 @@ impl<'a> Context<'a> {
         for path in target.public_headers(settings) {
             std::fs::copy(&path, headers.join(path.file_name().unwrap_or_default()))?;
         }
+        // A private header goes to `PrivateHeaders`, which clang searches for
+        // the headers a framework module map names: MediaRTC's map
+        // declares its RTCCore module on `rtccore.h`, private in its Headers
+        // phase, and its own sources import that module.
+        let private_headers = target.private_headers(settings);
+        if !private_headers.is_empty() {
+            let private = dir.join("PrivateHeaders");
+            std::fs::create_dir_all(&private)?;
+            for path in private_headers {
+                std::fs::copy(&path, private.join(path.file_name().unwrap_or_default()))?;
+            }
+        }
         let module = module_name(&settings.product_name());
         let map = settings
             .raw("MODULEMAP_FILE")

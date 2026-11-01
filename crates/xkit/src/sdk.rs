@@ -894,22 +894,21 @@ if [ -n "$filelist" ] && [ ! -s "$filelist" ] && [ -n "$output" ]; then
         done
     done
     IFS=$oldifs
+    # The driver reads the dependency file as ld64 records: an opcode byte
+    # opens each, a NUL ends its name. The file opens with a version record,
+    # opcode 0x00, and every name the archive carries follows as an input,
+    # opcode 0x10. A file that opens any other way the driver calls corrupt.
     if [ -z "$found" ] || ! ls "$tmp"/*/* >/dev/null 2>&1; then
         printf '!<arch>\n' > "$output"
-        # The driver reads the dependency file as names each ended by a NUL,
-        # and calls a file that ends any other way corrupt: one NUL says the
-        # archive reads no file.
-        [ -n "$dependency_info" ] && printf '\0' > "$dependency_info"
+        [ -n "$dependency_info" ] && printf '\000libtool\000' > "$dependency_info"
     else
         # The members of every named library: one target's link, whose
         # archives carry the names their build wrote.
         "$bin_dir/llvm-ar" rcs "$output" "$tmp"/*/*
-        # The members the archive carries, named the way real libtool names
-        # them: every path ended by its own NUL.
         if [ -n "$dependency_info" ]; then
-            : > "$dependency_info"
+            printf '\000libtool\000' > "$dependency_info"
             for member in "$tmp"/*/*; do
-                printf '%s\0' "$member" >> "$dependency_info"
+                printf '\020%s\000' "$member" >> "$dependency_info"
             done
         fi
     fi
@@ -2247,7 +2246,20 @@ mod tests {
         let mut attempts = 0;
         loop {
             match std::process::Command::new(program).args(args).output() {
-                Ok(output) => return output,
+                Ok(output) => {
+                    // The script itself execs a program the test wrote
+                    // moments ago, and that exec answers busy the same way:
+                    // retry the run, whose effects the script repeats.
+                    if !output.status.success()
+                        && String::from_utf8_lossy(&output.stderr).contains("Text file busy")
+                        && attempts < 10
+                    {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                    return output;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2422,12 +2434,14 @@ mod tests {
         assert!(listed.status.success());
         let members = String::from_utf8_lossy(&listed.stdout);
         assert!(members.contains("signal_ffi.c"), "{members}");
-        // The dependency file is the list of names a driver reads: the member
-        // the archive carries, ended by its own NUL. A file that ends any
-        // other way, an empty one above all, the driver calls corrupt.
+        // The dependency file is ld64 records the driver reads: a version
+        // record opens it, and the member the archive carries follows as an
+        // input, every name ended by its own NUL.
         let bytes = std::fs::read(&dependency_info).unwrap();
-        assert!(bytes.last() == Some(&0), "{bytes:?}");
-        assert!(bytes.len() > 1, "{bytes:?}");
+        assert_eq!(bytes.first(), Some(&0), "{bytes:?}");
+        assert!(bytes.windows(7).any(|w| w == b"libtool"), "{bytes:?}");
+        assert!(bytes.contains(&0x10), "{bytes:?}");
+        assert_eq!(bytes.last(), Some(&0), "{bytes:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
