@@ -193,11 +193,17 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
     };
     builder.build().await.unwrap();
 
-    // The toolset: `llvm-lib` is what swift-build looks for, and `ld64.lld` is
-    // the trampoline that forwards to the real linker it moved aside.
+    // The toolset: `llvm-lib` is what swift-build looks for. The Libtool job
+    // of a target that compiles no sources names an empty file list, and the
+    // LLVM librarian stops there, so `llvm-lib` is the wrapper that writes
+    // the archive the job's -l flags name; the real librarian it moved aside
+    // stands under `orig`. `ld64.lld` is the trampoline over the real linker.
     let bin = output.join("toolset/bin");
-    assert_eq!(read(&bin.join("llvm-lib")), "llvm-lib\n");
     assert!(!bin.join("libtool").exists());
+    assert_eq!(read(&bin.join("orig/llvm-lib")), "llvm-lib\n");
+    let librarian = read(&bin.join("llvm-lib"));
+    assert!(librarian.starts_with("#!/bin/sh"), "{librarian}");
+    assert!(librarian.contains("exec \"$bin_dir/orig/llvm-lib\" \"$@\""));
     assert_eq!(read(&bin.join("orig/ld64.lld")), "the real lld\n");
     let trampoline = read(&bin.join("ld64.lld"));
     assert!(trampoline.starts_with("#!/bin/sh"), "{trampoline}");

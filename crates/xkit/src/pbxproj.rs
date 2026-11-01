@@ -1203,6 +1203,15 @@ fn builtin_vars(
     vars.insert("SOURCE_ROOT".to_owned(), path_string(&project.src_root));
     vars.insert("TARGET_NAME".to_owned(), target.name().to_owned());
     vars.insert("CONFIGURATION".to_owned(), configuration.to_owned());
+    // Xcode hands the user's Library directory to the build, and CocoaPods'
+    // prebuild caches - the RTCCore pod's checksum check reads one - live
+    // under it.
+    if let Some(home) = std::env::var_os("HOME") {
+        vars.insert(
+            "USER_LIBRARY_DIR".to_owned(),
+            path_string(&Path::new(&home).join("Library")),
+        );
+    }
     // A setting named the same way wins over the built-in, except for SDKROOT:
     // the setting is the SDK *name* ("iphoneos"), while `$(SDKROOT)` in a path
     // is the SDK directory, which is what a build needs.
@@ -1661,8 +1670,18 @@ impl<'a> Phase<'a> {
             "PBXShellScriptBuildPhase" => Phase::ShellScript {
                 name: dict.str("name").unwrap_or_default().to_owned(),
                 script: dict.str("shellScript").unwrap_or_default().to_owned(),
-                input_files: string_list(dict.array("inputFiles")),
-                output_files: string_list(dict.array("outputFiles")),
+                // Xcode spells a script phase's files `inputPaths` and
+                // `outputPaths`; the `inputFiles` spelling belongs to a
+                // build rule. CocoaPods' phases name the paths, and its
+                // scripts read them back as SCRIPT_INPUT_FILE_N.
+                input_files: string_list(
+                    dict.array("inputPaths")
+                        .or_else(|| dict.array("inputFiles")),
+                ),
+                output_files: string_list(
+                    dict.array("outputPaths")
+                        .or_else(|| dict.array("outputFiles")),
+                ),
                 always_out_of_date: dict.int("alwaysOutOfDate").unwrap_or(0) == 1,
             },
             other => Phase::Other {

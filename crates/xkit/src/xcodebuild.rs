@@ -894,10 +894,12 @@ impl<'a> Context<'a> {
         if let Some(workspace) = workspace_dir(request.target.project()) {
             for member in workspace_members(&workspace) {
                 if member.extension().is_some_and(|ext| ext == "xcodeproj") {
+                    tracing::debug!("workspace: opening project {}", member.display());
                     if let Err(e) = context.opened(&member) {
                         context.warn(format!("cannot open {}: {e}", member.display()));
                     }
                 } else if member.join("Package.swift").is_file() {
+                    tracing::debug!("workspace: opening package {}", member.display());
                     context.workspace_packages.push(member);
                 }
             }
@@ -1046,10 +1048,18 @@ impl<'a> Context<'a> {
                 // target is built first: Xcode's implicit dependency.
                 Link::Framework { name, .. } => {
                     let file = format!("{name}.framework");
-                    if let Some(owner) = self.producers.get(&file) {
-                        if !self.built.contains_key(owner) {
-                            wanted.push(owner.clone());
+                    match self.producers.get(&file) {
+                        Some(owner) => {
+                            tracing::debug!(
+                                "implicit: {file}: producer {} {}",
+                                owner.0.display(),
+                                owner.1
+                            );
+                            if !self.built.contains_key(owner) {
+                                wanted.push(owner.clone());
+                            }
                         }
+                        None => tracing::debug!("implicit: {file}: no producer"),
                     }
                 }
                 _ => {}
@@ -1933,6 +1943,12 @@ impl<'a> Context<'a> {
     /// when the header named for the product is among them, the umbrella
     /// module map under `Modules`, the layout a dependent's
     /// `#include <Name/Name.h>` and clang module import read.
+    ///
+    /// CocoaPods writes a pod's module map itself and names it with
+    /// MODULEMAP_FILE. A pod's map declares submodules and link directives
+    /// an umbrella alone does not - MediaRTC's RTCCore, which its own
+    /// sources import - so the framework ships the map the build settings
+    /// name. The headers it reads are the names its Headers phase copies.
     fn framework_headers(&self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
         let headers = dir.join("Headers");
         std::fs::create_dir_all(&headers)?;
@@ -1940,6 +1956,30 @@ impl<'a> Context<'a> {
             std::fs::copy(&path, headers.join(path.file_name().unwrap_or_default()))?;
         }
         let module = module_name(&settings.product_name());
+        let map = settings
+            .raw("MODULEMAP_FILE")
+            .and_then(|value| value.as_string())
+            .map(|text| PathBuf::from(settings.expand(text, 0)))
+            .map(|map| {
+                if map.is_absolute() {
+                    map
+                } else {
+                    // The pod's settings spell the path beside its project.
+                    target
+                        .project()
+                        .path()
+                        .parent()
+                        .map(|root| root.join(&map))
+                        .unwrap_or(map)
+                }
+            })
+            .filter(|map| map.is_file());
+        if let Some(map) = map {
+            let modules = dir.join("Modules");
+            std::fs::create_dir_all(&modules)?;
+            std::fs::write(modules.join("module.modulemap"), std::fs::read(&map)?)?;
+            return Ok(());
+        }
         if headers.join(format!("{module}.h")).is_file() {
             let modules = dir.join("Modules");
             std::fs::create_dir_all(&modules)?;
@@ -2032,13 +2072,17 @@ impl<'a> Context<'a> {
             }
         }
 
-        // Swift compiles before the phases run, the way Xcode orders a mixed
-        // target: the interface header its compile writes under `Generated`
-        // answers the Objective-C sources' `#import <Module-Swift.h>`, and
-        // the object it writes joins the link below. A framework's compile
-        // also emits the Swift module, the file `import Name` reads from the
-        // bundle's `Modules`, spelled for the platform the name Xcode gives
-        // it there.
+        // The phases run in the order the project lists them, and a target's
+        // Swift compiles inside its Sources phase: the interface header that
+        // compile writes under `Generated` answers the Objective-C sources'
+        // `#import <Module-Swift.h>`, and the object it writes joins the link
+        // below. A framework's compile also emits the Swift module, the file
+        // `import Name` reads from the bundle's `Modules`, spelled for the
+        // platform the name Xcode gives it there. CocoaPods lists a pod's
+        // Headers and scripts before its Sources, and the pod's own sources
+        // read what those write - MediaRTC imports the RTCCore module
+        // its module map declares, and WebRTC from the slice its
+        // XCFrameworks script copies - so Xcode's list order is the order.
         let module = (package == PackageType::Framework).then(|| {
             dir.join("Modules")
                 .join(format!("{}.swiftmodule", module_name(&product)))
@@ -2049,20 +2093,21 @@ impl<'a> Context<'a> {
         });
         let swift = self.swift_sources(target, settings, work)?;
         let mut objects = Vec::new();
-        if !swift.is_empty() {
-            let job = self.job(settings, work, target.kind());
-            let object = work.join(format!("{}.o", module_name(&settings.product_name())));
-            job.compile_swift(&swift, &object, module.as_deref())?;
-            objects.push(object);
-        }
         let mut icon = None;
         for phase in target.phases() {
             match phase {
                 Phase::Sources { .. } => {
+                    if !swift.is_empty() {
+                        let job = self.job(settings, work, target.kind());
+                        let object =
+                            work.join(format!("{}.o", module_name(&settings.product_name())));
+                        job.compile_swift(&swift, &object, module.as_deref())?;
+                        objects.push(object);
+                    }
                     for source in target.sources(settings) {
                         match source.kind {
                             // Swift, and the Swift an intent definition
-                            // generated, compiled before the phases ran.
+                            // generated, compiled above.
                             FileType::Swift | FileType::IntentDefinition => {}
                             FileType::Metal => self.warn(format!(
                                 "no Metal compiler on Linux: not compiled: {}",
@@ -2078,8 +2123,19 @@ impl<'a> Context<'a> {
                 Phase::Frameworks { .. } => {}
                 Phase::Resources { .. } => icon = self.copy_resources(target, settings, &dir)?,
                 Phase::CopyFiles { .. } => self.copy_files(target, settings, &dir)?,
-                Phase::ShellScript { name, script, .. } => {
-                    self.run_script(&name, &script, settings, &layout, work, &[])?;
+                Phase::ShellScript {
+                    name,
+                    script,
+                    input_files,
+                    output_files,
+                    ..
+                } => {
+                    // Xcode hands a script phase the files its phase names,
+                    // expanded and numbered, and CocoaPods' scripts read them
+                    // by name - the RTCCore pod's prebuild check is one.
+                    let derived = work.join("Generated");
+                    let extra = script_phase_env(settings, &derived, &input_files, &output_files);
+                    self.run_script(&name, &script, settings, &layout, work, &extra)?;
                 }
                 // A framework publishes its public headers and module map; an
                 // app build installs none, and a phase kind that is not
@@ -2370,6 +2426,9 @@ impl<'a> Context<'a> {
         let file = dir.join(format!("{}-{}.sh", self.scripts, module_name(name)));
         std::fs::write(&file, script)
             .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
+        // Xcode creates the script's `DERIVED_FILE_DIR` before it runs, and
+        // CocoaPods' Check prebuild copies its checksum there.
+        std::fs::create_dir_all(work.join("Generated"))?;
         let mut env = self.script_env(settings, layout, work, true);
         env.extend(extra.iter().cloned());
         let mut cmd = Command::new("/bin/sh");
@@ -2930,6 +2989,14 @@ impl Job<'_> {
             cmd.arg("-F").arg(&path);
             clang_flag(&mut cmd, "-F", &path);
         }
+        // Xcode hands the compiler the target's own build directory: a
+        // CocoaPods framework's sources read the clang submodules of their
+        // own module - MediaRTC's RTCCore, declared by the map its
+        // Headers phase wrote - from the bundle that directory carries.
+        if let Some(dir) = self.settings.built_products() {
+            cmd.arg("-F").arg(dir);
+            clang_flag(&mut cmd, "-F", dir);
+        }
         // A framework this build produced answers `import Name`,
         // `-framework Name` and `#include <Name/Name.h>` from the products
         // directory, where its build wrote the bundle.
@@ -3276,6 +3343,39 @@ fn rule_env(input: &Path, dir: &Path, outputs: &[String]) -> Vec<(String, String
         env.push((format!("SCRIPT_OUTPUT_FILE_{index}"), output.clone()));
     }
     env.push(("SCRIPT_OUTPUT_FILES".to_owned(), outputs.join(" ")));
+    env.push((
+        "SCRIPT_OUTPUT_FILE_COUNT".to_owned(),
+        outputs.len().to_string(),
+    ));
+    env
+}
+
+/// The variables a script phase's files reach the script by: Xcode expands
+/// each path the phase names, numbers it, and the script reads it by name.
+/// CocoaPods' RTCCore pod checks its prebuild cache through
+/// `SCRIPT_INPUT_FILE_0` and `SCRIPT_INPUT_FILE_1`, and writes its checksum
+/// to `SCRIPT_OUTPUT_FILE_0` under `DERIVED_FILE_DIR`.
+fn script_phase_env(
+    settings: &Settings,
+    derived: &Path,
+    inputs: &[String],
+    outputs: &[String],
+) -> Vec<(String, String)> {
+    let derived = derived.to_string_lossy().into_owned();
+    // `DERIVED_FILE_DIR` is not a setting, and the expander drops names it
+    // does not know: the reference is rewritten before the rest expands.
+    let expand = |path: &str| settings.expand(&path.replace("$(DERIVED_FILE_DIR)", &derived), 0);
+    let mut env = Vec::new();
+    for (index, path) in inputs.iter().enumerate() {
+        env.push((format!("SCRIPT_INPUT_FILE_{index}"), expand(path)));
+    }
+    env.push((
+        "SCRIPT_INPUT_FILE_COUNT".to_owned(),
+        inputs.len().to_string(),
+    ));
+    for (index, path) in outputs.iter().enumerate() {
+        env.push((format!("SCRIPT_OUTPUT_FILE_{index}"), expand(path)));
+    }
     env.push((
         "SCRIPT_OUTPUT_FILE_COUNT".to_owned(),
         outputs.len().to_string(),

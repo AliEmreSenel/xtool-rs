@@ -822,6 +822,95 @@ fi
 exec "$bin_dir/orig/ld64.lld" "$@"
 "#;
 
+/// `bin/llvm-lib`.
+///
+/// Xcode's Libtool job names a target's objects with `-filelist`, and a target
+/// that compiles no sources - the wrapper product of a binary target, which
+/// carries its code in from the archive a `-l` flag names - names none. Real
+/// libtool merges that archive's members into the product, and writes an empty
+/// archive when nothing is named; this librarian stops at the empty list, and
+/// the job fails. The empty list gets its archive here: the members of every
+/// library the `-L` directories answer, and an empty one when none does.
+const LIBTOOL_TRAMPOLINE: &str = r#"#!/bin/sh
+
+set -eu
+
+case "$0" in
+    */*) script_path="$0" ;;
+    *) script_path="$(command -v "$0")" ;;
+esac
+case "$script_path" in
+    /*) script_dir="${script_path%/*}"; [ -n "$script_dir" ] || script_dir="/" ;;
+    */*) script_dir="${script_path%/*}" ;;
+    *) script_dir="." ;;
+esac
+bin_dir="$(CDPATH= cd -P "$script_dir" && pwd -P)"
+
+filelist=
+output=
+dependency_info=
+names=
+dirs=
+expecting=
+for argument do
+    if [ -n "$expecting" ]; then
+        case "$expecting" in
+            filelist) filelist="$argument" ;;
+            output) output="$argument" ;;
+            dependency_info) dependency_info="$argument" ;;
+        esac
+        expecting=
+        continue
+    fi
+    case "$argument" in
+        -filelist) expecting=filelist ;;
+        -o) expecting=output ;;
+        -dependency_info) expecting=dependency_info ;;
+        -l*) names="$names
+${argument#-l}" ;;
+        -L*) dirs="$dirs
+${argument#-L}" ;;
+    esac
+done
+
+if [ -n "$filelist" ] && [ ! -s "$filelist" ] && [ -n "$output" ]; then
+    tmp=$(mktemp -d)
+    found=
+    index=0
+    oldifs=$IFS
+    IFS='
+'
+    for name in $names; do
+        [ -n "$name" ] || continue
+        for dir in $dirs; do
+            library="$dir/lib$name.a"
+            if [ -f "$library" ]; then
+                index=$((index + 1))
+                mkdir "$tmp/$index"
+                (cd "$tmp/$index" && "$bin_dir/llvm-ar" x "$library")
+                found=1
+                break
+            fi
+        done
+    done
+    IFS=$oldifs
+    if [ -z "$found" ] || ! ls "$tmp"/*/* >/dev/null 2>&1; then
+        printf '!<arch>\n' > "$output"
+    else
+        # The members of every named library: one target's link, whose
+        # archives carry the names their build wrote.
+        "$bin_dir/llvm-ar" rcs "$output" "$tmp"/*/*
+    fi
+    rm -rf "$tmp"
+    if [ -n "$dependency_info" ]; then
+        : > "$dependency_info"
+    fi
+    exit 0
+fi
+
+exec "$bin_dir/orig/llvm-lib" "$@"
+"#;
+
 /// `bin/swift-autolink-extract`.
 ///
 /// SwiftBuild plans a swift-autolink-extract task for the SDK it synthesises
@@ -1407,13 +1496,22 @@ impl Builder {
         self.fetch_tarball(&url, &toolset, "toolset", self.overrides.toolset.as_deref())
             .await?;
 
-        // Swift's swift-build backend expects an Apple-flavoured librarian for
-        // Apple platforms; it accepts `llvm-lib` when it is named explicitly.
-        std::fs::rename(toolset.join("bin/libtool"), toolset.join("bin/llvm-lib"))?;
-
-        let ld64 = toolset.join("bin/ld64.lld");
         let orig = toolset.join("bin/orig");
         std::fs::create_dir(&orig)?;
+
+        // Swift's swift-build backend expects an Apple-flavoured librarian for
+        // Apple platforms; it accepts `llvm-lib` when it is named explicitly.
+        // Xcode's Libtool job of a target that compiles no sources names an
+        // empty file list, and this librarian stops there - the wrapper
+        // carries the archive its -l flags name - so the file is wrapped the
+        // way the linker is.
+        let llvm_lib = toolset.join("bin/llvm-lib");
+        std::fs::rename(toolset.join("bin/libtool"), &llvm_lib)?;
+        std::fs::rename(&llvm_lib, orig.join("llvm-lib"))?;
+        std::fs::write(&llvm_lib, LIBTOOL_TRAMPOLINE)?;
+        set_mode(&llvm_lib, 0o755)?;
+
+        let ld64 = toolset.join("bin/ld64.lld");
         std::fs::rename(&ld64, orig.join("ld64.lld"))?;
         std::fs::write(&ld64, LD64_TRAMPOLINE)?;
         set_mode(&ld64, 0o755)?;
@@ -2116,21 +2214,44 @@ mod path_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::LD64_TRAMPOLINE;
+    use super::{LD64_TRAMPOLINE, LIBTOOL_TRAMPOLINE};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// One directory per call, numbered: the tests run together in one
+    /// process, and a clock with coarse ticks can name two fixtures the
+    /// same - one test's cleanup then deletes the file the other is reading.
+    fn fixture_dir(prefix: &str) -> PathBuf {
+        static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "xtool-{prefix}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+    }
+
+    /// Run a program the test just wrote. A freshly-written script on tmpfs
+    /// can be reported busy by the exec that follows its write: the file is
+    /// closed, yet the page cache flush races the spawn. Retry the exec, the
+    /// way a launcher that runs its own freshly-installed tool must.
+    fn spawn_fresh<S: AsRef<std::ffi::OsStr>>(program: &Path, args: &[S]) -> std::process::Output {
+        let mut attempts = 0;
+        loop {
+            match std::process::Command::new(program).args(args).output() {
+                Ok(output) => return output,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
 
     /// Run the trampoline against a linker that prints its arguments, and
     /// return them with the fixture SDK's path written as `@sdk`.
     fn link(args: &[&str]) -> String {
-        // One directory per call, numbered: the tests run together in one
-        // process, and a clock with coarse ticks can name two fixtures the
-        // same - one test's cleanup then deletes the SDK the other is reading.
-        static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "xtool-trampoline-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let dir = fixture_dir("trampoline");
         let bin = dir.join("bin");
         std::fs::create_dir_all(bin.join("orig")).unwrap();
         std::fs::create_dir_all(dir.join("iPhoneOS.sdk")).unwrap();
@@ -2155,24 +2276,7 @@ mod tests {
             .iter()
             .map(|a| a.replace("@sdk", &sdk.to_string_lossy()))
             .collect();
-        // A freshly-written script on tmpfs can be reported busy by the
-        // exec that follows its write: the file is closed, yet the page
-        // cache flush races the spawn. Retry the exec, the way a launcher
-        // that runs its own freshly-installed tool must.
-        let mut attempts = 0;
-        let output = loop {
-            match std::process::Command::new(bin.join("ld64.lld"))
-                .args(&args)
-                .output()
-            {
-                Ok(output) => break output,
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
-                    attempts += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(e) => panic!("{e}"),
-            }
-        };
+        let output = spawn_fresh(&bin.join("ld64.lld"), &args);
         assert!(
             output.status.success(),
             "{:?}",
@@ -2231,5 +2335,115 @@ mod tests {
     fn a_link_with_no_version_at_all_is_passed_through() {
         let args = link(&["-arch", "arm64", "-o", "t.out", "t.o"]);
         assert_eq!(args, "-arch arm64 -o t.out t.o");
+    }
+
+    /// The Libtool trampoline in a bin directory, with binutils' `ar`
+    /// standing in for the `llvm-ar` of the toolset's: it reads the archives
+    /// these tests write, and answers `x` and `rcs` the same way.
+    fn librarian(bin: &Path) -> PathBuf {
+        std::fs::create_dir_all(bin).unwrap();
+        let llvm_lib = bin.join("llvm-lib");
+        std::fs::write(&llvm_lib, LIBTOOL_TRAMPOLINE).unwrap();
+        std::fs::set_permissions(&llvm_lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ar = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+            .map(|dir| dir.join("ar"))
+            .find(|ar| ar.is_file())
+            .expect("binutils ar on PATH");
+        std::os::unix::fs::symlink(&ar, bin.join("llvm-ar")).unwrap();
+        llvm_lib
+    }
+
+    #[test]
+    fn the_librarian_merges_the_archives_an_empty_file_list_names() {
+        // Xcode's Libtool job for the wrapper product of a binary target:
+        // no objects of its own, its code carried in by the archive its
+        // `-l` flag names, found in the `-L` directory.
+        let dir = fixture_dir("libtool");
+        let products = dir.join("products");
+        std::fs::create_dir_all(&products).unwrap();
+        std::fs::write(
+            products.join("signal_ffi.c"),
+            "int signal_ffi(void) { return 42; }\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("ar")
+            .args(["rcs", "libsignal_ffi.a", "signal_ffi.c"])
+            .current_dir(&products)
+            .status()
+            .unwrap();
+        assert!(built.success());
+
+        let llvm_lib = librarian(&dir.join("bin"));
+        let filelist = dir.join("list");
+        std::fs::write(&filelist, "").unwrap();
+        let output = dir.join("libLibSignalFfi.a");
+        let dependency_info = dir.join("dep");
+        let run = spawn_fresh(
+            &llvm_lib,
+            &[
+                "-static",
+                "-arch_only",
+                "arm64",
+                "-D",
+                "-syslibroot",
+                "/nonexistent.sdk",
+                &format!("-L{}", products.display()),
+                "-filelist",
+                &filelist.to_string_lossy(),
+                "-no_warning_for_no_symbols",
+                "-lsignal_ffi",
+                "-dependency_info",
+                &dependency_info.to_string_lossy(),
+                "-o",
+                &output.to_string_lossy(),
+            ],
+        );
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        // The archive carries the library's member, not nothing.
+        let listed = std::process::Command::new("ar")
+            .arg("t")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        let members = String::from_utf8_lossy(&listed.stdout);
+        assert!(members.contains("signal_ffi.c"), "{members}");
+        assert!(dependency_info.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_librarian_writes_an_empty_archive_when_nothing_is_named() {
+        // Real libtool writes the empty archive the job names, with
+        // `-no_warning_for_no_symbols` saying no one minds.
+        let dir = fixture_dir("libtool");
+        let llvm_lib = librarian(&dir.join("bin"));
+        let filelist = dir.join("list");
+        std::fs::write(&filelist, "").unwrap();
+        let output = dir.join("out.a");
+        let run = spawn_fresh(
+            &llvm_lib,
+            &[
+                "-static",
+                "-filelist",
+                &filelist.to_string_lossy(),
+                "-no_warning_for_no_symbols",
+                "-o",
+                &output.to_string_lossy(),
+            ],
+        );
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"!<arch>\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
