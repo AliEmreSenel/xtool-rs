@@ -2088,15 +2088,23 @@ pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathB
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line
-            .strip_prefix("#include")
-            .or_else(|| line.strip_prefix("#import"))
-        {
+        // A `?` suffix marks the include optional. One app's configs include a
+        // developer's private `User.xcconfig`, which no checkout carries.
+        let include = line
+            .strip_prefix("#include?")
+            .map(|rest| (rest, true))
+            .or_else(|| line.strip_prefix("#import?").map(|rest| (rest, true)))
+            .or_else(|| line.strip_prefix("#include").map(|rest| (rest, false)))
+            .or_else(|| line.strip_prefix("#import").map(|rest| (rest, false)));
+        if let Some((rest, optional)) = include {
             let included = rest.trim().trim_matches('"').trim_matches('\'');
             let included = path
                 .parent()
                 .unwrap_or(Path::new("."))
                 .join(included.replace('\\', "/"));
+            if optional && !included.exists() {
+                continue;
+            }
             parse_xcconfig(&included, out, visited)?;
             continue;
         }
@@ -2853,20 +2861,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("base.xcconfig"),
-            "// comment\nBASE = 1\nSHARED = base\n#include \"child.xcconfig\"\nLAST = $(BASE)\n",
+            "// comment\nBASE = 1\nSHARED = base\n#include \"child.xcconfig\"\n#include? \"Missing.xcconfig\"\nLAST = $(BASE)\n",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("child.xcconfig"),
-            "SHARED = child\nSKIPPED[sdk=iphoneos*] = yes\nMULTI = one \\\n two\n",
+            "SHARED = child\nSKIPPED[sdk=iphoneos*] = yes\nMULTI = one \\\n two\n#include? \"present.xcconfig\"\n",
         )
         .unwrap();
+        std::fs::write(dir.path().join("present.xcconfig"), "MULTI = present\n").unwrap();
         let mut out = Dictionary::new();
         parse_xcconfig(&dir.path().join("base.xcconfig"), &mut out, &mut Vec::new()).unwrap();
         assert_eq!(out.str("BASE"), Some("1"));
         assert_eq!(out.str("SHARED"), Some("child"), "the include wins");
         assert_eq!(out.str("LAST"), Some("$(BASE)"));
-        assert_eq!(out.str("MULTI"), Some("one  two"));
+        // A `?` include of a file that exists is read like any other, and one
+        // of a file that does not is skipped: one app includes its private
+        // `User.xcconfig` this way.
+        assert_eq!(out.str("MULTI"), Some("present"));
         assert!(!out.contains_key("SKIPPED"));
     }
 
