@@ -464,10 +464,23 @@ fn settings_of(config: Option<&Dictionary>) -> Dictionary {
         .unwrap_or_default()
 }
 
-/// The configuration named `name` in a list, falling back to its default.
-fn pick_configuration<'a>(list: &'a [Dictionary], name: Option<&str>) -> Option<&'a Dictionary> {
+/// The configuration named `name` in a list, falling back to the list's own
+/// default. A project that has no configuration of the requested name —
+/// one large app names its shipping configuration `App Store Release` and has no
+/// `Release` at all — runs the default the list declares, not its first
+/// entry. Reading the first entry builds the app as Debug: `-D DEBUG`,
+/// `-Onone`, and every `$(CONFIGURATION)` path pointing at the Debug tree.
+fn pick_configuration<'a>(
+    list: &'a [Dictionary],
+    name: Option<&str>,
+    default: Option<&str>,
+) -> Option<&'a Dictionary> {
     list.iter()
         .find(|c| name.is_some_and(|n| c.str("name") == Some(n)))
+        .or_else(|| {
+            list.iter()
+                .find(|c| default.is_some_and(|n| c.str("name") == Some(n)))
+        })
         .or_else(|| list.first())
 }
 
@@ -682,8 +695,12 @@ impl<'a> Target<'a> {
             .or_else(|| self.project.default_configuration());
         let name = name.as_deref();
 
-        let project_config = pick_configuration(&project_list, name);
-        let target_config = pick_configuration(&target_list, name);
+        let project_default =
+            default_configuration_name(objects, self.project.root.str("buildConfigurationList"));
+        let target_default =
+            default_configuration_name(objects, self.dict.str("buildConfigurationList"));
+        let project_config = pick_configuration(&project_list, name, project_default.as_deref());
+        let target_config = pick_configuration(&target_list, name, target_default.as_deref());
         let project_settings = settings_of(project_config);
         let target_settings = settings_of(target_config);
 

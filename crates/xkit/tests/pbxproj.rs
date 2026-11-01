@@ -250,3 +250,32 @@ fn sdk_root_files_resolve_inside_the_sdk() {
     assert_eq!(links.len(), 1, "only libsodium.a survives without an SDK");
     assert!(matches!(links[0], Link::StaticLibrary(_)));
 }
+
+#[test]
+fn a_configuration_a_project_does_not_have_falls_back_to_its_default() {
+    let project = project();
+    let target = project.app_target().unwrap();
+    let sdk = Path::new(SDK);
+
+    // One large app ships as `App Store Release` and has no `Release` at all, so
+    // a build that asks for `Release` runs each target's default. Falling back
+    // to the list's first entry — Debug here — builds a shipping app with
+    // `-D DEBUG`, `-Onone`, and every `$(CONFIGURATION)` path in the Debug tree.
+    let asked = target
+        .settings(Some("App Store Release"), Some(sdk))
+        .unwrap();
+    assert_eq!(
+        asked.configuration(),
+        "Release",
+        "the list's default, not its first entry"
+    );
+    assert_eq!(asked.swift_optimization().as_deref(), Some("-O"));
+    assert!(
+        asked.swift_conditions().is_empty(),
+        "Debug's conditions do not leak into the default configuration"
+    );
+
+    // A name the list does have is the name it runs, default notwithstanding.
+    let debug = target.settings(Some("Debug"), Some(sdk)).unwrap();
+    assert_eq!(debug.configuration(), "Debug");
+}
