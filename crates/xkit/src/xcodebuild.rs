@@ -950,7 +950,14 @@ impl<'a> Context<'a> {
         }
         let opened = Rc::new(Project::open(path)?);
         self.register(&opened);
+        // Two keys name one project: the path its caller used, and the file
+        // `Project::open` resolved it to - the key a producer names a project
+        // by, which is how an implicit dependency finds the target to build.
         self.projects.insert(path.to_path_buf(), opened.clone());
+        if opened.path() != path {
+            self.projects
+                .insert(opened.path().to_path_buf(), opened.clone());
+        }
         Ok(opened)
     }
 

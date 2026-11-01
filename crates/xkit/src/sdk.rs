@@ -896,15 +896,24 @@ if [ -n "$filelist" ] && [ ! -s "$filelist" ] && [ -n "$output" ]; then
     IFS=$oldifs
     if [ -z "$found" ] || ! ls "$tmp"/*/* >/dev/null 2>&1; then
         printf '!<arch>\n' > "$output"
+        # The driver reads the dependency file as names each ended by a NUL,
+        # and calls a file that ends any other way corrupt: one NUL says the
+        # archive reads no file.
+        [ -n "$dependency_info" ] && printf '\0' > "$dependency_info"
     else
         # The members of every named library: one target's link, whose
         # archives carry the names their build wrote.
         "$bin_dir/llvm-ar" rcs "$output" "$tmp"/*/*
+        # The members the archive carries, named the way real libtool names
+        # them: every path ended by its own NUL.
+        if [ -n "$dependency_info" ]; then
+            : > "$dependency_info"
+            for member in "$tmp"/*/*; do
+                printf '%s\0' "$member" >> "$dependency_info"
+            done
+        fi
     fi
     rm -rf "$tmp"
-    if [ -n "$dependency_info" ]; then
-        : > "$dependency_info"
-    fi
     exit 0
 fi
 
@@ -2413,7 +2422,12 @@ mod tests {
         assert!(listed.status.success());
         let members = String::from_utf8_lossy(&listed.stdout);
         assert!(members.contains("signal_ffi.c"), "{members}");
-        assert!(dependency_info.exists());
+        // The dependency file is the list of names a driver reads: the member
+        // the archive carries, ended by its own NUL. A file that ends any
+        // other way, an empty one above all, the driver calls corrupt.
+        let bytes = std::fs::read(&dependency_info).unwrap();
+        assert!(bytes.last() == Some(&0), "{bytes:?}");
+        assert!(bytes.len() > 1, "{bytes:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
