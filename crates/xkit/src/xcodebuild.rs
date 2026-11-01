@@ -3134,7 +3134,9 @@ impl Job<'_> {
     }
 
     /// swiftc's flags for this target, up to the point the inputs are added.
-    fn swift_base(&self) -> Command {
+    /// `debug` says whether the job carries debug info: a compile's object
+    /// wants it, a link's driver job reads it as a request for a dSYM.
+    fn swift_base(&self, debug: bool) -> Command {
         let mut cmd = Command::new(&self.tools.swiftc);
         cmd.env_remove("SDKROOT");
         cmd.arg("-sdk").arg(&self.sdk.sdk);
@@ -3178,7 +3180,7 @@ impl Job<'_> {
         cmd.arg("-swift-version").arg(language_version(&version));
         cmd.arg("-module-name")
             .arg(module_name(&self.settings.product_name()));
-        if self.debug_info() {
+        if debug {
             cmd.arg("-g");
         }
         if let Some(header) = self.settings.bridging_header() {
@@ -3300,13 +3302,14 @@ impl Job<'_> {
         install_name: Option<&str>,
     ) -> Result<()> {
         check_files(links)?;
-        let mut cmd = self.swift_base();
-        // The driver answers `-g` with a dSYM job of its own, running
-        // dsymutil over the linked binary, and this toolchain's dsymutil
-        // crashes on an object of a large whole-module app's size. The debug
-        // info stays in the objects, where a debugger reads them from;
-        // the link keeps plain DWARF and skips the bundle.
-        cmd.arg("-debug-info-format=dwarf");
+        // The driver reads `-g` as a request for a dSYM of the linked binary
+        // and runs dsymutil for it - a job this toolchain's dsymutil crashes
+        // on for an object of a large whole-module app's size: the ServiceKit framework
+        // linked clean and the step died on "generate-dSYM command failed due
+        // to signal 11". Debug info lives in the objects, where a debugger
+        // reads them from; the link asks for none, and the driver never
+        // reaches for dsymutil.
+        let mut cmd = self.swift_base(false);
         // A framework's binary is a dynamic library, named by the install
         // name the programs that link it carry.
         if let Some(name) = install_name {
@@ -3375,7 +3378,7 @@ impl Job<'_> {
     /// module at `module`, the file the bundle's `Modules` carries so a
     /// dependent's `import Name` reads it.
     fn compile_swift(&self, swift: &[PathBuf], object: &Path, module: Option<&Path>) -> Result<()> {
-        let mut cmd = self.swift_base();
+        let mut cmd = self.swift_base(self.debug_info());
         cmd.arg("-c").arg("-wmo");
         if let Some(module) = module {
             std::fs::create_dir_all(
