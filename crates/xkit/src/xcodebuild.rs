@@ -2785,9 +2785,26 @@ impl<'a> Context<'a> {
     /// system produced and a script links into place.
     fn library(&mut self, target: &Target, settings: &Settings, work: &Path) -> Result<Product> {
         let layout = Layout::outside_bundle();
-        for phase in target.phases() {
+        // Xcode runs a target's phases in the order the project declares
+        // them. CocoaPods places "Copy generated compatibility header"
+        // after the sources: the script copies the header the Swift compile
+        // wrote, and the pod's module map - which the script writes beside
+        // it, for the pod's consumers to read - names the copy, so the
+        // header must exist by the time the script runs. A script declared
+        // before the sources, a pod's resource bundle, runs before they
+        // compile, as the declaration says.
+        let phases = target.phases();
+        let sources = phases
+            .iter()
+            .position(|phase| matches!(phase, Phase::Sources { .. }))
+            .unwrap_or(usize::MAX);
+        let mut late = Vec::new();
+        for (index, phase) in phases.iter().enumerate() {
             if let Phase::ShellScript { name, script, .. } = phase {
-                self.run_script(&name, &script, settings, &layout, work, &[])?;
+                match index < sources {
+                    true => self.run_script(name, script, settings, &layout, work, &[])?,
+                    false => late.push((name.clone(), script.clone())),
+                }
             }
         }
 
@@ -2825,6 +2842,12 @@ impl<'a> Context<'a> {
                 )),
                 _ => objects.extend(self.compile_source(target, &source, settings, work)?),
             }
+        }
+
+        // A script the project placed after the sources - CocoaPods'
+        // compatibility-header copy - runs on the header the compile wrote.
+        for (name, script) in &late {
+            self.run_script(name, script, settings, &layout, work, &[])?;
         }
 
         if objects.is_empty() {
