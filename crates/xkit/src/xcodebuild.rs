@@ -1194,16 +1194,26 @@ impl<'a> Context<'a> {
     /// project's path and the target's id, so a producer's settings can be
     /// read the way the consumer's are.
     fn linked_products(&self, target: &Target, settings: &Settings) -> Vec<(PathBuf, String)> {
-        target
-            .links(settings)
-            .iter()
-            .filter_map(|link| match link {
-                Link::Framework { name, .. } => {
-                    self.producers.get(&format!("{name}.framework")).cloned()
-                }
+        // The manifest's declared dependencies first: one app's ShareExtension
+        // links no project framework in its frameworks phase — its modules
+        // come from Swift's autolink, and the phase carries only packages —
+        // so the walk seeds from the dependencies naming ServiceKit
+        // and AppUI.
+        let mut out: Vec<(PathBuf, String)> = target
+            .dependencies()
+            .into_iter()
+            .filter_map(|dependency| match dependency {
+                Dependency::Target(id) => Some((target.project().path().to_path_buf(), id)),
                 _ => None,
             })
-            .collect()
+            .collect();
+        out.extend(target.links(settings).iter().filter_map(|link| match link {
+            Link::Framework { name, .. } => {
+                self.producers.get(&format!("{name}.framework")).cloned()
+            }
+            _ => None,
+        }));
+        out
     }
 
     /// The framework search paths of the frameworks a target links, and of
