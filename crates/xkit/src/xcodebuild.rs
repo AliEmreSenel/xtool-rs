@@ -3848,35 +3848,34 @@ fn declare_missing(header: &Path, text: &str) -> Result<bool> {
             break;
         };
         let selector = &rest[..sel_end];
-        let marker = format!(
-            "XTOOL_SWIFT_COMPAT_{}__{}",
-            class,
-            selector.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-        );
-        if existing.contains(&marker) || seen.contains(&marker) {
+        declare_selector(&mut additions, &mut seen, &existing, class, selector);
+    }
+    // A class method the header omits: the class is visible, its member is not,
+    // so clang's diagnostic names the selector alone. The call's receiver -
+    // read from the source at the diagnostic's location - names the class.
+    const CLASS_METHOD: &str = "error: no known class method for selector '";
+    for line in text.lines() {
+        let Some(at) = line.find(CLASS_METHOD) else {
             continue;
-        }
-        seen.push(marker.clone());
-        // The selector the diagnostic names ends with its colon; the
-        // declaration spells each keyword with an `id` argument, the shape
-        // that answers a call of pointers, and an `id` return, the shape a
-        // void statement of a call accepts.
-        let mut words = String::from("(id)");
-        for (index, keyword) in selector
-            .split(':')
-            .filter(|keyword| !keyword.is_empty())
-            .enumerate()
-        {
-            if index > 0 {
-                words.push(' ');
-            }
-            words.push_str(keyword);
-            words.push_str(":(id)arg");
-            words.push_str(&index.to_string());
-        }
-        additions.push_str(&format!(
-            "\n@interface {class} ({marker})\n- {words};\n+ {words};\n@end\n"
-        ));
+        };
+        let loc = line[..at].trim_end().trim_end_matches(':');
+        let rest = &line[at + CLASS_METHOD.len()..];
+        let Some(end) = rest.find('\'') else {
+            continue;
+        };
+        let selector = &rest[..end];
+        let mut parts = loc.rsplitn(3, ':');
+        parts.next();
+        let Ok(at) = parts.next().unwrap_or_default().parse::<usize>() else {
+            continue;
+        };
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let Some(class) = receiver_class(path, at, selector) else {
+            continue;
+        };
+        declare_selector(&mut additions, &mut seen, &existing, &class, selector);
     }
     // The same members read as properties. The header omits them as it omits
     // the methods, and the source assigns to and reads from them; clang names
@@ -3944,6 +3943,61 @@ fn twin_of(header: &Path) -> Option<PathBuf> {
             .join(module)
             .join(&name),
     )
+}
+
+/// One selector's declaration for one class: a category names it with `id`
+/// arguments, the shape that answers a call of pointers, and an `id` return,
+/// the shape a void statement of a call accepts. The repaired declaration
+/// adopts the scalar types a call sends.
+fn declare_selector(
+    additions: &mut String,
+    seen: &mut Vec<String>,
+    existing: &str,
+    class: &str,
+    selector: &str,
+) {
+    let marker = format!(
+        "XTOOL_SWIFT_COMPAT_{class}__{}",
+        selector.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    );
+    if existing.contains(&marker) || seen.contains(&marker) {
+        return;
+    }
+    seen.push(marker.clone());
+    let mut words = String::from("(id)");
+    for (index, keyword) in selector
+        .split(':')
+        .filter(|keyword| !keyword.is_empty())
+        .enumerate()
+    {
+        if index > 0 {
+            words.push(' ');
+        }
+        words.push_str(keyword);
+        words.push_str(":(id)arg");
+        words.push_str(&index.to_string());
+    }
+    additions.push_str(&format!(
+        "\n@interface {class} ({marker})\n- {words};\n+ {words};\n@end\n"
+    ));
+}
+
+/// The class a missing class method belongs to: the call's receiver, read
+/// from the source at the diagnostic's location, `[Class selector...]`. The
+/// receiver names the class when it spells one - an identifier, and by
+/// convention a class starts with a capital letter.
+fn receiver_class(path: &str, at: usize, selector: &str) -> Option<String> {
+    let source = std::fs::read_to_string(path).ok()?;
+    let line = source.lines().nth(at - 1)?;
+    let first = selector.split(':').next()?;
+    let at = line.find(first)?;
+    let open = line[..at].rfind('[')?;
+    let class: String = line[open + 1..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (class.chars().next().is_some_and(|c| c.is_ascii_uppercase())).then_some(class)
 }
 
 /// An appended declaration spells its arguments `id`, the shape that answers
