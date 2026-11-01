@@ -525,6 +525,122 @@ pub fn language_version(setting: &str) -> &str {
     }
 }
 
+/// The Swift identifier Xcode gives an asset: the asset's folder path split
+/// at everything that is not a letter or a digit, with a word that repeats
+/// the one before it dropped - `album/album-tilt` names `albumTilt` -
+/// camel-cased with the leading word lowered. A leading word written all in
+/// capitals is lowered whole, the way `PIN_megaphone` names `pinMegaphone`
+/// while `NavBarBack` keeps its inner capitals.
+fn asset_symbol_name(path: &str) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for word in path.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.is_empty()
+            || words
+                .last()
+                .is_some_and(|last| last.eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
+        words.push(word);
+    }
+    let mut out = String::new();
+    for (index, word) in words.iter().enumerate() {
+        let mut letters = word.chars();
+        let first = letters.next().unwrap_or('_');
+        if index == 0 {
+            if word.chars().all(|c| !c.is_lowercase()) {
+                out.push_str(&word.to_lowercase());
+            } else {
+                out.extend(first.to_lowercase());
+                out.push_str(letters.as_str());
+            }
+        } else {
+            out.extend(first.to_uppercase());
+            out.push_str(letters.as_str());
+        }
+    }
+    if out.is_empty() {
+        out.push('_');
+    } else if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    if SWIFT_KEYWORDS.binary_search(&&*out).is_ok() {
+        out = format!("`{out}`");
+    }
+    out
+}
+
+/// Swift's keywords, sorted; a symbol that spells one is written in
+/// backticks, the way Xcode writes it.
+const SWIFT_KEYWORDS: &[&str] = &[
+    "Any",
+    "Self",
+    "as",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "continue",
+    "convenience",
+    "default",
+    "defer",
+    "deinit",
+    "do",
+    "else",
+    "enum",
+    "extension",
+    "fallthrough",
+    "false",
+    "fileprivate",
+    "for",
+    "func",
+    "guard",
+    "if",
+    "import",
+    "in",
+    "init",
+    "inout",
+    "internal",
+    "is",
+    "let",
+    "nil",
+    "open",
+    "operator",
+    "private",
+    "protocol",
+    "public",
+    "repeat",
+    "required",
+    "rethrows",
+    "return",
+    "self",
+    "static",
+    "struct",
+    "subscript",
+    "super",
+    "switch",
+    "throw",
+    "throws",
+    "true",
+    "try",
+    "var",
+    "where",
+    "while",
+];
+
+/// A catalog folder's "provides namespace" checkbox, read from its
+/// `Contents.json`: the flag puts the folder's name in front of the lookup
+/// name `UIImage(named:)` reads, where a plain folder only shapes the symbol.
+fn folder_provides_namespace(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("Contents.json")) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value["properties"]["provides-namespace"].as_bool())
+        == Some(true)
+}
+
 /// The compiler flags a `SWIFT_OPTIMIZATION_LEVEL` setting names. Xcode's
 /// whole-module spellings name the module's compilation as well as its
 /// optimization; the build compiles every module whole, so the spelling
@@ -2691,7 +2807,110 @@ impl<'a> Context<'a> {
                 _ => {}
             }
         }
+        // The app's code names an image by a member, `UIImage.albumTilt`;
+        // the catalog's folders spell it, and Xcode's generated file hands
+        // the module the members.
+        if settings.flag(
+            "ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS",
+            false,
+        ) {
+            if let Some(path) = self.asset_symbols(target, settings, work)? {
+                swift.push(path);
+            }
+        }
         Ok(swift)
+    }
+
+    /// Write Xcode's `GeneratedAssetSymbols.swift`: one static member per
+    /// image of the target's catalogs. The member's name camel-cases the
+    /// asset's folder path, and the lookup name keeps the folders marked
+    /// "provides namespace" in front of the asset's own name - the plain
+    /// folders organize the catalog and stay out of the name
+    /// `UIImage(named:)` reads. Colorsets name no member: one app's
+    /// catalogs carry none, and no code reads one.
+    fn asset_symbols(
+        &self,
+        target: &Target,
+        settings: &Settings,
+        work: &Path,
+    ) -> Result<Option<PathBuf>> {
+        let mut images: BTreeMap<String, String> = BTreeMap::new();
+        for resource in target.resources(settings) {
+            if resource.kind != FileType::AssetCatalog {
+                continue;
+            }
+            // A folder's components for the member's name, and its
+            // namespacing components for the lookup name.
+            let mut stack = vec![(resource.path.clone(), Vec::new(), Vec::new())];
+            while let Some((dir, folders, namespaces)) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut dirs: Vec<PathBuf> = entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|entry| entry.is_dir())
+                    .collect();
+                dirs.sort();
+                for entry in dirs {
+                    let name = entry
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let stem = name
+                        .strip_suffix(".imageset")
+                        .or_else(|| name.strip_suffix(".symbolset"));
+                    if let Some(stem) = stem {
+                        let mut path = folders.clone();
+                        path.push(stem.to_owned());
+                        images
+                            .entry(asset_symbol_name(&path.join("-")))
+                            .or_insert_with(|| {
+                                let mut lookup = namespaces.clone();
+                                lookup.push(stem.to_owned());
+                                lookup.join("/")
+                            });
+                    } else if !name.ends_with(".xcassets") {
+                        let mut folders = folders.clone();
+                        folders.push(name.clone());
+                        let mut namespaces = namespaces.clone();
+                        if folder_provides_namespace(&entry) {
+                            namespaces.push(name);
+                        }
+                        stack.push((entry, folders, namespaces));
+                    }
+                }
+            }
+        }
+        if images.is_empty() {
+            return Ok(None);
+        }
+        // Xcode writes the UIImage members ungated and gates the SwiftUI
+        // ones to where `ImageResource` exists.
+        let mut out = String::from("import SwiftUI\nimport UIKit\n\npublic extension UIImage {\n");
+        for (symbol, name) in &images {
+            out.push_str(&format!(
+                "    static var {symbol}: UIImage? {{ UIImage(named: \"{name}\") }}\n"
+            ));
+        }
+        out.push_str(
+            "}\n\n@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, visionOS 1.0, *)\n\
+             public extension ImageResource {\n",
+        );
+        for (symbol, name) in &images {
+            out.push_str(&format!(
+                "    static var {symbol}: ImageResource {{ \
+                 ImageResource(name: \"{name}\", bundle: .main) }}\n"
+            ));
+        }
+        out.push_str("}\n");
+        let path = work.join("DerivedSources/GeneratedAssetSymbols.swift");
+        std::fs::create_dir_all(
+            path.parent()
+                .ok_or_else(|| Error::msg("the generated symbols have no directory"))?,
+        )?;
+        std::fs::write(&path, out)?;
+        Ok(Some(path))
     }
 
     /// Write the Swift of one intent definition, and name the file it went to.
@@ -4888,6 +5107,31 @@ mod tests {
         assert_eq!(language_version("4.2"), "4.2");
         assert_eq!(language_version("5"), "5");
         assert_eq!(language_version(""), "");
+    }
+
+    #[test]
+    fn asset_symbols_camel_the_asset_path() {
+        // One app's own catalogs, and the members its code writes: an asset
+        // in a folder folds the folder into the name, dropping a word that
+        // repeats, and a leading all-capital word is lowered whole.
+        assert_eq!(asset_symbol_name("album-album-tilt"), "albumTilt");
+        assert_eq!(asset_symbol_name("visible-visible"), "visible");
+        assert_eq!(asset_symbol_name("PIN-megaphone"), "pinMegaphone");
+        assert_eq!(asset_symbol_name("NavBarBack"), "navBarBack");
+        assert_eq!(asset_symbol_name("avatar-abstract01"), "avatarAbstract01");
+        assert_eq!(asset_symbol_name("filter-increment-0"), "filterIncrement0");
+        assert_eq!(
+            asset_symbol_name("AppIconPreview-bubbles"),
+            "appIconPreviewBubbles"
+        );
+        assert_eq!(
+            asset_symbol_name("account-data-report"),
+            "accountDataReport"
+        );
+        // A name spelling a Swift keyword is written in backticks.
+        assert_eq!(asset_symbol_name("default-default"), "`default`");
+        // A name that opens on a digit cannot open an identifier.
+        assert_eq!(asset_symbol_name("2024-party"), "_2024Party");
     }
 
     #[test]
