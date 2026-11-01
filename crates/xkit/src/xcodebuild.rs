@@ -4137,10 +4137,11 @@ fn diagnostic(line: &str) -> Option<(String, usize, String)> {
 /// The type a call sends to a parameter the declaration spells `id`.
 fn sent_type(msg: &str) -> Option<String> {
     // ARC names some forbidden shapes by kind, not by type. The declaration
-    // adopts the pointer that answers the call: an object's indirect pointer
-    // (an `NSError **` out-parameter), a C string, a plain C pointer.
+    // adopts a plain pointer: a call's pointer - an `NSError **`
+    // out-parameter, a C string, a `void *` - converts to it with a warning,
+    // and the Swift method reads the pointer it carries.
     if msg.contains("indirect pointer to an Objective-C pointer") {
-        return Some("void **".to_owned());
+        return Some("void *".to_owned());
     }
     if msg.contains("C string literal") {
         return Some("const char *".to_owned());
@@ -4177,10 +4178,16 @@ fn returned_type(msg: &str) -> Option<String> {
 /// the parameter, and the type is what the call sends. The setter of an
 /// appended property names its parameter with the property.
 fn retype(line: &mut String, param: &str, ty: &str) -> bool {
-    if let Some(at) = line.find(&format!("(id){param}")) {
-        *line = format!("{}({}){}", &line[..at], ty, &line[at + 4..]);
-        return true;
+    // The parameter's current type: what the append gave it, and what a
+    // previous repair gave it - the repairs run in this order.
+    for old in ["(id)", "(void **)", "(void *)", "(const char *)"] {
+        let needle = format!("{old}{param}");
+        if let Some(at) = line.find(&needle) {
+            *line = format!("{}({}){}", &line[..at], ty, &line[at + old.len()..]);
+            return true;
+        }
     }
+    // The setter of an appended property names its parameter with the property.
     if let Some(at) = line.find(&format!(" id {param};")) {
         *line = format!("{}{}{}", &line[..at + 1], ty, &line[at + 3..]);
         return true;
