@@ -591,15 +591,34 @@ impl<'a> Target<'a> {
             .collect()
     }
 
-    /// The package products this target imports.
+    /// The package products this target imports: the ones it declares, plus
+    /// the ones its frameworks phase links. One app target declares no
+    /// `packageProductDependencies` at all — Xcode keeps its products as
+    /// `productRef`s on the frameworks entries — so reading the declared array
+    /// alone leaves the build with no package to open and nothing to import.
     pub fn product_dependencies(&self) -> Vec<ProductDependency<'a>> {
-        self.dict
+        let mut products: Vec<ProductDependency<'a>> = self
+            .dict
             .array("packageProductDependencies")
             .unwrap_or_default()
             .iter()
             .filter_map(|id| id.as_string())
             .filter_map(|id| self.project.product_dependency(id))
-            .collect()
+            .collect();
+        if let Some(phase) = self.phase(PhaseKind::Frameworks) {
+            for build_file in phase.files() {
+                if build_file.file_ref().is_some() {
+                    continue;
+                }
+                let Some(product) = build_file.product_ref() else {
+                    continue;
+                };
+                if !products.iter().any(|p| p.id() == product.id()) {
+                    products.push(product);
+                }
+            }
+        }
+        products
     }
 
     /// What this target builds, and how.
@@ -2530,6 +2549,33 @@ mod tests {
         assert_eq!(
             package.requirement(),
             Requirement::UpToNextMajor("1.1.4".to_owned())
+        );
+    }
+
+    /// One app target declares no `packageProductDependencies` of its
+    /// own: Xcode keeps its products as `productRef`s on the frameworks
+    /// entries. A target read only through the declared array opens no package
+    /// and imports nothing.
+    #[test]
+    fn a_package_product_on_a_frameworks_entry_is_a_dependency() {
+        let text = PACKAGES.replace(
+            "\t\t\tname = App;\n\t\t\tpackageProductDependencies = (AA30);",
+            "\t\t\tname = App;",
+        );
+        let project =
+            Project::parse(&text, Path::new("Packages.xcodeproj/project.pbxproj")).unwrap();
+        let target = project.app_target().unwrap();
+
+        assert!(
+            target.dict.array("packageProductDependencies").is_none(),
+            "the target declares no products"
+        );
+        let products = target.product_dependencies();
+        assert_eq!(products.len(), 1, "the frameworks entry names it");
+        assert_eq!(products[0].product_name(), "BitCollections");
+        assert_eq!(
+            products[0].package().unwrap().repository_url(),
+            Some("https://github.com/apple/swift-collections")
         );
     }
 
