@@ -3877,6 +3877,57 @@ fn declare_missing(header: &Path, text: &str) -> Result<bool> {
         };
         declare_selector(&mut additions, &mut seen, &existing, &class, selector);
     }
+    // The class method names its class from the call's receiver. When the
+    // class itself is missing - a Swift-internal `@objc` class Xcode's header
+    // carried and this toolchain's omits - clang reports an undeclared
+    // identifier. The source spells it as a message's receiver, and a class
+    // is the shape that answers; the header declares it, and the real class
+    // the Swift side carries answers the calls at runtime.
+    const UNDECLARED: &str = "error: use of undeclared identifier '";
+    for line in text.lines() {
+        let Some(at) = line.find(UNDECLARED) else {
+            continue;
+        };
+        let rest = &line[at + UNDECLARED.len()..];
+        let Some(end) = rest.find('\'') else {
+            continue;
+        };
+        let class = &rest[..end];
+        // A receiver is a class: capitalized, and not yet declared.
+        if !class.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            continue;
+        }
+        if existing.contains(&format!("@interface {class}")) {
+            continue;
+        }
+        let loc = line[..at].trim_end().trim_end_matches(':');
+        let mut parts = loc.rsplitn(3, ':');
+        parts.next();
+        let Ok(at) = parts.next().unwrap_or_default().parse::<usize>() else {
+            continue;
+        };
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let Some(src) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|source| source.lines().nth(at - 1).map(str::to_owned))
+        else {
+            continue;
+        };
+        // The identifier answers a send: `[Class selector ...]`.
+        if !(src.contains(&format!("[{class} ")) || src.contains(&format!("[{class}]"))) {
+            continue;
+        }
+        let marker = format!("XTOOL_SWIFT_COMPAT_CLASS_{class}");
+        if existing.contains(&marker) || seen.contains(&marker) {
+            continue;
+        }
+        seen.push(marker.clone());
+        additions.push_str(&format!(
+            "\n// {marker}\n@interface {class} : NSObject\n@end\n"
+        ));
+    }
     // The same members read as properties. The header omits them as it omits
     // the methods, and the source assigns to and reads from them; clang names
     // the class and the property it cannot see. `assign` keeps a scalar's
