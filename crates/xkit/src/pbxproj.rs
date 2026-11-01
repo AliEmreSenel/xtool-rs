@@ -342,6 +342,19 @@ impl Project {
         })
     }
 
+    /// The packages the project references, in declaration order. A frameworks
+    /// entry that names a product and no package is matched to one of these
+    /// by name.
+    pub fn package_references(&self) -> Vec<PackageReference<'_>> {
+        self.root
+            .array("packageReferences")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| id.as_string())
+            .filter_map(|id| self.package_reference(id))
+            .collect()
+    }
+
     /// One package product dependency by its object id.
     pub fn product_dependency(&self, id: &str) -> Option<ProductDependency<'_>> {
         let dict = self.object(id)?;

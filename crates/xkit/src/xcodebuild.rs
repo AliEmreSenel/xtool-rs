@@ -787,6 +787,28 @@ impl<'a> Context<'a> {
             scripts: 0,
         };
         context.register(request.target.project());
+        // Xcode resolves implicit dependencies workspace-wide: an app's
+        // project dependency names the nested project, and every target of
+        // that project becomes a producer a link can point at. CocoaPods' Pods
+        // project is reached only through the app's dependency edge, and
+        // one app's ServiceKit — which links `MediaRTC.framework`
+        // from the products directory with no edge of its own — compiles
+        // before any step opens the Pods project. Opening every nested project
+        // the root's targets name registers their producers up front, so the
+        // implicit dependency is visible to the first compile.
+        let mut nested: Vec<PathBuf> = Vec::new();
+        for target in context.root.targets() {
+            for dependency in target.dependencies() {
+                if let Dependency::Project { project, .. } = dependency {
+                    nested.push(project);
+                }
+            }
+        }
+        for project in nested {
+            if let Err(e) = context.opened(&project) {
+                context.warn(format!("cannot open {}: {e}", project.display()));
+            }
+        }
         context.write_shims()?;
         Ok(context)
     }
@@ -2170,6 +2192,30 @@ exec "$BIN/$tool" "$@"
             let script = format!("#!/bin/sh\nexec {exe} mig \"$@\"\n", exe = exe);
             write_script(&self.bin.join("mig"), &script)?;
         }
+        // CocoaPods' script phases copy a pod's generated compatibility
+        // header, its module map and its umbrella header with `ditto`, and the
+        // copies put the pod's module where a dependent's `import Pod` reads
+        // it. Linux carries no ditto: `cp` answers a file, and `-R` a
+        // directory, which is all the copies ask for.
+        let ditto = r#"#!/bin/sh
+# xtool's ditto. The copies a script phase makes of a header, a module map,
+# an umbrella header with ditto; Linux carries none, so `cp` answers a file,
+# and `-R` a directory.
+while [ $# -gt 1 ]; do
+  case "$1" in
+    -*) shift;;
+    *) break;;
+  esac
+done
+[ $# -eq 2 ] || { echo "ditto: need a source and a destination" >&2; exit 2; }
+mkdir -p "$(dirname "$2")"
+if [ -d "$1" ]; then
+  cp -R "${1%/}" "$2"
+else
+  cp "$1" "$2"
+fi
+"#;
+        write_script(&self.bin.join("ditto"), ditto)?;
         Ok(())
     }
 
