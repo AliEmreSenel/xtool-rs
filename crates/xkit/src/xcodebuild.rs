@@ -3301,6 +3301,12 @@ impl Job<'_> {
     ) -> Result<()> {
         check_files(links)?;
         let mut cmd = self.swift_base();
+        // The driver answers `-g` with a dSYM job of its own, running
+        // dsymutil over the linked binary, and this toolchain's dsymutil
+        // crashes on an object of a large whole-module app's size. The debug
+        // info stays in the objects, where a debugger reads them from;
+        // the link keeps plain DWARF and skips the bundle.
+        cmd.arg("-debug-info-format=dwarf");
         // A framework's binary is a dynamic library, named by the install
         // name the programs that link it carry.
         if let Some(name) = install_name {
