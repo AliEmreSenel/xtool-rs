@@ -207,26 +207,71 @@ fn find_xcframeworks(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Lift the guard a manifest raises against this host: airbnb/swift stops
+/// Lift the guard a manifest raises against this host, and the dependency
+/// entry that drags a guarded package into the graph. airbnb/swift stops
 /// the manifest's compile with `#error("Linux is currently not supported")`,
 /// and reading the manifest is how a build learns a package's products. The
 /// host of the build is not the product: the package's code is compiled for
 /// iOS through the bundle's SDK. The line is removed from the checkout's
 /// manifest, a disclosed change to the checkout's bytes.
+///
+/// A dependency's manifest is read from the git objects of its checkout,
+/// where no working-tree edit reaches, so a package that pulls airbnb/swift
+/// as a dependency drops the entry from its own manifest - read from disk
+/// as the root of its build. lottie-ios declares airbnb/swift, the SwiftLint
+/// tooling package, and the Lottie library target never names it; the graph
+/// loads the package and builds the library without the tool. A disclosed
+/// change to the checkout's bytes.
 fn lift_host_guard(root: &Path) {
     let manifest = root.join("Package.swift");
     let Ok(text) = std::fs::read_to_string(&manifest) else {
         return;
     };
     let guard = "#error(\"Linux is currently not supported\")";
-    if !text.contains(guard) {
+    let tooling = ".package(url: \"https://github.com/airbnb/swift\"";
+    if !text.contains(guard) && !text.contains(tooling) {
         return;
     }
     let lifted: Vec<&str> = text
         .lines()
-        .filter(|line| !line.trim_start().starts_with(guard))
+        .filter(|line| !line.trim_start().starts_with(guard) && !line.contains(tooling))
         .collect();
     let _ = std::fs::write(&manifest, format!("{}\n", lifted.join("\n")));
+}
+
+/// The workspace beside a project, when the build runs in one: Xcode opens
+/// the `NAME.xcworkspace` that shares a project's directory.
+fn workspace_dir(project: &Project) -> Option<PathBuf> {
+    let dir = project
+        .project_dir()
+        .parent()?
+        .join(format!("{}.xcworkspace", project.name()));
+    dir.is_dir().then_some(dir)
+}
+
+/// The directories one workspace's `contents.xcworkspacedata` lists: each
+/// FileRef resolved against the workspace's own directory.
+fn workspace_members(workspace: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(workspace.join("contents.xcworkspacedata")) else {
+        return Vec::new();
+    };
+    let base = workspace.parent().unwrap_or(Path::new("."));
+    let mut members = Vec::new();
+    for location in text
+        .split("location = \"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+    {
+        for prefix in ["group:", "container:"] {
+            if let Some(path) = location.strip_prefix(prefix) {
+                let path = pbxproj::normalize(&base.join(path));
+                if path.is_dir() {
+                    members.push(path);
+                }
+            }
+        }
+    }
+    members
 }
 
 fn module_maps(scratch: &Path) -> Vec<PathBuf> {
@@ -747,6 +792,14 @@ struct Context<'a> {
     packages: PathBuf,
     /// `Package.resolved`: the commit each package identity is pinned to.
     pins: BTreeMap<String, String>,
+    /// The directories a workspace lists as members that are Swift packages:
+    /// their manifests own the products no reference of the project names -
+    /// one app's LibCoreFfi is a product of the workspace's
+    /// BinaryDependencies package.
+    workspace_packages: Vec<PathBuf>,
+    /// The roots of the packages built by a name no reference owns, keyed by
+    /// the synthetic id the build records them under.
+    workspace_roots: BTreeMap<String, PathBuf>,
     /// Packages this build has built: package id, its products and where.
     package_builds: BTreeMap<String, PackageBuild>,
     /// The package flags the current target's compiles and links read.
@@ -821,6 +874,8 @@ impl<'a> Context<'a> {
             sdk_version,
             packages: request.out_dir.join("SourcePackages"),
             pins: load_pins(request.target.project()),
+            workspace_packages: Vec::new(),
+            workspace_roots: BTreeMap::new(),
             package_builds: BTreeMap::new(),
             pkgs: PackageFlags::default(),
             warnings: Vec::new(),
@@ -828,6 +883,25 @@ impl<'a> Context<'a> {
             scripts: 0,
         };
         context.register(request.target.project());
+        // A build runs inside a workspace, and Xcode resolves implicit
+        // dependencies across its members. One app's Pods project is a member
+        // of App.xcworkspace, reached by no edge of App.xcodeproj, and
+        // ServiceKit's links name the products its targets produce -
+        // MediaRTC among them. The workspace beside the project opens
+        // with the build: every project the manifest lists registers its
+        // producers, and every package directory it lists answers a product
+        // no reference of the project names.
+        if let Some(workspace) = workspace_dir(request.target.project()) {
+            for member in workspace_members(&workspace) {
+                if member.extension().is_some_and(|ext| ext == "xcodeproj") {
+                    if let Err(e) = context.opened(&member) {
+                        context.warn(format!("cannot open {}: {e}", member.display()));
+                    }
+                } else if member.join("Package.swift").is_file() {
+                    context.workspace_packages.push(member);
+                }
+            }
+        }
         // Xcode resolves implicit dependencies workspace-wide: an app's
         // project dependency names the nested project, and every target of
         // that project becomes a producer a link can point at. CocoaPods' Pods
@@ -1360,6 +1434,29 @@ impl<'a> Context<'a> {
                     break;
                 }
             }
+            // A workspace's own packages own products no project reference
+            // declares: one app imports LibCoreFfi, a product of the
+            // BinaryDependencies package, and that package is a workspace
+            // member, not a package reference of the project. The members
+            // are asked the way the references are.
+            if owner.is_none() {
+                for root in self.workspace_packages.clone() {
+                    let Some(real) = self
+                        .describe_products(&root)
+                        .into_iter()
+                        .find(|product| product.eq_ignore_ascii_case(name))
+                    else {
+                        continue;
+                    };
+                    let id = format!(
+                        "workspace:{}",
+                        root.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    self.workspace_roots.insert(id.clone(), root);
+                    owner = Some((id, real));
+                    break;
+                }
+            }
             let (package, real) = match owner {
                 Some(pair) => pair,
                 None => {
@@ -1553,6 +1650,11 @@ impl<'a> Context<'a> {
         let Ok(root) = self.package_root(id) else {
             return Vec::new();
         };
+        self.describe_products(&root)
+    }
+
+    /// The products the manifest at a package root declares.
+    fn describe_products(&mut self, root: &Path) -> Vec<String> {
         let Ok(swift) = toolchain::swift_binary() else {
             return Vec::new();
         };
@@ -1591,7 +1693,12 @@ impl<'a> Context<'a> {
         names: &BTreeSet<String>,
         configuration: toolchain::Configuration,
     ) -> Result<PathBuf> {
-        let root = self.package_root(id)?;
+        // A product owned by a workspace's own package builds from the
+        // member's directory, not a checkout under SourcePackages.
+        let root = match self.workspace_roots.get(id) {
+            Some(root) => root.clone(),
+            None => self.package_root(id)?,
+        };
         if let Some(done) = self.package_builds.get(id) {
             if names.is_subset(&done.products) {
                 return Ok(done.dir.clone());
@@ -1610,7 +1717,12 @@ impl<'a> Context<'a> {
         // A package's build is armed like a checkout's: SwiftPM's nested
         // checkouts under its scratch carry the same submodule symlinks and
         // host guards the build reads.
-        self.arm_scratch_checkouts(&self.packages.join("build").join(root.file_name().unwrap_or_default()))?;
+        self.arm_scratch_checkouts(
+            &self
+                .packages
+                .join("build")
+                .join(root.file_name().unwrap_or_default()),
+        )?;
         // Rebuilding one package for more products keeps the first ones: the
         // build is with the union, so no product is lost from the record.
         let all: BTreeSet<String> = match self.package_builds.get(id) {
@@ -1915,7 +2027,7 @@ impl<'a> Context<'a> {
                         .ok_or_else(|| {
                             Error::msg(format!("{} has no target {name}", nested.display()))
                         })?;
-                    self.build_target_in(&nested, &owner.id(), Some(settings.configuration()))?;
+                    self.build_target_in(&nested, owner.id(), Some(settings.configuration()))?;
                 }
             }
         }

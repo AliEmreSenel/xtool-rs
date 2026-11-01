@@ -2155,10 +2155,24 @@ mod tests {
             .iter()
             .map(|a| a.replace("@sdk", &sdk.to_string_lossy()))
             .collect();
-        let output = std::process::Command::new(bin.join("ld64.lld"))
-            .args(&args)
-            .output()
-            .unwrap();
+        // A freshly-written script on tmpfs can be reported busy by the
+        // exec that follows its write: the file is closed, yet the page
+        // cache flush races the spawn. Retry the exec, the way a launcher
+        // that runs its own freshly-installed tool must.
+        let mut attempts = 0;
+        let output = loop {
+            match std::process::Command::new(bin.join("ld64.lld"))
+                .args(&args)
+                .output()
+            {
+                Ok(output) => break output,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         assert!(
             output.status.success(),
             "{:?}",
