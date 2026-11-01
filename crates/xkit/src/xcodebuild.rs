@@ -1600,6 +1600,15 @@ impl<'a> Context<'a> {
         } else {
             job.link_swift(&objects, &links, &binary)?;
         }
+        // The link writes its debug bundle beside the binary. Xcode keeps the
+        // dSYM beside the product, named for it and outside the bundle, so
+        // what ships carries no debug information.
+        let dsym = dir.join(format!("{executable}.dSYM"));
+        if dsym.is_dir() {
+            let moved = self.products.join(format!("{file_name}.dSYM"));
+            let _ = std::fs::remove_dir_all(&moved);
+            std::fs::rename(&dsym, &moved)?;
+        }
 
         // A package product built as a dynamic library rides in the bundle,
         // where the link's `@executable_path/Frameworks` rpath finds it.
