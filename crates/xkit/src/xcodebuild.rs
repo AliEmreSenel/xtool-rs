@@ -2992,7 +2992,7 @@ impl<'a> Context<'a> {
             "UIImage",
             "",
             &|id, runtime| {
-                format!("    static var {id}: UIImage? {{ UIImage(named: \"{runtime}\") }}\n")
+                format!("    static var {id}: UIImage {{ UIImage(named: \"{runtime}\")! }}\n")
             },
             &images,
         );
@@ -3734,18 +3734,12 @@ impl Job<'_> {
         // TargetConditionals.h, and its rtccore.h guards the iOS API with
         // `#if defined(TARGET_OS_IOS)` - read without it, the guarded types
         // are missing from scope entirely.
-        // The importer opens the header only when the file is there: a
-        // Swift compile hands it no source to compile with it, and Xcode
-        // reads a target's prefix header solely in clang compiles of its
-        // C-family sources. One app's ShareExtension declares a prefix
-        // header the repo never carried and compiles no C-family source,
-        // so Xcode never opens it — forcing the missing file in fails
-        // the module scan before a line of Swift is read.
-        if let Some(header) = self.settings.prefix_header() {
-            if header.is_file() {
-                clang_flag(&mut cmd, "-include", &header);
-            }
-        }
+        // Xcode reads a target's prefix header solely in clang compiles of
+        // its C-family sources; a Swift compile never sees it. One app
+        // imports a header the repo dropped in its prefix header and
+        // compiles no C-family source, so Xcode builds it with the file
+        // absent - passing it to swiftc fails the module scan the Swift
+        // importer runs.
         // A package's C modules answer this compile's imports by building in
         // the importer, which reads this line's flags - so they must carry
         // SwiftPM's own: SwiftPM compiles a package's C-family targets with
