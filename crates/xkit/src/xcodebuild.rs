@@ -1316,6 +1316,113 @@ impl<'a> Context<'a> {
                 linked.insert(name);
             }
         }
+        // Xcode compiles every target with the workspace's whole package
+        // graph visible: one app's networking file imports OpenSSL, and the
+        // extension targets that compile it declare only the other packages.
+        // Build every product any target declares, hand this compile the
+        // graph's module paths, and link the graph's objects, the way a macOS
+        // build answers the import.
+        let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for target in self.root.targets() {
+            for product in target.product_dependencies() {
+                if let Some(package) = product.package() {
+                    graph
+                        .entry(package.id().to_owned())
+                        .or_default()
+                        .insert(product.product_name().to_owned());
+                }
+            }
+        }
+        // The unowned products join the graph under the package whose identity
+        // their name begins with, spelled the way the manifest spells them:
+        // `swift build --product` answers only the real name. The pairs keep
+        // the import's spelling, which the module below is aliased to.
+        let mut aliased: Vec<(String, String, String)> = Vec::new();
+        for name in &unowned {
+            // The package a frameworks entry means when it carries no
+            // `package` field. One app's LibCoreFfi is a product of the
+            // libcore package family, whose identity the name begins
+            // with, yet the manifest of that checkout declares no such
+            // product - the product lives in the manifest of the package
+            // Xcode resolves the name in. The manifests answer the name:
+            // the packages whose identity it begins with are asked first,
+            // the way Xcode reads an unowned name, then every reference.
+            let lower = name.to_lowercase();
+            let mut ids: Vec<String> = Vec::new();
+            for package in self.root.package_references() {
+                let id = package.id().to_owned();
+                let fits = package
+                    .identity()
+                    .is_some_and(|identity| lower.starts_with(&identity.to_lowercase()));
+                if fits {
+                    ids.insert(0, id);
+                } else {
+                    ids.push(id);
+                }
+            }
+            let mut owner = None;
+            for id in &ids {
+                if let Some(real) = self
+                    .manifest_products(id)
+                    .into_iter()
+                    .find(|product| product.eq_ignore_ascii_case(name))
+                {
+                    owner = Some((id.clone(), real));
+                    break;
+                }
+            }
+            // A workspace's own packages own products no project reference
+            // declares: one app imports LibCoreFfi, a product of the
+            // BinaryDependencies package, and that package is a workspace
+            // member, not a package reference of the project. The members
+            // are asked the way the references are.
+            if owner.is_none() {
+                for root in self.workspace_packages.clone() {
+                    let Some(real) = self
+                        .describe_products(&root)
+                        .into_iter()
+                        .find(|product| product.eq_ignore_ascii_case(name))
+                    else {
+                        continue;
+                    };
+                    let id = format!(
+                        "workspace:{}",
+                        root.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    self.workspace_roots.insert(id.clone(), root);
+                    owner = Some((id, real));
+                    break;
+                }
+            }
+            let (package, real) = match owner {
+                Some(pair) => pair,
+                None => {
+                    self.warn(format!("product {name} names no package"));
+                    continue;
+                }
+            };
+            graph
+                .entry(package.clone())
+                .or_default()
+                .insert(real.clone());
+            // A frameworks entry is a declaration: Xcode links the product's
+            // code into the target, the way an owned entry's code is linked.
+            // blurhash joins SSK's frameworks phase with no `package` field,
+            // so it arrived as unowned and reached no link - and SSK's Swift
+            // reads its UIImage extension. The declared loop below archives
+            // it.
+            wanted
+                .entry(package.clone())
+                .or_default()
+                .insert(real.clone());
+            if real != *name {
+                aliased.push((package, name.clone(), real));
+            }
+        }
+        // A frameworks entry names a product the link reads, owner found or
+        // not: Xcode links its code into the target the way an owned entry
+        // does. blurhash joins SSK's link as the UIImage extension its Swift
+        // reads, and the declared loop below archives it.
         let mut declared: BTreeSet<String> = BTreeSet::new();
         for (id, names) in wanted {
             let dir = match self.build_package(&id, &names, configuration) {
@@ -1423,7 +1530,17 @@ impl<'a> Context<'a> {
                     self.alias_framework(&framework);
                     flags.frameworks.push(framework);
                 } else {
-                    self.warn(format!("the package build has no product named {name}"));
+                    // A binary target's code is the artifact's archive, which
+                    // the graph's slice scan feeds to the link: the product
+                    // is the artifact, and no file beside the build names it.
+                    let artifact = self.package_builds.get(&id).is_some_and(|done| {
+                        let mut catalogs = Vec::new();
+                        find_xcframeworks(&done.scratch.join("artifacts"), name, &mut catalogs);
+                        !catalogs.is_empty()
+                    });
+                    if !artifact {
+                        self.warn(format!("the package build has no product named {name}"));
+                    }
                 }
             }
             // The toolchain's linker writes no export trie for the dylibs it
@@ -1440,99 +1557,6 @@ impl<'a> Context<'a> {
                     &done.scratch.join("out/Intermediates.noindex"),
                     &mut flags.objects,
                 );
-            }
-        }
-        // Xcode compiles every target with the workspace's whole package
-        // graph visible: one app's networking file imports OpenSSL, and the
-        // extension targets that compile it declare only the other packages.
-        // Build every product any target declares, hand this compile the
-        // graph's module paths, and link the graph's objects, the way a macOS
-        // build answers the import.
-        let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for target in self.root.targets() {
-            for product in target.product_dependencies() {
-                if let Some(package) = product.package() {
-                    graph
-                        .entry(package.id().to_owned())
-                        .or_default()
-                        .insert(product.product_name().to_owned());
-                }
-            }
-        }
-        // The unowned products join the graph under the package whose identity
-        // their name begins with, spelled the way the manifest spells them:
-        // `swift build --product` answers only the real name. The pairs keep
-        // the import's spelling, which the module below is aliased to.
-        let mut aliased: Vec<(String, String, String)> = Vec::new();
-        for name in &unowned {
-            // The package a frameworks entry means when it carries no
-            // `package` field. One app's LibCoreFfi is a product of the
-            // libcore package family, whose identity the name begins
-            // with, yet the manifest of that checkout declares no such
-            // product - the product lives in the manifest of the package
-            // Xcode resolves the name in. The manifests answer the name:
-            // the packages whose identity it begins with are asked first,
-            // the way Xcode reads an unowned name, then every reference.
-            let lower = name.to_lowercase();
-            let mut ids: Vec<String> = Vec::new();
-            for package in self.root.package_references() {
-                let id = package.id().to_owned();
-                let fits = package
-                    .identity()
-                    .is_some_and(|identity| lower.starts_with(&identity.to_lowercase()));
-                if fits {
-                    ids.insert(0, id);
-                } else {
-                    ids.push(id);
-                }
-            }
-            let mut owner = None;
-            for id in &ids {
-                if let Some(real) = self
-                    .manifest_products(id)
-                    .into_iter()
-                    .find(|product| product.eq_ignore_ascii_case(name))
-                {
-                    owner = Some((id.clone(), real));
-                    break;
-                }
-            }
-            // A workspace's own packages own products no project reference
-            // declares: one app imports LibCoreFfi, a product of the
-            // BinaryDependencies package, and that package is a workspace
-            // member, not a package reference of the project. The members
-            // are asked the way the references are.
-            if owner.is_none() {
-                for root in self.workspace_packages.clone() {
-                    let Some(real) = self
-                        .describe_products(&root)
-                        .into_iter()
-                        .find(|product| product.eq_ignore_ascii_case(name))
-                    else {
-                        continue;
-                    };
-                    let id = format!(
-                        "workspace:{}",
-                        root.file_name().unwrap_or_default().to_string_lossy()
-                    );
-                    self.workspace_roots.insert(id.clone(), root);
-                    owner = Some((id, real));
-                    break;
-                }
-            }
-            let (package, real) = match owner {
-                Some(pair) => pair,
-                None => {
-                    self.warn(format!("product {name} names no package"));
-                    continue;
-                }
-            };
-            graph
-                .entry(package.clone())
-                .or_default()
-                .insert(real.clone());
-            if real != *name {
-                aliased.push((package, name.clone(), real));
             }
         }
         for (id, names) in &graph {
@@ -3062,6 +3086,10 @@ impl Job<'_> {
         ));
         if matches!(source.kind, FileType::ObjC | FileType::ObjCxx) && header.is_file() {
             tracing::debug!("clang: {cmd:?}");
+            // The module's whole-module object carries the runtime names Swift
+            // gives its classes; a class the header must declare borrows one.
+            let module = module_name(&self.settings.product_name());
+            let module_object = self.work.join(format!("{module}.o"));
             let mut text = String::new();
             for _ in 0..10 {
                 let output = cmd.output()?;
@@ -3069,7 +3097,7 @@ impl Job<'_> {
                     return Ok(object);
                 }
                 text = String::from_utf8_lossy(&output.stderr).into_owned();
-                let grew = declare_missing(&header, &text)?;
+                let grew = declare_missing(&header, &text, &module, &module_object)?;
                 let typed = repair_types(&header, &text)?;
                 if !(grew || typed) {
                     break;
@@ -3836,7 +3864,49 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
 /// the `@objc` method the Swift side carries answers it at runtime. The
 /// module-style twin, the copy an Objective-C source's
 /// `<Module/Module-Swift.h>` reads, grows the same way.
-fn declare_missing(header: &Path, text: &str) -> Result<bool> {
+/// The index of `needle` in `hay`, found by scanning for its first byte.
+fn find_slice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut at = 0;
+    while let Some(offset) = hay[at..].iter().position(|byte| *byte == needle[0]) {
+        at += offset;
+        if hay[at..at + needle.len()] == *needle {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The Objective-C runtime name Swift gives an internal `@objc` class: the
+/// module and the class, each with its length, behind `_TtC`. The name
+/// answers only when the module's Swift object really names it - a class
+/// from a plain Objective-C library keeps its raw one. The check reads the
+/// module's object once per class; the process remembers the answer.
+fn swift_runtime_name(module: &str, class: &str, module_object: &Path) -> Option<String> {
+    static FOUND: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    > = std::sync::OnceLock::new();
+    let mangled = format!("_TtC{}{}{}{}", module.len(), module, class.len(), class);
+    let key = (module_object.to_path_buf(), mangled.clone());
+    let found = FOUND.get_or_init(Default::default);
+    if found.lock().unwrap().contains(&key) {
+        return Some(mangled);
+    }
+    let Ok(bytes) = std::fs::read(module_object) else {
+        return None;
+    };
+    if find_slice(&bytes, mangled.as_bytes()).is_some() {
+        found.lock().unwrap().insert(key);
+        Some(mangled)
+    } else {
+        None
+    }
+}
+
+fn declare_missing(header: &Path, text: &str, module: &str, module_object: &Path) -> Result<bool> {
     const MARK: &str = "no visible @interface for '";
     const SEL: &str = " declares the selector '";
     // The appended declarations carry no nullability of their own, and an
@@ -3941,8 +4011,18 @@ fn declare_missing(header: &Path, text: &str) -> Result<bool> {
             continue;
         }
         seen.push(marker.clone());
+        // An internal `@objc` class reaches the runtime under a mangled name
+        // - the module and the class, each with its length - and the real
+        // header carries it in `SWIFT_CLASS`, so clang's class reference
+        // reads the mangled symbol and finds Swift's class. A declared
+        // interface without the name points clang at a raw symbol no object
+        // defines: SSK's link landed on `OBJC_CLASS_$_ProtoUtils`, where its
+        // Swift object carries `OBJC_CLASS_$__TtC10ServiceKit10ProtoUtils`.
+        let attribute = swift_runtime_name(module, class, module_object)
+            .map(|name| format!(" __attribute__((swift_name(\"{name}\")))"))
+            .unwrap_or_default();
         additions.push_str(&format!(
-            "\n// {marker}\n@interface {class} : NSObject\n@end\n"
+            "\n// {marker}\n@interface {class}{attribute} : NSObject\n@end\n"
         ));
     }
     // The same members read as properties. The header omits them as it omits
