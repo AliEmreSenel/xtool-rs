@@ -723,18 +723,6 @@ impl<'a> Context<'a> {
         let work = request.out_dir.join("Intermediates");
         std::fs::create_dir_all(&products)?;
         std::fs::create_dir_all(&work)?;
-        // Xcode names the configuration's products directory
-        // `$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)` — "Release-iphoneos" —
-        // and CocoaPods' paths are written against that name. The build lays
-        // the directory out lowercased; the alias answers the spelling.
-        let spelled = format!("{}-iphoneos", configuration.unwrap_or("Release"));
-        if spelled != name {
-            let alias = request.out_dir.join(&spelled);
-            if std::fs::symlink_metadata(&alias).is_err() {
-                std::os::unix::fs::symlink(&products, &alias)?;
-            }
-        }
-
         let developer = request.sdk.bundle.join("Developer");
         let settings = request.target.settings_with(
             configuration,
@@ -742,6 +730,24 @@ impl<'a> Context<'a> {
             Some(&products),
             Some(&developer),
         )?;
+        // Xcode names the configuration's products directory
+        // `$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)` — "Release-iphoneos" —
+        // and CocoaPods' paths are written against that name. The build lays
+        // the directory out under the requested configuration, lowercased; an
+        // alias answers each spelling: the request's own, and the one the
+        // target resolves to. One large app has no configuration named `Release`,
+        // so a build asking for it runs `App Store Release`, and its pods
+        // write their products under a directory of that name.
+        for spelling in [configuration.unwrap_or("Release"), settings.configuration()] {
+            let alias = format!("{}-iphoneos", spelling);
+            if alias == name {
+                continue;
+            }
+            let alias = request.out_dir.join(&alias);
+            if std::fs::symlink_metadata(&alias).is_err() {
+                std::os::unix::fs::symlink(&products, &alias)?;
+            }
+        }
         let arch = settings
             .archs()
             .first()
