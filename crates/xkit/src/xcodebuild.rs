@@ -2886,6 +2886,12 @@ impl Job<'_> {
                 cmd.arg("-fcxx-modules");
             }
         }
+        // A package's module imported by a source builds here, in clang's
+        // implicit module build, with this line's flags; SwiftPM compiles a
+        // package's C-family targets with -Wno-incomplete-umbrella, whose
+        // diagnostic clang makes an error by default, and one pod's
+        // umbrella omits headers of its own.
+        cmd.arg("-Wno-incomplete-umbrella");
         for define in self.settings.c_defines() {
             cmd.arg("-D").arg(define);
         }
@@ -3016,6 +3022,12 @@ impl Job<'_> {
         if let Some(header) = self.settings.prefix_header() {
             clang_flag(&mut cmd, "-include", &header);
         }
+        // A package's C modules answer this compile's imports by building in
+        // the importer, which reads this line's flags - so they must carry
+        // SwiftPM's own: SwiftPM compiles a package's C-family targets with
+        // -Wno-incomplete-umbrella, whose diagnostic clang makes an error by
+        // default, and one pod's umbrella omits headers of its own.
+        cmd.arg("-Xcc").arg("-Wno-incomplete-umbrella");
         // A framework that defines a module compiles its Swift sources
         // against that module, the way Xcode compiles a pod framework: the
         // umbrella its module map declares - the `<Module>.h` its Headers
