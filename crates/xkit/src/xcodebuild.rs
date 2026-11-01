@@ -2932,17 +2932,18 @@ impl Job<'_> {
     /// map around - and Xcode hands that module to swiftc as the target's
     /// underlying module.
     fn underlying_module(&self) -> bool {
-        self.kind == TargetKind::Framework && self.settings.flag("DEFINES_MODULE", false) && {
-            let module = module_name(&self.settings.product_name());
-            self.target
+        let umbrella = format!("{}.h", module_name(&self.settings.product_name()));
+        self.kind == TargetKind::Framework
+            && self.settings.flag("DEFINES_MODULE", false)
+            && self
+                .target
                 .public_headers(self.settings)
                 .iter()
                 .any(|header| {
                     header
                         .file_name()
-                        .is_some_and(|name| name == module.as_str())
+                        .is_some_and(|name| name == umbrella.as_str())
                 })
-        }
     }
 
     /// swiftc's flags for this target, up to the point the inputs are added.
