@@ -3052,7 +3052,9 @@ impl Job<'_> {
                     return Ok(object);
                 }
                 text = String::from_utf8_lossy(&output.stderr).into_owned();
-                if !declare_missing(&header, &text)? {
+                let grew = declare_missing(&header, &text)?;
+                let typed = repair_types(&header, &text)?;
+                if !(grew || typed) {
                     break;
                 }
             }
@@ -3820,6 +3822,13 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
 fn declare_missing(header: &Path, text: &str) -> Result<bool> {
     const MARK: &str = "no visible @interface for '";
     const SEL: &str = " declares the selector '";
+    // The appended declarations carry no nullability of their own, and an
+    // `id` property with `assign` is not an object type. Both are warnings
+    // the build has no use for; a real diagnostic must stay readable.
+    const GUARD: &str = "#pragma clang diagnostic push\n\
+                         #pragma clang diagnostic ignored \"-Wnullability-completeness\"\n\
+                         #pragma clang diagnostic ignored \"-Wproperty-attribute-mismatch\"\n";
+    const UNLOCK: &str = "#pragma clang diagnostic pop\n";
     let existing = std::fs::read_to_string(header)?;
     let mut additions = String::new();
     let mut seen: Vec<String> = Vec::new();
@@ -3869,20 +3878,48 @@ fn declare_missing(header: &Path, text: &str) -> Result<bool> {
             "\n@interface {class} ({marker})\n- {words};\n+ {words};\n@end\n"
         ));
     }
+    // The same members read as properties. The header omits them as it omits
+    // the methods, and the source assigns to and reads from them; clang names
+    // the class and the property it cannot see. `assign` keeps a scalar's
+    // value, which is what a repaired declaration will name.
+    const PROPERTY: &str = "error: property '";
+    const ON: &str = "not found on object of type '";
+    let mut rest = text;
+    while let Some(start) = rest.find(PROPERTY) {
+        rest = &rest[start + PROPERTY.len()..];
+        let Some(end) = rest.find('\'') else {
+            break;
+        };
+        let property = &rest[..end];
+        rest = &rest[end..];
+        let Some(at) = rest.find(ON) else {
+            break;
+        };
+        rest = &rest[at + ON.len()..];
+        let Some(end) = rest.find('\'') else {
+            break;
+        };
+        let class = rest[..end].trim_end_matches(" *");
+        let marker = format!(
+            "XTOOL_SWIFT_COMPAT_{class}__prop_{}",
+            property.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        );
+        if existing.contains(&marker) || seen.contains(&marker) {
+            continue;
+        }
+        seen.push(marker.clone());
+        additions.push_str(&format!(
+            "\n@interface {class} ({marker})\n@property (nonatomic, assign) id {property};\n@end\n"
+        ));
+    }
     if additions.is_empty() {
         return Ok(false);
     }
-    let name = header
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let module = name.strip_suffix("-Swift.h").unwrap_or(&name).to_owned();
-    let twin = header
-        .parent()
-        .and_then(|dir| dir.parent())
-        .map(|work| work.join("ProjectHeaders").join(&module).join(&name));
-    for path in [Some(header.to_path_buf()), twin].into_iter().flatten() {
+    let additions = format!("{GUARD}{additions}{UNLOCK}");
+    for path in [Some(header.to_path_buf()), twin_of(header)]
+        .into_iter()
+        .flatten()
+    {
         if !path.is_file() {
             continue;
         }
@@ -3891,6 +3928,228 @@ fn declare_missing(header: &Path, text: &str) -> Result<bool> {
         file.write_all(additions.as_bytes())?;
     }
     Ok(true)
+}
+
+/// The module-style twin of a generated header: the copy an Objective-C
+/// source's `<Module/Module-Swift.h>` reads. Both carry the same lines, so a
+/// diagnostic's line number answers both.
+fn twin_of(header: &Path) -> Option<PathBuf> {
+    let name = header.file_name()?.to_string_lossy().into_owned();
+    let module = name.strip_suffix("-Swift.h").unwrap_or(&name);
+    Some(
+        header
+            .parent()?
+            .parent()?
+            .join("ProjectHeaders")
+            .join(module)
+            .join(&name),
+    )
+}
+
+/// An appended declaration spells its arguments `id`, the shape that answers
+/// a call of pointers. A call of a scalar (an `@objc` enum, a `BOOL`, a count)
+/// is no pointer under ARC, and clang names both sides of the mismatch: the
+/// parameter and the declaration's line, and the type the call sends. The
+/// declaration adopts that type; it is the type the Swift side carries, and
+/// the message send at runtime passes exactly it.
+fn repair_types(header: &Path, text: &str) -> Result<bool> {
+    let twin = twin_of(header);
+    let mut lines: Vec<String> = std::fs::read_to_string(header)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut sent: Option<String> = None;
+    let mut calls: Vec<(String, usize, String)> = Vec::new();
+    let mut changed = false;
+    for line in text.lines() {
+        let Some((path, at, msg)) = diagnostic(line) else {
+            continue;
+        };
+        if let Some(rest) = msg.strip_prefix("passing argument to parameter '") {
+            let param = rest.split('\'').next().unwrap_or_default();
+            let Some(ty) = sent.take() else { continue };
+            if twin.as_deref() != Some(Path::new(&path)) {
+                continue;
+            }
+            if lines
+                .get_mut(at - 1)
+                .is_some_and(|line| retype(line, param, &ty))
+            {
+                changed = true;
+            }
+            continue;
+        }
+        if let Some(ty) = sent_type(&msg) {
+            sent = Some(ty);
+            continue;
+        }
+        if let Some(ty) = returned_type(&msg) {
+            calls.push((path, at, ty));
+        }
+    }
+    for (path, at, ty) in calls {
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(line) = source.lines().nth(at - 1) else {
+            continue;
+        };
+        if retarget(&mut lines, line, &ty) {
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let body = format!("{}\n", lines.join("\n"));
+    std::fs::write(header, &body)?;
+    if let Some(twin) = twin {
+        if twin.is_file() {
+            std::fs::write(&twin, &body)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Location and message of a clang diagnostic line, `path:line:col: kind: message`.
+fn diagnostic(line: &str) -> Option<(String, usize, String)> {
+    let (loc, msg) = line
+        .split_once(": error: ")
+        .or_else(|| line.split_once(": note: "))?;
+    let mut parts = loc.rsplitn(3, ':');
+    parts.next()?;
+    let at = parts.next()?.parse().ok()?;
+    Some((parts.next()?.to_owned(), at, msg.to_owned()))
+}
+
+/// The type a call sends to a parameter the declaration spells `id`.
+fn sent_type(msg: &str) -> Option<String> {
+    let tail = ["sending '", "conversion of '", "rvalue of type '"]
+        .into_iter()
+        .find_map(|marker| msg.find(marker).map(|at| &msg[at + marker.len()..]))?;
+    let ty = tail.split('\'').next()?.trim().to_owned();
+    (ty != "id"
+        && (msg.contains("parameter of type 'id'")
+            || msg.contains("to 'id' is disallowed with ARC")))
+    .then_some(ty)
+}
+
+/// The type a call's result is used as, where the declaration returns `id`.
+fn returned_type(msg: &str) -> Option<String> {
+    let tail = [
+        "conversion initializing '",
+        "conversion assigning to '",
+        "conversion passing 'id' to parameter of type '",
+        "to non-scalar type '",
+        "assigning to 'id' from incompatible type '",
+    ]
+    .into_iter()
+    .find_map(|marker| msg.find(marker).map(|at| &msg[at + marker.len()..]))?;
+    let ty = tail.split('\'').next()?.trim().to_owned();
+    (ty != "id").then_some(ty)
+}
+
+/// One appended declaration adopts a real type for one argument: clang named
+/// the parameter, and the type is what the call sends. The setter of an
+/// appended property names its parameter with the property.
+fn retype(line: &mut String, param: &str, ty: &str) -> bool {
+    if let Some(at) = line.find(&format!("(id){param}")) {
+        *line = format!("{}({}){}", &line[..at], ty, &line[at + 4..]);
+        return true;
+    }
+    if let Some(at) = line.find(&format!(" id {param};")) {
+        *line = format!("{}{}{}", &line[..at + 1], ty, &line[at + 3..]);
+        return true;
+    }
+    false
+}
+
+/// The declaration whose result the call line uses: an appended declaration
+/// returns `id`, and the line's selector names one. The best match - the most
+/// keywords it spells - adopts the type the call uses.
+fn retarget(lines: &mut [String], call: &str, ty: &str) -> bool {
+    let mut best: Option<(usize, usize)> = None;
+    let mut appended = false;
+    for (index, line) in lines.iter().enumerate() {
+        if line.starts_with("@interface") {
+            appended = line.contains("XTOOL_SWIFT_COMPAT_");
+        } else if line.starts_with("@end") {
+            appended = false;
+        } else if !appended {
+            continue;
+        } else {
+            let score = match line
+                .strip_prefix("- (id)")
+                .or_else(|| line.strip_prefix("+ (id)"))
+            {
+                Some(decl) => {
+                    let keywords = keywords(decl);
+                    if keywords.is_empty() {
+                        let name = decl.trim_end_matches(';').trim();
+                        (call.contains(&format!(".{name}")) || call.contains(&format!("{name}]")))
+                            .then_some(1)
+                    } else {
+                        keywords
+                            .iter()
+                            .all(|keyword| call.contains(&format!("{keyword}:")))
+                            .then_some(keywords.len())
+                    }
+                }
+                None => property_name(line).and_then(|name| {
+                    (call.contains(&format!(".{name}")) || call.contains(&format!("{name}]")))
+                        .then_some(1)
+                }),
+            };
+            if score.is_some_and(|score| best.is_none_or(|(best, _)| score > best)) {
+                best = score.map(|score| (score, index));
+            }
+        }
+    }
+    let Some((_, index)) = best else {
+        return false;
+    };
+    let line = &mut lines[index];
+    if let Some(at) = line.find("(id)") {
+        *line = format!("{}({}){}", &line[..at], ty, &line[at + 4..]);
+    } else if let Some(at) = line.find(" id ") {
+        *line = format!("{}{}{}", &line[..at + 1], ty, &line[at + 3..]);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// The selector keywords a declaration spells: `initWithThread:(id)a errorType:(id)b`
+/// names `initWithThread` and `errorType`.
+fn keywords(decl: &str) -> Vec<String> {
+    let chars: Vec<char> = decl.chars().collect();
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let start = index;
+        while index < chars.len() && (chars[index].is_ascii_alphanumeric() || chars[index] == '_') {
+            index += 1;
+        }
+        if start == index {
+            index += 1;
+            continue;
+        }
+        let mut after = index;
+        while chars.get(after) == Some(&' ') {
+            after += 1;
+        }
+        if chars.get(after) == Some(&':') {
+            words.push(chars[start..index].iter().collect());
+            index = after + 1;
+        }
+    }
+    words
+}
+
+/// The property an appended declaration declares: `@property (nonatomic, assign) id name;`.
+fn property_name(line: &str) -> Option<&str> {
+    line.strip_prefix("@property (nonatomic, assign) id ")?
+        .strip_suffix(';')
 }
 
 /// A project links files its own build steps produce. A dependency built by
