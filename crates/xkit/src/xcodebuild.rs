@@ -3034,6 +3034,33 @@ impl Job<'_> {
             cmd.arg(flag);
         }
         tracing::debug!("compiling {}", source.path.display());
+        // The generated header of a mixed-language target declares its public
+        // `@objc` members; Xcode's toolchain also declared internal ones, and
+        // a framework's Objective-C sources call those. When clang reports a
+        // call with no visible declaration, the header grows it - the way
+        // Xcode's header carried it - and the source compiles again.
+        let header = self.work.join("DerivedSources").join(format!(
+            "{}-Swift.h",
+            module_name(&self.settings.product_name())
+        ));
+        if matches!(source.kind, FileType::ObjC | FileType::ObjCxx) && header.is_file() {
+            tracing::debug!("clang: {cmd:?}");
+            let mut text = String::new();
+            for _ in 0..10 {
+                let output = cmd.output()?;
+                if output.status.success() {
+                    return Ok(object);
+                }
+                text = String::from_utf8_lossy(&output.stderr).into_owned();
+                if !declare_missing(&header, &text)? {
+                    break;
+                }
+            }
+            for line in text.lines() {
+                tracing::error!("clang: {line}");
+            }
+            return Err(Error::msg("clang failed".to_owned()));
+        }
         run(&mut cmd, "clang")?;
         Ok(object)
     }
@@ -3780,6 +3807,73 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
         return Err(Error::msg(format!("{what} failed: {status}")));
     }
     Ok(())
+}
+
+/// Append to a framework's generated header the declarations its Objective-C
+/// sources call: clang names the class and the selector it cannot see, and
+/// Xcode's toolchain had declared them - its header carried a framework's
+/// internal `@objc` members, and this toolchain's carries only public ones.
+/// A legacy selector (`- (void)sel:;`) answers a call of any arguments, and
+/// the `@objc` method the Swift side carries answers it at runtime. The
+/// module-style twin, the copy an Objective-C source's
+/// `<Module/Module-Swift.h>` reads, grows the same way.
+fn declare_missing(header: &Path, text: &str) -> Result<bool> {
+    const MARK: &str = "no visible @interface for '";
+    const SEL: &str = " declares the selector '";
+    let existing = std::fs::read_to_string(header)?;
+    let mut additions = String::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(MARK) {
+        rest = &rest[start + MARK.len()..];
+        let Some(class_end) = rest.find('\'') else {
+            break;
+        };
+        let class = &rest[..class_end];
+        rest = &rest[class_end + 1..];
+        let Some(sel_start) = rest.find(SEL) else {
+            break;
+        };
+        rest = &rest[sel_start + SEL.len()..];
+        let Some(sel_end) = rest.find('\'') else {
+            break;
+        };
+        let selector = &rest[..sel_end];
+        let marker = format!(
+            "XTOOL_SWIFT_COMPAT_{}__{}",
+            class,
+            selector.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        );
+        if existing.contains(&marker) || seen.contains(&marker) {
+            continue;
+        }
+        seen.push(marker.clone());
+        additions.push_str(&format!(
+            "\n@interface {class} ({marker})\n- (void){selector}:;\n+ (void){selector}:;\n@end\n"
+        ));
+    }
+    if additions.is_empty() {
+        return Ok(false);
+    }
+    let name = header
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let module = name.strip_suffix("-Swift.h").unwrap_or(&name).to_owned();
+    let twin = header
+        .parent()
+        .and_then(|dir| dir.parent())
+        .map(|work| work.join("ProjectHeaders").join(&module).join(&name));
+    for path in [Some(header.to_path_buf()), twin].into_iter().flatten() {
+        if !path.is_file() {
+            continue;
+        }
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        file.write_all(additions.as_bytes())?;
+    }
+    Ok(true)
 }
 
 /// A project links files its own build steps produce. A dependency built by
