@@ -975,7 +975,12 @@ impl<'a> Context<'a> {
     /// see - one app's `math.h` is a file of assembly macros - and a `-I` directory
     /// that shadows one breaks the SDK's own headers and the modules built
     /// from them.
-    fn expose_headers(&self, project: &Project, work: &Path) -> Result<()> {
+    fn expose_headers(
+        &self,
+        project: &Project,
+        work: &Path,
+        configuration: Option<&str>,
+    ) -> Result<()> {
         let dir = work.join("ProjectHeaders");
         std::fs::create_dir_all(&dir)?;
         let system = self.sdk.sdk.join("usr/include");
@@ -997,6 +1002,39 @@ impl<'a> Context<'a> {
                     header.display()
                 ))
             })?;
+        }
+        // Xcode's headermap answers a framework's own module-style include —
+        // ServiceKit's prefix header writes `#import
+        // <ServiceKit/Asserts.h>` — from the project's source
+        // header. The products directory's framework copy carries the same
+        // bytes under a path `#import` cannot merge with the source's, so a
+        // source that includes its own header twice, once by each path,
+        // defines its `NS_INLINE` functions twice and fails the compile.
+        // Leave `<Name/Header.h>` pointing at the source, as the map does.
+        for target in project.targets() {
+            if target.kind() != TargetKind::Framework {
+                continue;
+            }
+            let Ok(settings) = target.settings_with(
+                configuration,
+                Some(self.sdk.sdk.as_path()),
+                Some(self.products.as_path()),
+                Some(self.developer.as_path()),
+            ) else {
+                continue;
+            };
+            let module = dir.join(module_name(&settings.product_name()));
+            for header in target.public_headers(&settings) {
+                let Some(name) = header.file_name() else {
+                    continue;
+                };
+                std::fs::create_dir_all(&module)?;
+                let link = module.join(name);
+                if std::fs::symlink_metadata(&link).is_ok() {
+                    continue;
+                }
+                std::os::unix::fs::symlink(&header, &link)?;
+            }
         }
         Ok(())
     }
@@ -1147,7 +1185,7 @@ impl<'a> Context<'a> {
         // A source includes a header of its own project by its name alone, and
         // the dependencies build with the same answers in reach, so the names
         // are linked before anything compiles.
-        self.expose_headers(target.project(), &work)?;
+        self.expose_headers(target.project(), &work, configuration)?;
         for dependency in target.dependencies() {
             self.build_dependency(target, &dependency, configuration, &work)?;
         }
@@ -1211,7 +1249,7 @@ impl<'a> Context<'a> {
                 // A target of a nested project reads that project's headers by
                 // name: libarchive's sources include `config.h`, and the app
                 // target compiles them as its own.
-                self.expose_headers(&sub, work)?;
+                self.expose_headers(&sub, work, configuration)?;
                 match sub.target(target) {
                     Some(sub_target) => {
                         self.build_target(&sub_target, configuration)?;
