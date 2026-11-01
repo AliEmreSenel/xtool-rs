@@ -2170,7 +2170,17 @@ impl<'a> Context<'a> {
         let install_name =
             (package == PackageType::Framework).then(|| format!("@rpath/{file_name}/{executable}"));
         let job = self.job(target, settings, work);
-        if swift.is_empty() {
+        // A target whose `MACH_O_TYPE` is `staticlib` answers its bundle's
+        // binary with an archive, not a dylib: CocoaPods' umbrella
+        // frameworks spell it so, and Xcode runs the librarian over their
+        // objects, not the dynamic linker - which is how a target whose only
+        // source is a dummy, and so has no entry point at all, links clean.
+        let archive = settings
+            .get("MACH_O_TYPE")
+            .is_some_and(|kind| kind == "staticlib");
+        if archive {
+            job.archive(&objects, &binary)?;
+        } else if swift.is_empty() {
             job.link_c(&objects, &links, &binary, install_name.as_deref())?;
         } else {
             job.link_swift(&objects, &links, &binary, install_name.as_deref())?;
