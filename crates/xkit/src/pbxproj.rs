@@ -1313,6 +1313,52 @@ pub struct Settings {
     configuration: String,
 }
 
+/// The upcoming-feature settings Xcode shows, each with the name the
+/// compiler gives the feature. Xcode hands a checked setting to swiftc as
+/// `-enable-upcoming-feature`, and the setting's own key is not the
+/// compiler's name: `DISABLE_OUTWARD_ACTOR_ISOLATION` names
+/// `DisableOutwardActorInference`, `IMPORT_OBJC_FORWARD_DECLS` names
+/// `ImportObjcForwardDeclarations`. A key Xcode has no checkbox for is
+/// ignored, the way xcodebuild ignores it.
+const UPCOMING_FEATURES: &[(&str, &str)] = &[
+    (
+        "SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE",
+        "ConciseMagicFile",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_DEPRECATE_APPLICATION_MAIN",
+        "DeprecateApplicationMain",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_DISABLE_OUTWARD_ACTOR_ISOLATION",
+        "DisableOutwardActorInference",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_FORWARD_TRAILING_CLOSURES",
+        "ForwardTrailingClosures",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_IMPLICIT_OPEN_EXISTENTIALS",
+        "ImplicitOpenExistentials",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_IMPORT_OBJC_FORWARD_DECLS",
+        "ImportObjcForwardDeclarations",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_INFER_SENDABLE_FROM_CAPTURES",
+        "InferSendableFromCaptures",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_INTERNAL_IMPORTS_BY_DEFAULT",
+        "InternalImportsByDefault",
+    ),
+    (
+        "SWIFT_UPCOMING_FEATURE_ISOLATED_DEFAULT_VALUES",
+        "IsolatedDefaultValues",
+    ),
+];
+
 impl Settings {
     pub fn configuration(&self) -> &str {
         &self.configuration
@@ -1525,6 +1571,19 @@ impl Settings {
     pub fn swift_version(&self) -> String {
         self.get("SWIFT_VERSION")
             .unwrap_or_else(|| "5.0".to_owned())
+    }
+
+    /// The features a checked `SWIFT_UPCOMING_FEATURE_*` setting names, under
+    /// the name the compiler gives them. One app turns all of them on at the
+    /// project level while migrating to Swift 6, and the module-wide import
+    /// rule of `InternalImportsByDefault` decides whether a module that
+    /// writes both `private import M` and a plain `import M` compiles.
+    pub fn upcoming_features(&self) -> Vec<&'static str> {
+        UPCOMING_FEATURES
+            .iter()
+            .filter(|(key, _)| self.flag(key, false))
+            .map(|(_, feature)| *feature)
+            .collect()
     }
 
     /// The `INFOPLIST_FILE` the bundle's Info.plist comes from.
@@ -3012,6 +3071,30 @@ mod tests {
             built_products: None,
             configuration: "Debug".to_owned(),
         }
+    }
+
+    #[test]
+    fn upcoming_features_are_named_the_way_the_compiler_names_them() {
+        let map = dict_of(|d| {
+            d.insert(
+                "SWIFT_UPCOMING_FEATURE_INTERNAL_IMPORTS_BY_DEFAULT".to_owned(),
+                Value::from("YES"),
+            );
+            d.insert(
+                "SWIFT_UPCOMING_FEATURE_ISOLATED_DEFAULT_VALUES".to_owned(),
+                Value::from("NO"),
+            );
+            d.insert(
+                "SWIFT_UPCOMING_FEATURE_IMPORT_OBJC_FORWARD_DECLS".to_owned(),
+                Value::from("YES"),
+            );
+        });
+        // Checked keys reach the compiler in its own spelling, in table
+        // order; `NO` stays out.
+        assert_eq!(
+            settings(map).upcoming_features(),
+            ["ImportObjcForwardDeclarations", "InternalImportsByDefault"]
+        );
     }
 
     #[test]

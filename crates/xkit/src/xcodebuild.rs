@@ -3387,6 +3387,15 @@ impl Job<'_> {
         }
         let version = self.settings.swift_version();
         cmd.arg("-swift-version").arg(language_version(&version));
+        // The upcoming features a project checked reach the compiler under
+        // the names it gives them. One app turns them all on at the project
+        // level, and without `InternalImportsByDefault` the 6.4 compiler
+        // answers a module that writes `private import M` beside a plain
+        // `import M` with "ambiguous implicit access level" - a diagnostic
+        // the project's pinned compiler never raised.
+        for feature in self.settings.upcoming_features() {
+            cmd.arg("-enable-upcoming-feature").arg(feature);
+        }
         cmd.arg("-module-name")
             .arg(module_name(&self.settings.product_name()));
         if debug {
