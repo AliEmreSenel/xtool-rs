@@ -239,6 +239,55 @@ fn module_map_name(map: &Path) -> Option<String> {
     None
 }
 
+/// The directories a module map's umbrella hangs its headers in. Sources
+/// include a C target's umbrella as `Name/Header.h` - one pod's includes
+/// `<KitCore/KitCore.h>` - and an angle include answers only from
+/// a search path, so the directory the module name hangs in joins the
+/// importer's: the header search path Xcode's SwiftPM integration hands a
+/// package target's dependents. An umbrella header sits in the module's own
+/// directory, one below that; an umbrella directory hangs its name in (or
+/// holds the headers itself) and is the search path.
+fn public_header_dirs(map: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(map) else {
+        return Vec::new();
+    };
+    let base = map.parent().unwrap_or(Path::new("."));
+    let mut dirs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("umbrella header")
+            .or_else(|| trimmed.strip_prefix("umbrella"))
+        else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        let path = Path::new(&rest[..end]).to_path_buf();
+        let path = if path.is_absolute() {
+            path
+        } else {
+            base.join(path)
+        };
+        let dir = if path.is_dir() {
+            path
+        } else {
+            match path.parent().and_then(|p| p.parent()) {
+                Some(dir) if dir.is_dir() => dir.to_path_buf(),
+                _ => continue,
+            }
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 /// The directory a scratch build's products for one configuration live in.
 /// The swift-build backend writes them under `out/Products`, named by the
 /// configuration, platform and architecture (`Release-iphoneos-arm64`), and
@@ -1027,7 +1076,17 @@ impl<'a> Context<'a> {
                 flags.includes.push(includes);
             }
             if let Some(done) = self.package_builds.get(&id) {
-                flags.module_maps.extend(module_maps(&done.scratch));
+                let generated = module_maps(&done.scratch);
+                // Sources include a C target's umbrella as `Name/Header.h` -
+                // one pod's `Kit.h` includes `<KitCore/KitCore.h>` -
+                // and an angle include answers only from a search path: every
+                // module map's umbrella directory joins the importer's, the
+                // way Xcode's SwiftPM integration hands a package's public
+                // headers to the targets that read it.
+                for map in generated.iter().chain(done.maps.iter()) {
+                    flags.includes.extend(public_header_dirs(map));
+                }
+                flags.module_maps.extend(generated);
                 // A package's sources carry their own module maps: the Store
                 // target's module answers `import Store` through the map
                 // beside its headers, the way SwiftPM hands that target's
@@ -2959,6 +3018,32 @@ mod tests {
         assert_eq!(c_optimization(Some("fast")).as_deref(), Some("-Ofast"));
         assert_eq!(c_optimization(Some("")), None);
         assert_eq!(c_optimization(None), None);
+    }
+
+    #[test]
+    fn umbrellas_name_the_header_search_path() {
+        let root = tempfile::tempdir().unwrap();
+        let header = root.path().join("Public/FirebaseCore/FirebaseCore.h");
+        std::fs::create_dir_all(header.parent().unwrap()).unwrap();
+        std::fs::write(&header, "#import <FirebaseCore/FIRApp.h>\n").unwrap();
+        let flat = root.path().join("include");
+        std::fs::create_dir_all(&flat).unwrap();
+        let map = root.path().join("FirebaseCore.modulemap");
+        std::fs::write(
+            &map,
+            format!(
+                "module FirebaseCore {{\numbrella header \"{}\"\numbrella \"{}\"\n}}\n",
+                header.display(),
+                flat.display()
+            ),
+        )
+        .unwrap();
+        // The umbrella header's grandparent answers `KitCore/KitCore.h`;
+        // an umbrella directory is the search path its module name hangs in.
+        assert_eq!(
+            public_header_dirs(&map),
+            vec![root.path().join("Public"), flat]
+        );
     }
 
     #[test]
