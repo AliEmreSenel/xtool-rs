@@ -651,7 +651,14 @@ fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
             continue;
         };
         if device && has_arch {
-            let framework = path.join(library);
+            // The library sits at the catalog's root, the way a framework
+            // catalog's Info.plist spells it, or - as a bare archive's does,
+            // with LibraryPath naming the file alone - inside the slice's own
+            // directory, named by LibraryIdentifier.
+            let framework = [path.join(library), path.join(identifier).join(library)]
+                .into_iter()
+                .find(|candidate| candidate.exists())
+                .unwrap_or_else(|| path.join(library));
             let name = framework
                 .file_stem()
                 .unwrap_or_default()
@@ -1589,10 +1596,20 @@ impl<'a> Context<'a> {
                 find_xcframeworks(&scratch.join("artifacts"), name, &mut found);
                 for catalog in found {
                     match xcframework_slice(&catalog, &self.arch) {
-                        Ok((slice, _)) => {
-                            let framework = slice.join(format!("{name}.framework"));
+                        Ok((slice, stem)) => {
+                            let framework = slice.join(format!("{stem}.framework"));
                             if framework.is_dir() {
                                 self.alias_framework(&framework);
+                            } else {
+                                // The slice can be a bare archive: libcore's
+                                // LibCoreFfi ships `ios-arm64/libcore_ffi.a`
+                                // and no bundle, and Xcode links it through
+                                // the target's library search paths. The link
+                                // here reads it by path.
+                                let archive = slice.join(format!("{stem}.a"));
+                                if archive.is_file() {
+                                    flags.archives.push(archive);
+                                }
                             }
                             flags.framework_dirs.push(slice);
                         }
