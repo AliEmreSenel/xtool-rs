@@ -3720,8 +3720,16 @@ impl Job<'_> {
         for feature in self.settings.upcoming_features() {
             cmd.arg("-enable-upcoming-feature").arg(feature);
         }
-        cmd.arg("-module-name")
-            .arg(module_name(&self.settings.product_name()));
+        // A target names its Swift module with PRODUCT_MODULE_NAME when it
+        // declares one: CocoaPods builds the Futures pod as the module
+        // `Promises` - the name its sources and its module map carry - and
+        // `-import-underlying-module` looks the underlying module up by the
+        // compile's module name, so the target's name would answer nothing.
+        let module = self
+            .settings
+            .get("PRODUCT_MODULE_NAME")
+            .unwrap_or_else(|| self.settings.product_name());
+        cmd.arg("-module-name").arg(module_name(&module));
         if debug {
             cmd.arg("-g");
         }
