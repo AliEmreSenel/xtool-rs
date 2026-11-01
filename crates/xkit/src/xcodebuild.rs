@@ -2229,6 +2229,10 @@ impl<'a> Context<'a> {
             ),
             ("TEMP_DIR".to_owned(), work_dir.clone()),
             ("TARGET_TEMP_DIR".to_owned(), work_dir.clone()),
+            (
+                "DERIVED_SOURCES_DIR".to_owned(),
+                format!("{work_dir}/DerivedSources"),
+            ),
             ("CONFIGURATION_TEMP_DIR".to_owned(), work_dir),
             (
                 "OBJROOT".to_owned(),
@@ -2786,12 +2790,13 @@ impl Job<'_> {
     }
 
     /// Compile every Swift source of a module as one object, and write the
-    /// Objective-C interface header under `Generated`, the directory
-    /// `header_dirs` answers a bare include with. Xcode orders a mixed target
-    /// the same way: the Swift compile runs first and its `<Module>-Swift.h`
-    /// answers the Objective-C sources that import it. A framework's compile
-    /// also writes the Swift module at `module`, the file the bundle's
-    /// `Modules` carries so a dependent's `import Name` reads it.
+    /// Objective-C interface header under `DerivedSources`, where Xcode's
+    /// `DERIVED_SOURCES_DIR` puts it and a script phase of a dependent pod
+    /// copies it from. Xcode orders a mixed target the same way: the Swift
+    /// compile runs first and its `<Module>-Swift.h` answers the Objective-C
+    /// sources that import it. A framework's compile also writes the Swift
+    /// module at `module`, the file the bundle's `Modules` carries so a
+    /// dependent's `import Name` reads it.
     fn compile_swift(&self, swift: &[PathBuf], object: &Path, module: Option<&Path>) -> Result<()> {
         let mut cmd = self.swift_base();
         cmd.arg("-c").arg("-wmo");
@@ -2815,7 +2820,7 @@ impl Job<'_> {
         if let Some(level) = self.settings.swift_optimization() {
             cmd.args(swift_optimization_flags(&level));
         }
-        let header = self.work.join("Generated").join(format!(
+        let header = self.work.join("DerivedSources").join(format!(
             "{}-Swift.h",
             module_name(&self.settings.product_name())
         ));
