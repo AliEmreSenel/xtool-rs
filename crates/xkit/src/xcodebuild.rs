@@ -4018,11 +4018,16 @@ fn declare_missing(header: &Path, text: &str, module: &str, module_object: &Path
         // interface without the name points clang at a raw symbol no object
         // defines: SSK's link landed on `OBJC_CLASS_$_ProtoUtils`, where its
         // Swift object carries `OBJC_CLASS_$__TtC10ServiceKit10ProtoUtils`.
+        // The name rides the line above the interface, as the header's own
+        // classes carry theirs: an attribute between the class name and its
+        // superclass is a syntax error, and `swift_name` names the class for
+        // Swift, not for the runtime. `objc_runtime_name` is the name clang
+        // reads when it emits the class reference.
         let attribute = swift_runtime_name(module, class, module_object)
-            .map(|name| format!(" __attribute__((swift_name(\"{name}\")))"))
+            .map(|name| format!("SWIFT_RUNTIME_NAME(\"{name}\")\n"))
             .unwrap_or_default();
         additions.push_str(&format!(
-            "\n// {marker}\n@interface {class}{attribute} : NSObject\n@end\n"
+            "\n// {marker}\n{attribute}@interface {class} : NSObject\n@end\n"
         ));
     }
     // The same members read as properties. The header omits them as it omits
