@@ -23,7 +23,7 @@ use crate::{Error, Result};
 
 /// Bumped whenever the builder's layout changes, so an installed SDK knows it
 /// has to be rebuilt.
-pub const SDK_EPOCH: u32 = 16;
+pub const SDK_EPOCH: u32 = 17;
 /// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
 pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
 /// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
@@ -330,6 +330,11 @@ pub struct SdkPaths {
     /// The platform's clang runtime, for a clang whose own resource directory
     /// carries no Darwin libraries.
     pub runtime: Option<PathBuf>,
+    /// The platform's macro plugins, as the plugin path and server pair
+    /// SwiftBuild's Swift jobs get: `#Preview`, `@State` and friends answer
+    /// from the bundle's macro server, which a driver's own toolchain does
+    /// not carry.
+    pub macro_plugins: Option<(PathBuf, PathBuf)>,
 }
 
 impl SdkPaths {
@@ -391,6 +396,18 @@ impl SdkPaths {
                 .map(|version| version.path().join("lib/darwin").join(name))
                 .find(|path| path.is_file())
         });
+        // The bundle's macro plugins, as the pair SwiftBuild gives its Swift
+        // jobs: the plugin directory and its server, both under the platform
+        // the SDK sits in.
+        let macro_plugins = sdk
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(|platform| {
+                let server = platform.join("Developer/usr/bin/swift-plugin-server");
+                let plugins = platform.join("Developer/usr/lib/swift/host/plugins");
+                (server.is_file() && plugins.is_dir()).then_some((plugins, server))
+            });
         Ok(SdkPaths {
             bundle: bundle.to_path_buf(),
             sdk,
@@ -401,6 +418,7 @@ impl SdkPaths {
             linker,
             librarian,
             runtime,
+            macro_plugins,
         })
     }
 }
@@ -1421,6 +1439,25 @@ impl Builder {
         for entry in std::fs::read_dir(swiftc.parent().unwrap_or(Path::new("")))?.flatten() {
             link_into(&entry.path(), &bin.join(entry.file_name()))?;
         }
+
+        // SwiftBuild's Swift jobs name the toolchain's plugin paths under the
+        // toolset: `-plugin-path toolset/lib/swift/host/plugins`, and the
+        // in-process plugin server beside it. The toolset is LLVM's and owns
+        // no Swift files, so the toolchain whose binaries link in above
+        // answers the names: the macros its compiler carries - Observation
+        // and friends - load from there.
+        let swift_host = swiftc
+            .parent()
+            .and_then(Path::parent)
+            .map(|prefix| prefix.join("lib/swift/host"))
+            .filter(|host| host.is_dir())
+            .ok_or_else(|| Error::msg("the Swift toolchain has no lib/swift/host"))?;
+        symlink(
+            &toolset.join("lib/swift/host"),
+            swift_host
+                .to_str()
+                .ok_or_else(|| Error::msg("toolchain path is not UTF-8"))?,
+        )?;
         Ok(())
     }
 
@@ -1997,6 +2034,11 @@ mod path_tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("ld64.lld"), "#!/bin/sh\n").unwrap();
         std::fs::write(bin.join("llvm-lib"), "#!/bin/sh\n").unwrap();
+        // The bundle's macro plugins, as the pair SwiftBuild's Swift jobs get.
+        let macros = bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/usr");
+        std::fs::create_dir_all(macros.join("lib/swift/host/plugins")).unwrap();
+        std::fs::create_dir_all(macros.join("bin")).unwrap();
+        std::fs::write(macros.join("bin/swift-plugin-server"), "#!/bin/sh\n").unwrap();
 
         let paths = SdkPaths::for_triple(bundle, "arm64-apple-ios17.0").unwrap();
         assert_eq!(
@@ -2015,6 +2057,25 @@ mod path_tests {
         assert_eq!(paths.tools_dir, bin);
         assert_eq!(paths.linker, Some(bin.join("ld64.lld")));
         assert_eq!(paths.librarian, Some(bin.join("llvm-lib")));
+        // The bundle's macro plugins reach the build as the pair SwiftBuild's
+        // Swift jobs get.
+        assert_eq!(
+            paths.macro_plugins,
+            Some((
+                macros.join("lib/swift/host/plugins"),
+                macros.join("bin/swift-plugin-server")
+            ))
+        );
+
+        // A bundle with no macro plugins names no pair.
+        std::fs::remove_dir_all(bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/usr"))
+            .unwrap();
+        assert_eq!(
+            SdkPaths::for_triple(bundle, "arm64-apple-ios17.0")
+                .unwrap()
+                .macro_plugins,
+            None
+        );
 
         // A triple the bundle has no SDK for is an error, not a guess.
         assert!(SdkPaths::for_triple(bundle, "arm64-apple-tvos1.0").is_err());

@@ -2207,6 +2207,15 @@ impl Job<'_> {
         if let Some(ld) = &self.sdk.linker {
             cmd.arg(format!("-ld-path={}", ld.display()));
         }
+        // The bundle's macro plugins, the pair SwiftBuild's Swift jobs get:
+        // `#Preview`, `@State` and friends answer from the bundle's macro
+        // server, which the driver's own toolchain does not carry.
+        if let Some((plugins, server)) = &self.sdk.macro_plugins {
+            cmd.arg("-Xfrontend")
+                .arg("-external-plugin-path")
+                .arg("-Xfrontend")
+                .arg(format!("{}#{}", plugins.display(), server.display()));
+        }
         cmd.arg("-Xcc")
             .arg("-isysroot")
             .arg("-Xcc")

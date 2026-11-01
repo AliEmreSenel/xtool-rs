@@ -16,7 +16,7 @@ use xkit::sdk;
 fn the_version_string_names_the_epoch_and_pinned_releases() {
     assert_eq!(
         sdk::current_sdk_version(),
-        "epoch=16,darwinTools=1.1.0,oam=1.4.1"
+        "epoch=17,darwinTools=1.1.0,oam=1.4.1"
     );
 }
 
@@ -399,6 +399,21 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
             "../../../../../../../../OpenAppleMacrosPlugins"
         ));
     }
+
+    // SwiftBuild's Swift jobs name the toolchain's plugin directory under the
+    // toolset: the toolchain whose binaries link in above answers, so the
+    // macros its compiler carries - Observation and friends - load.
+    let toolchain_host = output.join("toolset/lib/swift/host");
+    assert!(std::fs::symlink_metadata(&toolchain_host)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(toolchain_host
+        .join("libSwiftInProcPluginServer.so")
+        .is_file());
+    assert!(toolchain_host
+        .join("plugins/libObservationMacros.so")
+        .is_file());
 
     // Links stay links. Xcode's trees chain into themselves, so a walk that
     // followed them copied every SDK twice and ended only where link
