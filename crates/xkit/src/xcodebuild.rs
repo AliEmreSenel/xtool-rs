@@ -525,15 +525,44 @@ pub fn language_version(setting: &str) -> &str {
     }
 }
 
-/// The Swift identifier Xcode gives an asset: the asset's folder path split
-/// at everything that is not a letter or a digit, with a word that repeats
-/// the one before it dropped - `album/album-tilt` names `albumTilt` -
-/// camel-cased with the leading word lowered. A leading word written all in
-/// capitals is lowered whole, the way `PIN_megaphone` names `pinMegaphone`
-/// while `NavBarBack` keeps its inner capitals.
-fn asset_symbol_name(path: &str) -> String {
+/// SF Symbols names the variants of one symbol by a trailing word; Xcode's
+/// asset symbols fold the variants onto the symbol's own name, the way
+/// `usernames-48-color` names `usernames48`.
+fn symbol_leaf(name: &str) -> &str {
+    // A symbol's own name may end in the word; only a variant's fold it.
+    if split_words(name).len() < 2 {
+        return name;
+    }
+    for suffix in ["-color", "-mono", "-hierarchical", "-palette"] {
+        if let Some(base) = name.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    name
+}
+
+/// The name Xcode gives a namespace folder: its words, each opening with a
+/// capital, the way `AppIconPreview` opens a member.
+fn namespace_type(name: &str) -> String {
+    split_words(name)
+        .into_iter()
+        .map(|word| {
+            let mut letters = word.chars();
+            match letters.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + letters.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// A name split at everything that is not a letter or a digit, a word that
+/// repeats the one before it dropped.
+fn split_words(name: &str) -> Vec<&str> {
     let mut words: Vec<&str> = Vec::new();
-    for word in path.split(|c: char| !c.is_ascii_alphanumeric()) {
+    for word in name.split(|c: char| !c.is_ascii_alphanumeric()) {
         if word.is_empty()
             || words
                 .last()
@@ -543,6 +572,15 @@ fn asset_symbol_name(path: &str) -> String {
         }
         words.push(word);
     }
+    words
+}
+
+/// The Swift identifier Xcode gives an image: its name camel-cased with the
+/// leading word lowered. A leading word written all in capitals is lowered
+/// whole, the way `PIN_megaphone` names `pinMegaphone` while `NavBarBack`
+/// keeps its inner capitals.
+fn asset_symbol_name(path: &str) -> String {
+    let words = split_words(symbol_leaf(path));
     let mut out = String::new();
     for (index, word) in words.iter().enumerate() {
         let mut letters = word.chars();
@@ -568,6 +606,69 @@ fn asset_symbol_name(path: &str) -> String {
         out = format!("`{out}`");
     }
     out
+}
+
+/// Write one type's asset symbols: the images at the catalogs' root as
+/// members of the type, and the images of a namespaced folder behind a
+/// struct named for the folder, the way Xcode spells the member
+/// `ImageResource.AppIconPreview.default`.
+fn emit_symbols(
+    out: &mut String,
+    ty: &str,
+    availability: &str,
+    access: &dyn Fn(&str, &str) -> String,
+    images: &BTreeMap<(String, String), String>,
+) {
+    let members = |ns: &str| -> String {
+        images
+            .iter()
+            .filter(|((path, _), _)| path.as_str() == ns)
+            .map(|((_, ident), runtime)| access(ident, runtime))
+            .collect()
+    };
+    // A struct for every namespace folder, nested to the path's depth.
+    let mut structs: BTreeSet<(String, String)> = BTreeSet::new();
+    for (ns, _) in images.keys() {
+        let mut parent = String::new();
+        for part in ns.split('.').filter(|part| !part.is_empty()) {
+            structs.insert((parent.clone(), part.to_owned()));
+            if !parent.is_empty() {
+                parent.push('.');
+            }
+            parent.push_str(part);
+        }
+    }
+    out.push_str(availability);
+    out.push_str(&format!("public extension {ty} {{\n"));
+    out.push_str(&members(""));
+    for (parent, name) in &structs {
+        if parent.is_empty() {
+            out.push_str(&format!("    public struct {name} {{}}\n"));
+        }
+    }
+    out.push_str("}\n");
+    for (parent, name) in &structs {
+        if parent.is_empty() {
+            continue;
+        }
+        out.push_str(availability);
+        out.push_str(&format!(
+            "public extension {ty}.{parent} {{\n    public struct {name} {{}}\n}}\n"
+        ));
+    }
+    let mut paths: BTreeSet<&String> = BTreeSet::new();
+    for (ns, _) in images.keys() {
+        if !ns.is_empty() {
+            paths.insert(ns);
+        }
+    }
+    for ns in paths {
+        out.push_str(availability);
+        out.push_str(&format!(
+            "public extension {ty}.{ns} {{\n{}}}\n",
+            members(ns)
+        ));
+    }
 }
 
 /// Swift's keywords, sorted; a symbol that spells one is written in
@@ -2823,10 +2924,11 @@ impl<'a> Context<'a> {
 
     /// Write Xcode's `GeneratedAssetSymbols.swift`: one static member per
     /// image of the target's catalogs. The member's name camel-cases the
-    /// asset's folder path, and the lookup name keeps the folders marked
-    /// "provides namespace" in front of the asset's own name - the plain
-    /// folders organize the catalog and stay out of the name
-    /// `UIImage(named:)` reads. Colorsets name no member: one app's
+    /// asset's own name, the image folder's, and a variant suffix folded
+    /// away; the lookup name keeps the folders marked "provides namespace"
+    /// in front of the asset's own name and nests the member behind a struct
+    /// for each - the plain folders organize the catalog and stay out of the
+    /// name `UIImage(named:)` reads. Colorsets name no member: one app's
     /// catalogs carry none, and no code reads one.
     fn asset_symbols(
         &self,
@@ -2834,15 +2936,16 @@ impl<'a> Context<'a> {
         settings: &Settings,
         work: &Path,
     ) -> Result<Option<PathBuf>> {
-        let mut images: BTreeMap<String, String> = BTreeMap::new();
+        let mut images: BTreeMap<(String, String), String> = BTreeMap::new();
         for resource in target.resources(settings) {
             if resource.kind != FileType::AssetCatalog {
                 continue;
             }
-            // A folder's components for the member's name, and its
-            // namespacing components for the lookup name.
+            // A namespace folder's type nesting the member, and its name in
+            // front of the lookup name. Plain folders organize the catalog
+            // and stay out of both.
             let mut stack = vec![(resource.path.clone(), Vec::new(), Vec::new())];
-            while let Some((dir, folders, namespaces)) = stack.pop() {
+            while let Some((dir, types, lookup)) = stack.pop() {
                 let Ok(entries) = std::fs::read_dir(&dir) else {
                     continue;
                 };
@@ -2861,23 +2964,19 @@ impl<'a> Context<'a> {
                         .strip_suffix(".imageset")
                         .or_else(|| name.strip_suffix(".symbolset"));
                     if let Some(stem) = stem {
-                        let mut path = folders.clone();
+                        let mut path = lookup.clone();
                         path.push(stem.to_owned());
                         images
-                            .entry(asset_symbol_name(&path.join("-")))
-                            .or_insert_with(|| {
-                                let mut lookup = namespaces.clone();
-                                lookup.push(stem.to_owned());
-                                lookup.join("/")
-                            });
+                            .entry((types.join("."), asset_symbol_name(stem)))
+                            .or_insert_with(|| path.join("/"));
                     } else if !name.ends_with(".xcassets") {
-                        let mut folders = folders.clone();
-                        folders.push(name.clone());
-                        let mut namespaces = namespaces.clone();
+                        let mut types = types.clone();
+                        let mut lookup = lookup.clone();
                         if folder_provides_namespace(&entry) {
-                            namespaces.push(name);
+                            types.push(namespace_type(&name));
+                            lookup.push(name);
                         }
-                        stack.push((entry, folders, namespaces));
+                        stack.push((entry, types, lookup));
                     }
                 }
             }
@@ -2887,23 +2986,29 @@ impl<'a> Context<'a> {
         }
         // Xcode writes the UIImage members ungated and gates the SwiftUI
         // ones to where `ImageResource` exists.
-        let mut out = String::from("import SwiftUI\nimport UIKit\n\npublic extension UIImage {\n");
-        for (symbol, name) in &images {
-            out.push_str(&format!(
-                "    static var {symbol}: UIImage? {{ UIImage(named: \"{name}\") }}\n"
-            ));
-        }
-        out.push_str(
-            "}\n\n@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, visionOS 1.0, *)\n\
-             public extension ImageResource {\n",
+        let mut out = String::from("import SwiftUI\nimport UIKit\n\n");
+        emit_symbols(
+            &mut out,
+            "UIImage",
+            "",
+            &|id, runtime| {
+                format!("    static var {id}: UIImage? {{ UIImage(named: \"{runtime}\") }}\n")
+            },
+            &images,
         );
-        for (symbol, name) in &images {
-            out.push_str(&format!(
-                "    static var {symbol}: ImageResource {{ \
-                 ImageResource(name: \"{name}\", bundle: .main) }}\n"
-            ));
-        }
-        out.push_str("}\n");
+        out.push('\n');
+        emit_symbols(
+            &mut out,
+            "ImageResource",
+            "@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, visionOS 1.0, *)\n",
+            &|id, runtime| {
+                format!(
+                    "    static var {id}: ImageResource {{ \
+                     ImageResource(name: \"{runtime}\", bundle: .main) }}\n"
+                )
+            },
+            &images,
+        );
         let path = work.join("DerivedSources/GeneratedAssetSymbols.swift");
         std::fs::create_dir_all(
             path.parent()
