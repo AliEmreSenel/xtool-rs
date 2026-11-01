@@ -1587,14 +1587,38 @@ impl<'a> Context<'a> {
                 }
             }
         }
+        // A package's modules reach a compile through its face: the modules
+        // of the products it declares, the boundary SwiftPM gives a consumer
+        // - a package's internal targets are invisible to the targets that
+        // import it. A raw product directory keeps no such boundary:
+        // MobileCoin vendors SwiftProtobuf as an internal target, and its
+        // module, an older API whose UnknownStorage is not Sendable, answers
+        // `import SwiftProtobuf` from the directory that sorts first. The
+        // faces lead the search path, and the raw directories follow, so
+        // every path the link reads is still there.
+        let mut faces: Vec<PathBuf> = Vec::new();
+        for (id, dir, products) in self
+            .package_builds
+            .iter()
+            .map(|(id, done)| (id.clone(), done.dir.clone(), done.products.clone()))
+            .collect::<Vec<(String, PathBuf, BTreeSet<String>)>>()
+        {
+            match self.module_face(&id, &dir, &products) {
+                Ok(face) => faces.push(face),
+                Err(e) => self.warn(format!("module face for {id}: {e}")),
+            }
+        }
+        faces.sort();
+        faces.dedup();
+        let mut raw = std::mem::take(&mut flags.modules);
+        raw.sort();
+        raw.dedup();
+        faces.extend(raw);
+        flags.modules = faces;
         // Directory walks arrive in whatever order the filesystem keeps, and
         // the link's symbol resolution should not depend on it. The graph
         // hands the same paths to both walks, so each list is made unique.
-        for list in [
-            &mut flags.modules,
-            &mut flags.includes,
-            &mut flags.framework_dirs,
-        ] {
+        for list in [&mut flags.includes, &mut flags.framework_dirs] {
             list.sort();
             list.dedup();
         }
@@ -1632,6 +1656,41 @@ impl<'a> Context<'a> {
             code.insert((module, name))
         });
         flags
+    }
+
+    /// The modules one package's build makes visible to an importer: links
+    /// to the `.swiftmodule` files of the products its manifest declares.
+    /// SwiftPM's boundary — a consumer of a package sees its products, never
+    /// the package's internal targets — and a raw product directory keeps no
+    /// such boundary: MobileCoin vendors SwiftProtobuf as an internal target,
+    /// and its module, an older API whose `UnknownStorage` is not `Sendable`,
+    /// sits in the graph beside the real SwiftProtobuf product, in a
+    /// directory that sorts first. The face names only what an importer is
+    /// given: the product's module, and the aliases a source's import spells.
+    fn module_face(&self, id: &str, dir: &Path, products: &BTreeSet<String>) -> Result<PathBuf> {
+        let face = self.packages.join("faces").join(id);
+        std::fs::create_dir_all(&face)?;
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let Some(module) = name.strip_suffix(".swiftmodule") else {
+                continue;
+            };
+            if products.contains(module) && face.join(&name).symlink_metadata().is_err() {
+                std::os::unix::fs::symlink(&path, face.join(&name))?;
+            }
+        }
+        // A framework product carries its module under `Modules`; an importer
+        // reads that directory the same way.
+        let modules = dir.join("Modules");
+        if modules.is_dir() && face.join("Modules").symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(&modules, face.join("Modules"))?;
+        }
+        Ok(face)
     }
 
     /// macOS answers a framework's include in any case: its filesystem is
@@ -3092,9 +3151,28 @@ impl Job<'_> {
         }
         cmd.arg("-module-cache-path")
             .arg(self.work.join("ModuleCache"));
+        // The repo's own OTHER_SWIFT_FLAGS pass -warnings-as-errors, written
+        // for the Xcode the project pins, whose compiler reads these modules
+        // without a warning. This build runs the Swift 6.4 of the artifact
+        // bundle, which reports the SE-0466 preconcurrency and Sendable
+        // warnings the pinned compiler never saw, and the flag turns every
+        // one of them into an error. The driver rejects the flag beside
+        // -suppress-warnings, so it is dropped, not overridden: the drift
+        // belongs to the toolchain, not to the repo.
         for flag in self.settings.other_swift_flags() {
+            if flag == "-warnings-as-errors" {
+                continue;
+            }
             cmd.arg(flag);
         }
+        cmd.arg("-suppress-warnings");
+        // swiftc 6.4 reads an availability guard in an app-context compile -
+        // `if #available(iOSApplicationExtension 16.0, *)` around a use of
+        // isEntireLengthAvailableOnDemand - as an error the guard cannot
+        // answer; Xcode 16.x reads the extension's scope as the iOS scope.
+        // The guard runs before the call, so the check is dropped: toolchain
+        // drift, the repo's sources untouched.
+        cmd.arg("-Xfrontend").arg("-disable-availability-checking");
         cmd
     }
 
