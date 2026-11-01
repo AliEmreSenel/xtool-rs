@@ -2794,11 +2794,24 @@ impl<'a> Context<'a> {
         // Swift compiles before the Objective-C sources read its interface
         // header, the way Xcode orders a mixed target.
         let swift = self.swift_sources(target, settings, work)?;
+        let file = target
+            .product_file_name()
+            .unwrap_or_else(|| format!("lib{}.a", settings.product_name()));
+        let products = settings
+            .built_products()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.products.clone());
+        let out = products.join(&file);
         let mut objects = Vec::new();
         if !swift.is_empty() {
             let object = work.join(format!("{}.o", module_name(&settings.product_name())));
             let job = self.job(target, settings, work);
-            job.compile_swift(&swift, &object, None)?;
+            // Xcode's static library hands its Swift interface to the targets
+            // that link it: `<Module>.swiftmodule` rests beside the archive,
+            // the flat layout the library's own directory carries, and a
+            // consumer's `import Module` reads it from there.
+            let module = products.join(format!("{}.swiftmodule", job.swift_module()));
+            job.compile_swift(&swift, &object, Some(&module))?;
             objects.push(object);
         }
         for source in target.sources(settings) {
@@ -2814,14 +2827,6 @@ impl<'a> Context<'a> {
             }
         }
 
-        let file = target
-            .product_file_name()
-            .unwrap_or_else(|| format!("lib{}.a", settings.product_name()));
-        let products = settings
-            .built_products()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.products.clone());
-        let out = products.join(&file);
         if objects.is_empty() {
             return Ok(match out.is_file() {
                 true => Product::Path(out),
@@ -3223,6 +3228,25 @@ impl<'a> Context<'a> {
                 "PRODUCTS_FOLDER".to_owned(),
                 self.products.to_string_lossy().into_owned(),
             ),
+            // Xcode derives `BUILT_PRODUCTS_DIR`, and the `TARGET_BUILD_DIR`
+            // scripts write to, from `CONFIGURATION_BUILD_DIR` when a build
+            // setting names it. A CocoaPods target's script phase copies the
+            // pod's module map and generated header into
+            // `${BUILT_PRODUCTS_DIR}`, and the pod's consumers read the map
+            // from `${CONFIGURATION_BUILD_DIR}` - the two must answer the
+            // same directory, and the build's products root answers no pod's.
+            (
+                "BUILT_PRODUCTS_DIR".to_owned(),
+                settings
+                    .get("CONFIGURATION_BUILD_DIR")
+                    .unwrap_or_else(|| self.products.to_string_lossy().into_owned()),
+            ),
+            (
+                "TARGET_BUILD_DIR".to_owned(),
+                settings
+                    .get("CONFIGURATION_BUILD_DIR")
+                    .unwrap_or_else(|| self.products.to_string_lossy().into_owned()),
+            ),
             (
                 "DEVELOPER_DIR".to_owned(),
                 self.developer.to_string_lossy().into_owned(),
@@ -3615,15 +3639,15 @@ impl Job<'_> {
         // a framework's Objective-C sources call those. When clang reports a
         // call with no visible declaration, the header grows it - the way
         // Xcode's header carried it - and the source compiles again.
-        let header = self.work.join("DerivedSources").join(format!(
-            "{}-Swift.h",
-            module_name(&self.settings.product_name())
-        ));
+        let header = self
+            .work
+            .join("DerivedSources")
+            .join(format!("{}-Swift.h", self.swift_module()));
         if matches!(source.kind, FileType::ObjC | FileType::ObjCxx) && header.is_file() {
             tracing::debug!("clang: {cmd:?}");
             // The module's whole-module object carries the runtime names Swift
             // gives its classes; a class the header must declare borrows one.
-            let module = module_name(&self.settings.product_name());
+            let module = self.swift_module();
             let module_object = self.work.join(format!("{module}.o"));
             let mut text = String::new();
             for _ in 0..10 {
@@ -3671,6 +3695,18 @@ impl Job<'_> {
     /// swiftc's flags for this target, up to the point the inputs are added.
     /// `debug` says whether the job carries debug info: a compile's object
     /// wants it, a link's driver job reads it as a request for a dSYM.
+    /// The module a Swift compile names itself: `PRODUCT_MODULE_NAME` when
+    /// the target declares one - CocoaPods builds the `Futures` pod as
+    /// the module `Promises`, the name its sources, its module map and its
+    /// generated header carry - the product name's identifier otherwise.
+    fn swift_module(&self) -> String {
+        let name = self
+            .settings
+            .get("PRODUCT_MODULE_NAME")
+            .unwrap_or_else(|| self.settings.product_name());
+        module_name(&name)
+    }
+
     fn swift_base(&self, debug: bool) -> Command {
         let mut cmd = Command::new(&self.tools.swiftc);
         cmd.env_remove("SDKROOT");
@@ -3727,11 +3763,7 @@ impl Job<'_> {
         // `Promises` - the name its sources and its module map carry - and
         // `-import-underlying-module` looks the underlying module up by the
         // compile's module name, so the target's name would answer nothing.
-        let module = self
-            .settings
-            .get("PRODUCT_MODULE_NAME")
-            .unwrap_or_else(|| self.settings.product_name());
-        cmd.arg("-module-name").arg(module_name(&module));
+        cmd.arg("-module-name").arg(self.swift_module());
         if debug {
             cmd.arg("-g");
         }
@@ -3825,6 +3857,26 @@ impl Job<'_> {
         clang_flag(&mut cmd, "-F", self.products);
         for path in self.search(self.settings.library_search_paths()) {
             cmd.arg("-L").arg(path);
+        }
+        // CocoaPods names the module directories of the pods a target
+        // imports: the podfile's xcconfig spells them in SWIFT_INCLUDE_PATHS
+        // - AppCheckCore reads the `Promises` module from the directory the
+        // Promises library was built to, where its archive and its
+        // `.swiftmodule` rest beside it.
+        for path in self.search(self.settings.swift_include_paths()) {
+            cmd.arg("-I").arg(path);
+        }
+        // An app's CocoaPods settings name every pod's library directory for
+        // the link. Each carries the module a Swift import reads, so the
+        // directories this build writes join the module search; a toolchain
+        // directory named for `-L` - the SDK's own `usr/lib/swift` - would
+        // shadow the SDK's modules, so paths outside the products root stay
+        // out of the Swift compile.
+        let root = self.products.parent().unwrap_or(self.products);
+        for path in self.search(self.settings.library_search_paths()) {
+            if path.starts_with(root) {
+                cmd.arg("-I").arg(path);
+            }
         }
         cmd.arg("-module-cache-path")
             .arg(self.work.join("ModuleCache"));
@@ -3963,10 +4015,10 @@ impl Job<'_> {
         if let Some(level) = self.settings.swift_optimization() {
             cmd.args(swift_optimization_flags(&level));
         }
-        let header = self.work.join("DerivedSources").join(format!(
-            "{}-Swift.h",
-            module_name(&self.settings.product_name())
-        ));
+        let header = self
+            .work
+            .join("DerivedSources")
+            .join(format!("{}-Swift.h", self.swift_module()));
         std::fs::create_dir_all(
             header
                 .parent()
@@ -3982,10 +4034,7 @@ impl Job<'_> {
         // headermap answers. The module directory of the project headers
         // carries it beside the public headers, and a bare include of the
         // generated header keeps answering from `DerivedSources`.
-        let generated = self
-            .work
-            .join("ProjectHeaders")
-            .join(module_name(&self.settings.product_name()));
+        let generated = self.work.join("ProjectHeaders").join(self.swift_module());
         std::fs::create_dir_all(&generated)?;
         std::fs::copy(
             &header,

@@ -1614,6 +1614,12 @@ impl Settings {
         self.list("LIBRARY_SEARCH_PATHS")
     }
 
+    /// `SWIFT_INCLUDE_PATHS`: the directories a Swift compile searches for
+    /// modules, which CocoaPods spells for the pods a target imports.
+    pub fn swift_include_paths(&self) -> Vec<String> {
+        self.list("SWIFT_INCLUDE_PATHS")
+    }
+
     pub fn framework_search_paths(&self) -> Vec<String> {
         self.list("FRAMEWORK_SEARCH_PATHS")
     }
