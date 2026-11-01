@@ -3122,7 +3122,11 @@ impl<'a> Context<'a> {
         for output in outputs.into_iter().map(PathBuf::from) {
             let kind = pbxproj::file_type_of(&output);
             if kind.is_compilable() {
-                objects.push(job.compile(&Source { path: output, kind })?);
+                objects.push(job.compile(&Source {
+                    path: output,
+                    kind,
+                    compiler_flags: Vec::new(),
+                })?);
             }
         }
         Ok(objects)

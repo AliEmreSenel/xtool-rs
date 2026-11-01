@@ -839,7 +839,7 @@ impl<'a> Target<'a> {
         self.files(PhaseKind::Sources, &locator)
             .into_iter()
             .filter(|(file, _)| file.file_type().is_compilable())
-            .filter_map(|(file, _)| {
+            .filter_map(|(file, build_file)| {
                 // A sources phase may name a variant group: one definition in
                 // many locales. It is compiled once, from its Base localization.
                 let path = if file.is_variant_group() {
@@ -850,6 +850,12 @@ impl<'a> Target<'a> {
                 Some(Source {
                     path,
                     kind: file.file_type(),
+                    compiler_flags: build_file
+                        .dict
+                        .dict("settings")
+                        .and_then(|settings| settings.str("COMPILER_FLAGS"))
+                        .map(shell_words)
+                        .unwrap_or_default(),
                 })
             })
             .collect()
@@ -2186,6 +2192,11 @@ impl Rule<'_> {
 pub struct Source {
     pub path: PathBuf,
     pub kind: FileType,
+    /// `COMPILER_FLAGS`: the flags the project adds to this source's compile.
+    /// A CocoaPods source that speaks manual reference counting carries
+    /// `-fno-objc-arc` here, and it gives way to the target's ARC setting -
+    /// Xcode appends the file's own flags, so they answer last.
+    pub compiler_flags: Vec<String>,
 }
 
 /// What a package reference requires of its package: a version range, a
