@@ -825,6 +825,28 @@ impl<'a> Target<'a> {
         links
     }
 
+    /// The header files the Headers phase publishes publicly, resolved. A
+    /// framework installs these into its bundle's `Headers`, where a
+    /// dependent's `#include <Name/Name.h>` reads them.
+    pub fn public_headers(&self, settings: &Settings) -> Vec<PathBuf> {
+        let locator = self.project.locator(
+            settings.sdk_root(),
+            settings.built_products(),
+            settings.developer_dir(),
+        );
+        self.files(PhaseKind::Headers, &locator)
+            .into_iter()
+            .filter(|(_, build)| {
+                build
+                    .dict
+                    .dict("settings")
+                    .and_then(|s| s.array("ATTRIBUTES"))
+                    .is_some_and(|a| a.iter().any(|v| v.as_string() == Some("Public")))
+            })
+            .filter_map(|(file, _)| file.resolve(&locator))
+            .collect()
+    }
+
     /// The resource files of the resources phase.
     pub fn resources(&self, settings: &Settings) -> Vec<Resource> {
         let locator = self.project.locator(
@@ -941,6 +963,8 @@ pub enum TargetKind {
     App,
     /// `.appex`: the same, inside the host app's `PlugIns`.
     AppExtension,
+    /// `.framework`: compile, link as a dynamic library, assemble the bundle.
+    Framework,
     /// `.a`: compile, then archive.
     StaticLibrary,
     CommandTool,

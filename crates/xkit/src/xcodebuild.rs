@@ -386,6 +386,15 @@ pub fn triple(arch: &str, deployment_target: &str) -> String {
     format!("{arch}-apple-ios{deployment_target}")
 }
 
+/// The triple's spelling inside a framework bundle's `Modules`: the target
+/// without its deployment version, the name Xcode gives the Swift module
+/// file it writes there.
+fn swift_target_stem(triple: &str) -> String {
+    triple
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+        .to_owned()
+}
+
 /// `SWIFT_VERSION` names a language version; swiftc wants the major form:
 /// "5.0" and "6.0" both name Swift 5 and 6, "4.2" stays 4.2.
 pub fn language_version(setting: &str) -> &str {
@@ -600,6 +609,7 @@ impl Product {
 enum PackageType {
     App,
     Extension,
+    Framework,
 }
 
 /// A target's build directory, as a script's variables name it. iOS bundles are
@@ -844,21 +854,35 @@ impl<'a> Context<'a> {
     fn build_implicit(&mut self, links: &[Link], configuration: &str) -> Result<()> {
         let mut wanted = Vec::new();
         for link in links {
-            if let Link::StaticLibrary(path) | Link::Dylib(path) = link {
-                if path.parent() != Some(self.products.as_path()) {
-                    continue;
-                }
-                let Some(name) = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                else {
-                    continue;
-                };
-                if let Some(owner) = self.producers.get(&name) {
-                    if !self.built.contains_key(owner) {
-                        wanted.push(owner.clone());
+            match link {
+                Link::StaticLibrary(path) | Link::Dylib(path) => {
+                    if path.parent() != Some(self.products.as_path()) {
+                        continue;
+                    }
+                    let Some(name) = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                    else {
+                        continue;
+                    };
+                    if let Some(owner) = self.producers.get(&name) {
+                        if !self.built.contains_key(owner) {
+                            wanted.push(owner.clone());
+                        }
                     }
                 }
+                // A framework the build produces answers the app's
+                // `-framework Name` from the products directory, so its
+                // target is built first: Xcode's implicit dependency.
+                Link::Framework { name, .. } => {
+                    let file = format!("{name}.framework");
+                    if let Some(owner) = self.producers.get(&file) {
+                        if !self.built.contains_key(owner) {
+                            wanted.push(owner.clone());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         for (path, id) in wanted {
@@ -887,6 +911,7 @@ impl<'a> Context<'a> {
             work,
             kind,
             pkgs: &self.pkgs,
+            products: &self.products,
         }
     }
 
@@ -959,6 +984,7 @@ impl<'a> Context<'a> {
             TargetKind::AppExtension => {
                 self.bundle(target, &settings, &work, PackageType::Extension)
             }
+            TargetKind::Framework => self.bundle(target, &settings, &work, PackageType::Framework),
             TargetKind::StaticLibrary => self.library(target, &settings, &work),
             TargetKind::Legacy => self.run_tool(target, &settings, &work),
             TargetKind::Aggregate => self.run_scripts(target, &settings, &work),
@@ -1515,7 +1541,31 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// Compile, link and bundle an app or app extension.
+    /// A framework bundle publishes its public headers under `Headers`, and
+    /// when the header named for the product is among them, the umbrella
+    /// module map under `Modules`, the layout a dependent's
+    /// `#include <Name/Name.h>` and clang module import read.
+    fn framework_headers(&self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
+        let headers = dir.join("Headers");
+        std::fs::create_dir_all(&headers)?;
+        for path in target.public_headers(settings) {
+            std::fs::copy(&path, headers.join(path.file_name().unwrap_or_default()))?;
+        }
+        let module = module_name(&settings.product_name());
+        if headers.join(format!("{module}.h")).is_file() {
+            let modules = dir.join("Modules");
+            std::fs::create_dir_all(&modules)?;
+            std::fs::write(
+                modules.join("module.modulemap"),
+                format!(
+                    "framework module {module} {{\n  umbrella header \"{module}.h\"\n\n  export *\n  module * {{ export * }}\n}}\n"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Compile, link and bundle an app, app extension or framework.
     ///
     /// The phases run in the order the project lists them, so a script phase
     /// writes into the bundle the phases after it read from. The binary is
@@ -1538,6 +1588,7 @@ impl<'a> Context<'a> {
         let suffix = match package {
             PackageType::App => "app",
             PackageType::Extension => "appex",
+            PackageType::Framework => "framework",
         };
         let file_name = target
             .product_file_name()
@@ -1547,19 +1598,37 @@ impl<'a> Context<'a> {
         let executable = settings.executable_name();
         let layout = Layout::bundle(&dir, &executable, settings.info_plist().as_deref());
 
+        // The frameworks phase links what a target imports, and a framework
+        // the build produces must exist before anything compiles against it:
+        // Xcode's implicit dependencies run before any compile, so the
+        // bundle a `import Name` reads is written by the time the first
+        // source starts.
+        let links = target.links(settings);
+        self.build_implicit(&links, settings.configuration())?;
+
         // Swift compiles before the phases run, the way Xcode orders a mixed
         // target: the interface header its compile writes under `Generated`
         // answers the Objective-C sources' `#import <Module-Swift.h>`, and
-        // the object it writes joins the link below.
+        // the object it writes joins the link below. A framework's compile
+        // also emits the Swift module, the file `import Name` reads from the
+        // bundle's `Modules`, spelled for the platform the name Xcode gives
+        // it there.
+        let module = (package == PackageType::Framework).then(|| {
+            dir.join("Modules")
+                .join(format!("{}.swiftmodule", module_name(&product)))
+                .join(format!(
+                    "{}.swiftmodule",
+                    swift_target_stem(&triple(&self.arch, &settings.deployment_target()))
+                ))
+        });
         let swift = self.swift_sources(target, settings, work)?;
         let mut objects = Vec::new();
         if !swift.is_empty() {
             let job = self.job(settings, work, target.kind());
             let object = work.join(format!("{}.o", module_name(&settings.product_name())));
-            job.compile_swift(&swift, &object)?;
+            job.compile_swift(&swift, &object, module.as_deref())?;
             objects.push(object);
         }
-        let mut links = Vec::new();
         let mut icon = None;
         for phase in target.phases() {
             match phase {
@@ -1578,27 +1647,34 @@ impl<'a> Context<'a> {
                         }
                     }
                 }
-                Phase::Frameworks { .. } => links.extend(target.links(settings)),
+                // The links were collected, and their producers built,
+                // before anything compiled.
+                Phase::Frameworks { .. } => {}
                 Phase::Resources { .. } => icon = self.copy_resources(target, settings, &dir)?,
                 Phase::CopyFiles { .. } => self.copy_files(target, settings, &dir)?,
                 Phase::ShellScript { name, script, .. } => {
                     self.run_script(&name, &script, settings, &layout, work, &[])?;
                 }
-                // Public headers of a bundle are not installed by an app build,
-                // and a phase kind that is not modelled has nothing to run.
+                // A framework publishes its public headers and module map; an
+                // app build installs none, and a phase kind that is not
+                // modelled has nothing to run.
+                Phase::Headers { .. } if package == PackageType::Framework => {
+                    self.framework_headers(target, settings, &dir)?;
+                }
                 Phase::Headers { .. } | Phase::Other { .. } => {}
             }
         }
 
-        // A library the build itself produces is built before the link reads
-        // it, which is Xcode's implicit dependency at work.
-        self.build_implicit(&links, settings.configuration())?;
         let binary = dir.join(&executable);
+        // A framework's binary is a dynamic library, entered through the path
+        // the programs that link it name it by.
+        let install_name =
+            (package == PackageType::Framework).then(|| format!("@rpath/{file_name}/{executable}"));
         let job = self.job(settings, work, target.kind());
         if swift.is_empty() {
-            job.link_c(&objects, &links, &binary)?;
+            job.link_c(&objects, &links, &binary, install_name.as_deref())?;
         } else {
-            job.link_swift(&objects, &links, &binary)?;
+            job.link_swift(&objects, &links, &binary, install_name.as_deref())?;
         }
         // The link writes its debug bundle beside the binary. Xcode keeps the
         // dSYM beside the product, named for it and outside the bundle, so
@@ -1630,7 +1706,7 @@ impl<'a> Context<'a> {
         };
         Ok(match package {
             PackageType::App => Product::App(app),
-            PackageType::Extension => Product::Path(app.dir),
+            PackageType::Extension | PackageType::Framework => Product::Path(app.dir),
         })
     }
 
@@ -1652,7 +1728,7 @@ impl<'a> Context<'a> {
         if !swift.is_empty() {
             let object = work.join(format!("{}.o", module_name(&settings.product_name())));
             let job = self.job(settings, work, target.kind());
-            job.compile_swift(&swift, &object)?;
+            job.compile_swift(&swift, &object, None)?;
             objects.push(object);
         }
         for source in target.sources(settings) {
@@ -2208,6 +2284,10 @@ struct Job<'a> {
     kind: TargetKind,
     /// The package flags the target's compiles and links read.
     pkgs: &'a PackageFlags,
+    /// The build's products directory: a framework this project builds
+    /// answers `import`, `-framework` and `#include <Name/Name.h>` from
+    /// there, where its build wrote the bundle.
+    products: &'a Path,
 }
 
 impl Job<'_> {
@@ -2277,6 +2357,10 @@ impl Job<'_> {
         for dir in &self.pkgs.framework_dirs {
             cmd.arg("-F").arg(dir);
         }
+        // A framework this build produced answers `#include <Name/Name.h>`
+        // from the products directory, the same path its `-framework` link
+        // reads.
+        cmd.arg("-F").arg(self.products);
         for map in &self.pkgs.module_maps {
             // clang's driver takes the path joined to the flag: passed as a
             // separate argument, `-fmodule-map-file` is an unknown argument,
@@ -2379,6 +2463,11 @@ impl Job<'_> {
             cmd.arg("-F").arg(&path);
             clang_flag(&mut cmd, "-F", &path);
         }
+        // A framework this build produced answers `import Name`,
+        // `-framework Name` and `#include <Name/Name.h>` from the products
+        // directory, where its build wrote the bundle.
+        cmd.arg("-F").arg(self.products);
+        clang_flag(&mut cmd, "-F", self.products);
         for path in self.search(self.settings.library_search_paths()) {
             cmd.arg("-L").arg(path);
         }
@@ -2394,9 +2483,24 @@ impl Job<'_> {
     /// the driver: the Swift runtime the objects need and the entry point
     /// they carry reach the link the way a Swift compile's own link job
     /// would give them.
-    fn link_swift(&self, objects: &[PathBuf], links: &[Link], binary: &Path) -> Result<()> {
+    fn link_swift(
+        &self,
+        objects: &[PathBuf],
+        links: &[Link],
+        binary: &Path,
+        install_name: Option<&str>,
+    ) -> Result<()> {
         check_files(links)?;
         let mut cmd = self.swift_base();
+        // A framework's binary is a dynamic library, named by the install
+        // name the programs that link it carry.
+        if let Some(name) = install_name {
+            cmd.arg("-emit-library");
+            cmd.arg("-Xlinker")
+                .arg("-install_name")
+                .arg("-Xlinker")
+                .arg(name);
+        }
         cmd.args(objects);
         // The package's objects come after the target's own: they carry the
         // code its dylibs would have exported.
@@ -2451,10 +2555,20 @@ impl Job<'_> {
     /// Objective-C interface header under `Generated`, the directory
     /// `header_dirs` answers a bare include with. Xcode orders a mixed target
     /// the same way: the Swift compile runs first and its `<Module>-Swift.h`
-    /// answers the Objective-C sources that import it.
-    fn compile_swift(&self, swift: &[PathBuf], object: &Path) -> Result<()> {
+    /// answers the Objective-C sources that import it. A framework's compile
+    /// also writes the Swift module at `module`, the file the bundle's
+    /// `Modules` carries so a dependent's `import Name` reads it.
+    fn compile_swift(&self, swift: &[PathBuf], object: &Path, module: Option<&Path>) -> Result<()> {
         let mut cmd = self.swift_base();
         cmd.arg("-c").arg("-wmo");
+        if let Some(module) = module {
+            std::fs::create_dir_all(
+                module
+                    .parent()
+                    .ok_or_else(|| Error::msg("the Swift module has no directory"))?,
+            )?;
+            cmd.arg("-emit-module").arg("-emit-module-path").arg(module);
+        }
         // `main.swift` *is* the entry point when a target has one: passing
         // `-parse-as-library` forbids the top-level code in it. A target whose
         // entry is an `@main` type needs the flag, so it goes in without one.
@@ -2487,12 +2601,27 @@ impl Job<'_> {
 
     /// Link a target that has no Swift, through clang: the objects, the
     /// frameworks and the libraries, on the SDK's own runtime.
-    fn link_c(&self, objects: &[PathBuf], links: &[Link], binary: &Path) -> Result<()> {
+    fn link_c(
+        &self,
+        objects: &[PathBuf],
+        links: &[Link],
+        binary: &Path,
+        install_name: Option<&str>,
+    ) -> Result<()> {
         check_files(links)?;
         let mut cmd = Command::new(&self.tools.clang);
         cmd.env_remove("SDKROOT");
         cmd.arg("-target").arg(&self.triple);
         cmd.arg("-isysroot").arg(&self.sdk.sdk);
+        // A framework's binary is a dynamic library, named by the install
+        // name the programs that link it carry.
+        if let Some(name) = install_name {
+            cmd.arg("-dynamic");
+            cmd.arg("-Xlinker")
+                .arg("-install_name")
+                .arg("-Xlinker")
+                .arg(name);
+        }
         if let Some(ld) = &self.sdk.linker {
             cmd.arg(format!("-fuse-ld={}", ld.display()));
         }
@@ -2940,6 +3069,7 @@ fn finish_plist(
         match package {
             PackageType::App => "APPL",
             PackageType::Extension => "XPC!",
+            PackageType::Framework => "FMWK",
         },
     );
     Ok(())
@@ -3030,6 +3160,16 @@ mod tests {
     #[test]
     fn triples_name_the_platform_and_deployment_target() {
         assert_eq!(triple("arm64", "17.0"), "arm64-apple-ios17.0");
+    }
+
+    #[test]
+    fn swift_modules_are_named_without_the_deployment_version() {
+        assert_eq!(swift_target_stem("arm64-apple-ios17.0"), "arm64-apple-ios");
+        assert_eq!(swift_target_stem("arm64-apple-ios"), "arm64-apple-ios");
+        assert_eq!(
+            swift_target_stem("x86_64-apple-ios17.5"),
+            "x86_64-apple-ios"
+        );
     }
 
     #[test]
