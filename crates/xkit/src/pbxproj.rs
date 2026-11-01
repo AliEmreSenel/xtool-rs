@@ -688,11 +688,20 @@ impl<'a> Target<'a> {
         let target_settings = settings_of(target_config);
 
         // Each configuration can draw its settings from an xcconfig file.
+        // A conditional assignment in the file names an SDK; the build reads
+        // the one its SDK directory carries, defaulting to the device.
+        let sdk_name = sdk_root
+            .map(|sdk| {
+                let stem = sdk.file_name().unwrap_or_default().to_string_lossy();
+                let letters: String = stem.chars().take_while(char::is_ascii_alphabetic).collect();
+                letters.to_lowercase()
+            })
+            .unwrap_or_else(|| "iphoneos".to_owned());
         let file = |config: Option<&Dictionary>| -> Result<Dictionary> {
             let mut map = Dictionary::new();
             if let Some(path) = base_configuration(config, self.project) {
                 let mut visited = Vec::new();
-                parse_xcconfig(&path, &mut map, &mut visited)?;
+                parse_xcconfig(&path, &mut map, &mut visited, &sdk_name)?;
             }
             Ok(map)
         };
@@ -718,7 +727,7 @@ impl<'a> Target<'a> {
             .unwrap_or("Debug")
             .to_owned();
         let vars = builtin_vars(self, &map, &configuration, sdk_root, built_products);
-        Ok(Settings {
+        let mut settings = Settings {
             map,
             vars,
             src_root: self.project.src_root.clone(),
@@ -726,7 +735,28 @@ impl<'a> Target<'a> {
             built_products: built_products.map(PathBuf::from),
             developer_dir: developer_dir.map(PathBuf::from),
             configuration,
-        })
+        };
+        // A target that names its own build directory — CocoaPods writes
+        // `CONFIGURATION_BUILD_DIR = ${PODS_CONFIGURATION_BUILD_DIR}/<Pod>`
+        // for each pod — builds its product there. The search paths of every
+        // target reading the product name the same setting, so producer and
+        // consumer meet in the one directory.
+        let own = settings
+            .map
+            .str("CONFIGURATION_BUILD_DIR")
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| settings.expand(text, 0))
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                let path = Path::new(&text);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    normalize(&settings.src_root.join(path))
+                }
+            });
+        settings.built_products = own.or(settings.built_products);
+        Ok(settings)
     }
 
     /// The rules the target declares, in declaration order.
@@ -1148,16 +1178,28 @@ fn builtin_vars(
         vars.insert("SDK_NAME".to_owned(), format!("{platform}{version}"));
         vars.insert("SDK_VERSION".to_owned(), version);
     }
-    // One directory holds the products of a build; Xcode spells it three ways
-    // and scripts use whichever they were written against.
+    // One directory holds the products of a build; Xcode spells it three
+    // ways and scripts use whichever they were written against. A setting of
+    // the target answers first — CocoaPods names each pod its own
+    // `CONFIGURATION_BUILD_DIR`, and the pod's product belongs there.
     if let Some(products) = built_products {
         for key in [
             "BUILT_PRODUCTS_DIR",
             "CONFIGURATION_BUILD_DIR",
             "TARGET_BUILD_DIR",
         ] {
-            vars.insert(key.to_owned(), path_string(products));
+            if map.str(key).is_none() {
+                vars.insert(key.to_owned(), path_string(products));
+            }
         }
+        // CocoaPods builds its tree from `BUILD_DIR`, the directory the
+        // configuration's products directory sits in, and spells that one
+        // `$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)`.
+        vars.insert(
+            "BUILD_DIR".to_owned(),
+            path_string(products.parent().unwrap_or(products)),
+        );
+        vars.insert("EFFECTIVE_PLATFORM_NAME".to_owned(), "-iphoneos".to_owned());
     }
     for (key, value) in [
         ("PRODUCT_NAME", target.product_name()),
@@ -1288,24 +1330,34 @@ impl Settings {
     /// recursive settings exist, and a build system must not loop on them.
     pub fn expand(&self, text: &str, depth: u8) -> String {
         const MAX_DEPTH: u8 = 12;
+        // `$(` opens a reference in Xcode's own spelling, `${` in the one
+        // CocoaPods' xcconfigs write: the name inside reads the same.
+        let open = |text: &str| match (text.find("$("), text.find("${")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let mut out = String::new();
         let mut rest = text;
-        while let Some(at) = rest.find("$(") {
+        while let Some(at) = open(rest) {
             out.push_str(&rest[..at]);
+            let (open_c, close_c) = match rest.as_bytes()[at + 1] {
+                b'{' => ('{', '}'),
+                _ => ('(', ')'),
+            };
             let tail = &rest[at + 2..];
             let mut nesting = 1usize;
             let mut end = None;
             for (index, c) in tail.char_indices() {
-                match c {
-                    '(' => nesting += 1,
-                    ')' => {
-                        nesting -= 1;
-                        if nesting == 0 {
-                            end = Some(index);
-                            break;
-                        }
+                if c == open_c {
+                    nesting += 1;
+                } else if c == close_c {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        end = Some(index);
+                        break;
                     }
-                    _ => {}
                 }
             }
             let Some(end) = end else {
@@ -1320,7 +1372,7 @@ impl Settings {
             // `APP_LOGGER = $(APP_LOGGER_$(PLATFORM_NAME))`, and the name
             // exists only once the inner reference is read: looking the
             // unexpanded name up finds nothing, and the setting is empty.
-            let name = if name.contains("$(") {
+            let name = if name.contains('$') {
                 self.expand(name, depth + 1)
             } else {
                 name.to_owned()
@@ -2059,8 +2111,15 @@ pub struct Script {
 /// Settings are read in file order, `#include`/`#import` lines pull another
 /// file in at that point (so later assignments win), `//` opens a comment to
 /// the end of the line, a trailing `\` continues a value on the next line, and
-/// conditional assignments (`KEY[sdk=iphoneos*] = …`) are ignored.
-pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathBuf>) -> Result<()> {
+/// a conditional assignment (`KEY[sdk=iphoneos*] = …`) is read when every one
+/// of its conditions names this build. `sdk` names the SDK the build reads,
+/// lowercase, as `PLATFORM_NAME` carries it.
+pub fn parse_xcconfig(
+    path: &Path,
+    out: &mut Dictionary,
+    visited: &mut Vec<PathBuf>,
+    sdk: &str,
+) -> Result<()> {
     let path = path
         .canonicalize()
         .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
@@ -2108,15 +2167,21 @@ pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathB
             if optional && !included.exists() {
                 continue;
             }
-            parse_xcconfig(&included, out, visited)?;
+            parse_xcconfig(&included, out, visited, sdk)?;
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        // The `=` that assigns the value is the first one outside the
+        // brackets: a conditional key carries an `=` of its own inside
+        // `[sdk=iphoneos*]`, and splitting there loses both the key and the
+        // condition.
+        let Some((key, value)) = split_assignment(line) else {
             continue;
         };
-        let key = key.trim();
-        // Conditional assignment: `KEY[...]`. The build reads plain keys only.
-        if key.contains('[') {
+        // A conditional assignment, `KEY[sdk=iphoneos*] = value`, belongs to
+        // the build its conditions name. MediaRTC chooses the Rust target
+        // of the device SDK this way; the simulator's lines stay unread.
+        let (key, conditions) = split_conditions(key.trim());
+        if !conditions_apply(&conditions, sdk) {
             continue;
         }
         // A trailing `;` ends the line; it is punctuation, not part of the
@@ -2130,6 +2195,76 @@ pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathB
         out.insert(key.to_owned(), Value::from(value));
     }
     Ok(())
+}
+
+/// Split an assignment at the `=` that opens its value: the first one
+/// outside the brackets, so `KEY[sdk=iphoneos*] = yes` keeps its key, its
+/// condition and its value apart.
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (at, c) in line.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => return Some((&line[..at], &line[at + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split `KEY[sdk=iphoneos*][arch=arm64]` into the key and the conditions
+/// written between its brackets.
+fn split_conditions(key: &str) -> (&str, Vec<&str>) {
+    match key.find('[') {
+        None => (key.trim(), Vec::new()),
+        Some(at) => {
+            let conditions = key[at..]
+                .split(['[', ']'])
+                .map(str::trim)
+                .filter(|condition| !condition.is_empty())
+                .collect();
+            (key[..at].trim(), conditions)
+        }
+    }
+}
+
+/// Whether every condition of an assignment holds for this build. The SDK
+/// condition names the platform the build builds for, read as a glob; the
+/// architecture condition names the one architecture the build compiles. A
+/// condition of anything else names a build this system does not run, so the
+/// assignment is not read.
+fn conditions_apply(conditions: &[&str], sdk: &str) -> bool {
+    conditions
+        .iter()
+        .all(|condition| match condition.split_once('=') {
+            Some(("sdk", patterns)) => patterns
+                .split('|')
+                .any(|pattern| glob_matches(pattern.trim(), sdk)),
+            Some(("arch", patterns)) => patterns
+                .split('|')
+                .any(|pattern| glob_matches(pattern.trim(), "arm64")),
+            _ => false,
+        })
+}
+
+/// Whether a glob from a condition — `iphoneos*` — names this SDK. The `*`
+/// stands for any run of characters.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let mut rest = match text.strip_prefix(first) {
+        Some(rest) => rest,
+        None => return false,
+    };
+    for part in parts {
+        let at = match rest.find(part) {
+            Some(at) => at,
+            None => return false,
+        };
+        rest = &rest[at + part.len()..];
+    }
+    !pattern.contains('*') || rest.is_empty() || pattern.ends_with('*')
 }
 
 /// Where a CopyFiles phase puts its files inside the bundle. The spec names a
@@ -2270,6 +2405,7 @@ mod tests {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				MESON_BUILD_DIR = "$(CONFIGURATION_BUILD_DIR)/meson";
+				NINJA_STYLE = "${MESON_BUILD_DIR}/p";
 				NINJA_TARGETS = ("libish.a", libfakefs.a, libish_emu.a);
 			};
 			name = Release;
@@ -2595,6 +2731,10 @@ mod tests {
         let env = settings.environment();
         assert_eq!(env["SRCROOT"], "/p");
         assert_eq!(env["MESON_BUILD_DIR"], "/out/Release-iphoneos/meson");
+        assert_eq!(
+            env["NINJA_STYLE"], "/out/Release-iphoneos/meson/p",
+            "a `${{}}` reference expands as `$()` does"
+        );
         assert_eq!(env["TARGET_NAME"], "Ninja");
     }
 
@@ -2645,7 +2785,7 @@ mod tests {
         .expect("write");
         std::fs::write(dir.join("b.xcconfig"), "SDKROOT = iphoneos // sdk\n").expect("write");
         let mut out = Dictionary::new();
-        parse_xcconfig(&file, &mut out, &mut Vec::new()).expect("parses");
+        parse_xcconfig(&file, &mut out, &mut Vec::new(), "iphoneos").expect("parses");
         assert_eq!(out.str("ENABLE_BITCODE"), Some("NO"));
         assert_eq!(out.str("OTHER_CFLAGS"), Some("-DA"));
         assert_eq!(out.str("SDKROOT"), Some("iphoneos"), "included through");
@@ -2869,12 +3009,18 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("child.xcconfig"),
-            "SHARED = child\nSKIPPED[sdk=iphoneos*] = yes\nMULTI = one \\\n two\n#include? \"present.xcconfig\"\n",
+            "SHARED = child\nSKIPPED[sdk=iphoneos*] = yes\nSIM_ONLY[sdk=iphonesimulator*][arch=arm64] = yes\nMULTI = one \\\n two\n#include? \"present.xcconfig\"\n",
         )
         .unwrap();
         std::fs::write(dir.path().join("present.xcconfig"), "MULTI = present\n").unwrap();
         let mut out = Dictionary::new();
-        parse_xcconfig(&dir.path().join("base.xcconfig"), &mut out, &mut Vec::new()).unwrap();
+        parse_xcconfig(
+            &dir.path().join("base.xcconfig"),
+            &mut out,
+            &mut Vec::new(),
+            "iphoneos",
+        )
+        .unwrap();
         assert_eq!(out.str("BASE"), Some("1"));
         assert_eq!(out.str("SHARED"), Some("child"), "the include wins");
         assert_eq!(out.str("LAST"), Some("$(BASE)"));
@@ -2882,7 +3028,11 @@ mod tests {
         // of a file that does not is skipped: one app includes its private
         // `User.xcconfig` this way.
         assert_eq!(out.str("MULTI"), Some("present"));
-        assert!(!out.contains_key("SKIPPED"));
+        // An assignment conditional on the SDK this build reads is applied;
+        // MediaRTC chooses its Rust target this way. A condition naming
+        // an SDK the build is not — the simulator's — skips its assignment.
+        assert_eq!(out.str("SKIPPED"), Some("yes"));
+        assert!(!out.contains_key("SIM_ONLY"), "not the simulator's");
     }
 
     #[test]

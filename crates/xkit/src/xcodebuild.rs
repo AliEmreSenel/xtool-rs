@@ -723,6 +723,17 @@ impl<'a> Context<'a> {
         let work = request.out_dir.join("Intermediates");
         std::fs::create_dir_all(&products)?;
         std::fs::create_dir_all(&work)?;
+        // Xcode names the configuration's products directory
+        // `$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)` — "Release-iphoneos" —
+        // and CocoaPods' paths are written against that name. The build lays
+        // the directory out lowercased; the alias answers the spelling.
+        let spelled = format!("{}-iphoneos", configuration.unwrap_or("Release"));
+        if spelled != name {
+            let alias = request.out_dir.join(&spelled);
+            if std::fs::symlink_metadata(&alias).is_err() {
+                std::os::unix::fs::symlink(&products, &alias)?;
+            }
+        }
 
         let developer = request.sdk.bundle.join("Developer");
         let settings = request.target.settings_with(
@@ -1609,7 +1620,14 @@ impl<'a> Context<'a> {
         let file_name = target
             .product_file_name()
             .unwrap_or_else(|| format!("{product}.{suffix}"));
-        let dir = self.products.join(&file_name);
+        // A target that names its own build directory — CocoaPods gives each
+        // pod one — keeps its product there, where the search paths of the
+        // targets reading it point.
+        let products = settings
+            .built_products()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.products.clone());
+        let dir = products.join(&file_name);
         std::fs::create_dir_all(&dir)?;
         let executable = settings.executable_name();
         let layout = Layout::bundle(&dir, &executable, settings.info_plist().as_deref());
@@ -1697,7 +1715,7 @@ impl<'a> Context<'a> {
         // what ships carries no debug information.
         let dsym = dir.join(format!("{executable}.dSYM"));
         if dsym.is_dir() {
-            let moved = self.products.join(format!("{file_name}.dSYM"));
+            let moved = products.join(format!("{file_name}.dSYM"));
             let _ = std::fs::remove_dir_all(&moved);
             std::fs::rename(&dsym, &moved)?;
         }
@@ -1763,7 +1781,11 @@ impl<'a> Context<'a> {
         let file = target
             .product_file_name()
             .unwrap_or_else(|| format!("lib{}.a", settings.product_name()));
-        let out = self.products.join(&file);
+        let products = settings
+            .built_products()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.products.clone());
+        let out = products.join(&file);
         if objects.is_empty() {
             return Ok(match out.is_file() {
                 true => Product::Path(out),
