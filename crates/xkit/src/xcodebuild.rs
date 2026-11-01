@@ -3660,6 +3660,13 @@ impl Job<'_> {
         for flag in self.settings.other_c_flags() {
             cmd.arg(flag);
         }
+        // A source's own flags, added last as Xcode appends them: the
+        // CocoaPods file that speaks manual reference counting carries
+        // -fno-objc-arc on its build file, and it answers over the target's
+        // own -fobjc-arc.
+        for flag in &source.compiler_flags {
+            cmd.arg(flag);
+        }
         tracing::debug!("compiling {}", source.path.display());
         // The generated header of a mixed-language target declares its public
         // `@objc` members; Xcode's toolchain also declared internal ones, and
