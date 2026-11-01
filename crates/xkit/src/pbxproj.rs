@@ -599,7 +599,10 @@ impl<'a> Target<'a> {
         }
         match self.product_type() {
             APP_PRODUCT_TYPE => App,
-            "com.apple.product-type.app-extension" => AppExtension,
+            "com.apple.product-type.app-extension"
+            // An ExtensionKit extension is the new form of an app extension:
+            // built the same way, shipped under the bundle's `Extensions`.
+            | "com.apple.product-type.extensionkit-extension" => AppExtension,
             "com.apple.product-type.library.static" => StaticLibrary,
             "com.apple.product-type.tool" => CommandTool,
             "com.apple.product-type.bundle.unit-test"
