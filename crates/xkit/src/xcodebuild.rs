@@ -1607,6 +1607,10 @@ impl<'a> Context<'a> {
         if root.starts_with(&self.packages) {
             resourcetools::install_all(&self.packages.join("checkouts"), &exe)?;
         }
+        // A package's build is armed like a checkout's: SwiftPM's nested
+        // checkouts under its scratch carry the same submodule symlinks and
+        // host guards the build reads.
+        self.arm_scratch_checkouts(&self.packages.join("build").join(root.file_name().unwrap_or_default()))?;
         // Rebuilding one package for more products keeps the first ones: the
         // build is with the union, so no product is lost from the record.
         let all: BTreeSet<String> = match self.package_builds.get(id) {
@@ -1731,6 +1735,27 @@ impl<'a> Context<'a> {
         // manifest, a disclosed change to the checkout's bytes.
         lift_host_guard(&checkout);
         Ok(checkout)
+    }
+
+    /// The care the graph's checkouts get, given to the checkouts SwiftPM
+    /// wrote under a scratch: a nested checkout's headers can live in a
+    /// submodule - sdwebimagewebpcoder builds libwebp-Xcode, whose
+    /// `include/webp` is symlinks into its libwebp submodule, and SSK's
+    /// compile reads those headers - and a manifest guarded against this
+    /// host stops the graph that reads it.
+    fn arm_scratch_checkouts(&mut self, scratch: &Path) -> Result<()> {
+        let dir = scratch.join("checkouts");
+        for checkout in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = checkout.path();
+            if path.join(".gitmodules").is_file() {
+                self.git(
+                    &path,
+                    &["submodule", "update", "--init", "--recursive", "--force"],
+                )?;
+            }
+            lift_host_guard(&path);
+        }
+        Ok(())
     }
 
     /// Move a checkout to one revision, fetching from the origin when the
@@ -1888,10 +1913,7 @@ impl<'a> Context<'a> {
                         .into_iter()
                         .find(|candidate| candidate.name() == name)
                         .ok_or_else(|| {
-                            Error::msg(format!(
-                                "{} has no target {name}",
-                                nested.display()
-                            ))
+                            Error::msg(format!("{} has no target {name}", nested.display()))
                         })?;
                     self.build_target_in(&nested, &owner.id(), Some(settings.configuration()))?;
                 }
