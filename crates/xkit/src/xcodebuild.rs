@@ -4136,6 +4136,18 @@ fn diagnostic(line: &str) -> Option<(String, usize, String)> {
 
 /// The type a call sends to a parameter the declaration spells `id`.
 fn sent_type(msg: &str) -> Option<String> {
+    // ARC names some forbidden shapes by kind, not by type. The declaration
+    // adopts the pointer that answers the call: an object's indirect pointer
+    // (an `NSError **` out-parameter), a C string, a plain C pointer.
+    if msg.contains("indirect pointer to an Objective-C pointer") {
+        return Some("void **".to_owned());
+    }
+    if msg.contains("C string literal") {
+        return Some("const char *".to_owned());
+    }
+    if msg.contains("non-ARC-aware pointer type") {
+        return Some("void *".to_owned());
+    }
     let tail = ["sending '", "conversion of '", "rvalue of type '"]
         .into_iter()
         .find_map(|marker| msg.find(marker).map(|at| &msg[at + marker.len()..]))?;
