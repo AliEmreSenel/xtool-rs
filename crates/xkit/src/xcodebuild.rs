@@ -3374,6 +3374,14 @@ impl Job<'_> {
         // products directory, the way swiftc's link reads it: one app's
         // extension imports UIUtilities, a framework target of its app.
         cmd.arg("-F").arg(self.products);
+        // The target's own framework search paths answer its `-framework`
+        // flags, the way Xcode hands FRAMEWORK_SEARCH_PATHS to the linker:
+        // CocoaPods names the directory of a built pod framework and the
+        // directory an xcframework's slice was copied to, and neither is
+        // the products directory.
+        for path in self.search(self.settings.framework_search_paths()) {
+            cmd.arg("-F").arg(path);
+        }
         cmd.args(objects);
         // The package's objects come after the target's own: they carry the
         // code its dylibs would have exported.
