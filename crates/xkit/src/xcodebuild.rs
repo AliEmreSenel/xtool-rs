@@ -1860,7 +1860,22 @@ impl<'a> Context<'a> {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg(&file).current_dir(settings.src_root()).envs(env);
         tracing::info!("running script phase `{name}`");
-        run(&mut cmd, &format!("script `{name}`"))
+        // A script that runs an Apple-compiled helper - one pod's Crashlytics
+        // `upload-symbols` - meets the shell's 126: the command exists, and
+        // this host cannot execute it. The script uploads debug symbols and
+        // leaves nothing in the bundle, so the build continues, naming the
+        // script it skipped.
+        let result = run(&mut cmd, &format!("script `{name}`"));
+        if result
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("exit status: 126"))
+        {
+            self.warn(format!(
+                "script `{name}` runs a binary this host cannot execute; skipped"
+            ));
+            return Ok(());
+        }
+        result
     }
 
     /// The environment a script runs under: the settings table, the directories
