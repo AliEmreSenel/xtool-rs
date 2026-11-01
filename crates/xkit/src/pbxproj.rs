@@ -604,10 +604,13 @@ impl<'a> Target<'a> {
             // built the same way, shipped under the bundle's `Extensions`.
             | "com.apple.product-type.extensionkit-extension" => AppExtension,
             "com.apple.product-type.library.static" => StaticLibrary,
+            // A framework is a dynamic library in a bundle: compiled, linked
+            // as a dylib, and assembled so `-framework` and `import` read it.
+            "com.apple.product-type.framework" => Framework,
             "com.apple.product-type.tool" => CommandTool,
             "com.apple.product-type.bundle.unit-test"
             | "com.apple.product-type.bundle.ui-testing" => Tests,
-            // Frameworks and the remaining Apple products are not built here.
+            // The remaining Apple products are not built here.
             _ => Other,
         }
     }

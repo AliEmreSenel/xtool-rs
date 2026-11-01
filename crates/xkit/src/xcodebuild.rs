@@ -405,6 +405,22 @@ pub fn language_version(setting: &str) -> &str {
     }
 }
 
+/// The compiler flags a `SWIFT_OPTIMIZATION_LEVEL` setting names. Xcode's
+/// whole-module spellings name the module's compilation as well as its
+/// optimization; the build compiles every module whole, so the spelling
+/// answers to the plain level swiftc knows.
+pub fn swift_optimization_flags(level: &str) -> Vec<String> {
+    match level.trim() {
+        "-Onone" => vec!["-Onone".to_owned()],
+        // The legacy whole-module spelling is the plain level: the build
+        // compiles every module whole, so the name's half is already paid.
+        "-O" | "-Owholemodule" | "-Osinglemodule" => vec!["-O".to_owned()],
+        "-Osize" | "-OsizeWholeModule" => vec!["-Osize".to_owned()],
+        "" => Vec::new(),
+        other => vec![other.to_owned()],
+    }
+}
+
 /// The Swift module name: the product name made into an identifier.
 pub fn module_name(product: &str) -> String {
     let mut name = String::new();
@@ -2579,9 +2595,7 @@ impl Job<'_> {
             cmd.arg("-parse-as-library");
         }
         if let Some(level) = self.settings.swift_optimization() {
-            if !level.is_empty() {
-                cmd.arg(level);
-            }
+            cmd.args(swift_optimization_flags(&level));
         }
         let header = self.work.join("Generated").join(format!(
             "{}-Swift.h",
@@ -3179,6 +3193,16 @@ mod tests {
         assert_eq!(language_version("4.2"), "4.2");
         assert_eq!(language_version("5"), "5");
         assert_eq!(language_version(""), "");
+    }
+
+    #[test]
+    fn swift_optimization_levels_name_the_flag_the_compiler_knows() {
+        // Xcode's own spellings, as the projects carry them.
+        assert_eq!(swift_optimization_flags("-Onone"), ["-Onone"]);
+        assert_eq!(swift_optimization_flags("-Owholemodule"), ["-O"]);
+        assert_eq!(swift_optimization_flags("-O"), ["-O"]);
+        assert_eq!(swift_optimization_flags("-Osize"), ["-Osize"]);
+        assert!(swift_optimization_flags("").is_empty());
     }
 
     #[test]
