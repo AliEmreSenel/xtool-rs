@@ -1010,14 +1010,18 @@ impl<'a> Context<'a> {
                 ))
             })?;
         }
-        // Xcode's headermap answers a framework's own module-style include —
-        // ServiceKit's prefix header writes `#import
-        // <ServiceKit/Asserts.h>` — from the project's source
-        // header. The products directory's framework copy carries the same
-        // bytes under a path `#import` cannot merge with the source's, so a
-        // source that includes its own header twice, once by each path,
-        // defines its `NS_INLINE` functions twice and fails the compile.
-        // Leave `<Name/Header.h>` pointing at the source, as the map does.
+        // A framework's module-style include — ServiceKit's prefix
+        // header writes `#import <ServiceKit/Asserts.h>` — answers
+        // from the framework's own bundle, whose module map makes the header
+        // part of a *named* clang module. A directory of links beside the
+        // project's headers answers it first, clang reading `-I` before `-F`,
+        // and a header taken that way is imported into the importer's
+        // main-file module: Swift records every reference it makes under that
+        // name, and no reader of the built module can find it — a consumer of
+        // ServiceKit refuses to deserialize the declaration. The bundle
+        // publishes its headers as links to the very source files this
+        // directory links, so clang merges a module-style include with a bare
+        // one by inode and defines an `NS_INLINE` function once.
         for target in project.targets() {
             if target.kind() != TargetKind::Framework {
                 continue;
@@ -1030,17 +1034,10 @@ impl<'a> Context<'a> {
             ) else {
                 continue;
             };
+            // A build before this one laid the directory down; take it away.
             let module = dir.join(module_name(&settings.product_name()));
-            for header in target.public_headers(&settings) {
-                let Some(name) = header.file_name() else {
-                    continue;
-                };
-                std::fs::create_dir_all(&module)?;
-                let link = module.join(name);
-                if std::fs::symlink_metadata(&link).is_ok() {
-                    continue;
-                }
-                std::os::unix::fs::symlink(&header, &link)?;
+            if module.is_dir() {
+                std::fs::remove_dir_all(&module)?;
             }
         }
         Ok(())
@@ -2099,7 +2096,7 @@ impl<'a> Context<'a> {
         let headers = dir.join("Headers");
         std::fs::create_dir_all(&headers)?;
         for path in target.public_headers(settings) {
-            std::fs::copy(&path, headers.join(path.file_name().unwrap_or_default()))?;
+            publish_header(&path, &headers.join(path.file_name().unwrap_or_default()))?;
         }
         // A private header goes to `PrivateHeaders`, which clang searches for
         // the headers a framework module map names: MediaRTC's map
@@ -2110,7 +2107,7 @@ impl<'a> Context<'a> {
             let private = dir.join("PrivateHeaders");
             std::fs::create_dir_all(&private)?;
             for path in private_headers {
-                std::fs::copy(&path, private.join(path.file_name().unwrap_or_default()))?;
+                publish_header(&path, &private.join(path.file_name().unwrap_or_default()))?;
             }
         }
         let module = module_name(&settings.product_name());
@@ -2187,6 +2184,15 @@ impl<'a> Context<'a> {
         std::fs::create_dir_all(&dir)?;
         let executable = settings.executable_name();
         let layout = Layout::bundle(&dir, &executable, settings.info_plist().as_deref());
+
+        // A framework's Swift compile reads its own module map through the
+        // framework search path, so the map and the headers it names are in
+        // place before the first compile, whatever order the project lists
+        // its phases in. The Headers phase below publishes them again, and
+        // publishing the same link twice is nothing.
+        if package == PackageType::Framework {
+            self.framework_headers(target, settings, &dir)?;
+        }
 
         // The frameworks phase links what a target imports, and a framework
         // the build produces must exist before anything compiles against it:
@@ -3761,6 +3767,33 @@ fn copy_into(from: &Path, dir: &Path) -> Result<()> {
             ))
         })
     }
+}
+
+/// Publish one header into a framework bundle. The bundle carries a *link* to
+/// the source, not a copy: a source that reads the header twice - once by its
+/// bare name, answered by the project's own headers, once as
+/// `<Module/Name.h>`, answered here - is one file to clang, which merges the
+/// includes of one inode, and its `NS_INLINE` functions are defined once. A
+/// copy is a second file by that measure, and defines them twice.
+fn publish_header(path: &Path, into: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(into) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::read_link(into).ok().as_deref() == Some(path) {
+                return Ok(());
+            }
+            std::fs::remove_file(into)?;
+        }
+        Ok(_) => std::fs::remove_file(into)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    std::os::unix::fs::symlink(path, into).map_err(|e| {
+        Error::msg(format!(
+            "cannot publish {} as {}: {e}",
+            path.display(),
+            into.display()
+        ))
+    })
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
