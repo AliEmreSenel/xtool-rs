@@ -32,3 +32,4 @@ Package.swift.build/
 *.mobileprovision
 *.cer
 identities/
+

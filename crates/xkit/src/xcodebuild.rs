@@ -188,6 +188,25 @@ fn version_parts(version: &str) -> Vec<u64> {
 /// The module maps a package build generated for its C targets: one per
 /// target, named for it, in the `GeneratedModuleMaps` directory the
 /// swift-build backend writes under the build's intermediates.
+/// Every `<name>.xcframework` under a directory: SwiftPM unpacks a binary
+/// target's artifact into the build's `artifacts` tree, at a depth the
+/// package's layout decides.
+fn find_xcframeworks(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path.extension().is_some_and(|e| e == "xcframework")
+            && path.file_stem().is_some_and(|s| s == name)
+        {
+            out.push(path);
+        } else {
+            find_xcframeworks(&path, name, out);
+        }
+    }
+}
+
 fn module_maps(scratch: &Path) -> Vec<PathBuf> {
     let mut maps = Vec::new();
     let intermediates = scratch.join("out/Intermediates.noindex");
@@ -1114,12 +1133,16 @@ impl<'a> Context<'a> {
         // Every imported product, grouped by the package it comes from: a
         // package is built once, with the union of the products wanted.
         let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // A frameworks entry can name a product and carry no `package` field:
+        // one app's `LibCoreFfi` takes its name from the `libcore` package,
+        // whose manifest declares the product as `LibCoreFFI`. Xcode matches
+        // the product to the package by name; the build does the same, through
+        // the manifest, which is the one place that says both the package and
+        // the product's real spelling.
+        let mut unowned: BTreeSet<String> = BTreeSet::new();
         for product in products {
             let Some(package) = product.package() else {
-                self.warn(format!(
-                    "product {} names no package",
-                    product.product_name()
-                ));
+                unowned.insert(product.product_name().to_owned());
                 continue;
             };
             wanted
@@ -1277,6 +1300,29 @@ impl<'a> Context<'a> {
                 }
             }
         }
+        // The unowned products join the graph under the package whose identity
+        // their name begins with, spelled the way the manifest spells them:
+        // `swift build --product` answers only the real name. The pairs keep
+        // the import's spelling, which the module below is aliased to.
+        let mut aliased: Vec<(String, String, String)> = Vec::new();
+        for name in &unowned {
+            let Some(package) = self.package_for_product(name) else {
+                self.warn(format!("product {name} names no package"));
+                continue;
+            };
+            let real = self
+                .manifest_products(&package)
+                .into_iter()
+                .find(|product| product.eq_ignore_ascii_case(name));
+            let real = real.unwrap_or_else(|| name.clone());
+            graph
+                .entry(package.clone())
+                .or_default()
+                .insert(real.clone());
+            if real != *name {
+                aliased.push((package, name.clone(), real));
+            }
+        }
         for (id, names) in &graph {
             if let Err(e) = self.build_package(id, names, configuration) {
                 self.warn(format!("package {id}: {e}"));
@@ -1321,6 +1367,34 @@ impl<'a> Context<'a> {
                     .push(framework.parent().unwrap_or(dir.as_path()).to_path_buf());
                 self.alias_framework(&framework);
             }
+            // A binary target's framework arrives as an xcframework in the
+            // build's artifacts, not as a framework beside the products:
+            // one app's MediaKit is a remote binary target, and its iOS slice is
+            // what a dependent's `import MediaKit` reads. The slice's directory
+            // joins the framework search paths, the way Xcode's
+            // XCFrameworkIntermediates answers the link.
+            for name in names {
+                let spelled = format!("{name}.xcframework");
+                if dir.join(&spelled).is_dir()
+                    || dir.join("PackageFrameworks").join(&spelled).is_dir()
+                {
+                    continue;
+                }
+                let mut found = Vec::new();
+                find_xcframeworks(&scratch.join("artifacts"), name, &mut found);
+                for catalog in found {
+                    match xcframework_slice(&catalog, &self.arch) {
+                        Ok((slice, _)) => {
+                            let framework = slice.join(format!("{name}.framework"));
+                            if framework.is_dir() {
+                                self.alias_framework(&framework);
+                            }
+                            flags.framework_dirs.push(slice);
+                        }
+                        Err(e) => self.warn(format!("{catalog:?}: {e}")),
+                    }
+                }
+            }
             // A declared product's objects are already collected above, with
             // its link flags; here only the packages this target's phases do
             // not name, so no object enters the link twice.
@@ -1329,6 +1403,21 @@ impl<'a> Context<'a> {
                     &scratch.join("out/Intermediates.noindex"),
                     &mut flags.objects,
                 );
+            }
+        }
+        // Linux reads module names case-sensitively: a source's
+        // `import LibCoreFfi` finds no `LibCoreFFI.swiftmodule`. Leave the
+        // module under the name the import asks for.
+        for (id, wanted, real) in &aliased {
+            let Some(dir) = self.package_builds.get(id).map(|done| done.dir.clone()) else {
+                continue;
+            };
+            let name = format!("{real}.swiftmodule");
+            let link = dir.join(format!("{wanted}.swiftmodule"));
+            if dir.join(&name).is_file() && link.symlink_metadata().is_err() {
+                if let Err(e) = std::os::unix::fs::symlink(&name, &link) {
+                    self.warn(format!("cannot alias {real} as {wanted}: {e}"));
+                }
             }
         }
         // Directory walks arrive in whatever order the filesystem keeps, and
@@ -1404,6 +1493,60 @@ impl<'a> Context<'a> {
                 "cannot alias {stem} for its lowercase includes: {e}"
             ));
         }
+    }
+
+    /// The package a frameworks entry means when it carries no `package`
+    /// field: one app's `LibCoreFfi` takes its name from the `libcore`
+    /// package, so the product's name begins with the package's identity, and
+    /// the longest identity that fits is the package Xcode resolves.
+    fn package_for_product(&self, name: &str) -> Option<String> {
+        let name = name.to_lowercase();
+        self.root
+            .package_references()
+            .into_iter()
+            .filter_map(|package| {
+                let identity = package.identity()?.to_lowercase();
+                name.starts_with(&identity)
+                    .then(|| (identity.len(), package.id().to_owned()))
+            })
+            .max()
+            .map(|(_, id)| id)
+    }
+
+    /// The products a package's manifest declares, read from
+    /// `swift package describe --type json`.
+    fn manifest_products(&mut self, id: &str) -> Vec<String> {
+        let Ok(root) = self.package_root(id) else {
+            return Vec::new();
+        };
+        let Ok(swift) = toolchain::swift_binary() else {
+            return Vec::new();
+        };
+        let path = root.display().to_string();
+        let output = Command::new(&swift)
+            .args([
+                "package",
+                "--package-path",
+                &path,
+                "describe",
+                "--type",
+                "json",
+            ])
+            .env_remove("SDKROOT")
+            .output();
+        let Ok(output) = output else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .ok()
+            .and_then(|value| {
+                value["products"].as_array().map(|list| {
+                    list.iter()
+                        .filter_map(|p| p["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     /// Build one package's products with `swift build` and the bundle's iOS
@@ -2013,16 +2156,17 @@ impl<'a> Context<'a> {
         tracing::info!("running script phase `{name}`");
         // A script that runs an Apple-compiled helper - one pod's Crashlytics
         // `upload-symbols` - meets the shell's 126: the command exists, and
-        // this host cannot execute it. The script uploads debug symbols and
-        // leaves nothing in the bundle, so the build continues, naming the
-        // script it skipped.
+        // this host cannot execute it. A script that asks for a tool the host
+        // does not carry meets 127. Both name a tool the build cannot run, and
+        // the scripts that use them copy resources the build cannot produce,
+        // so the build continues, naming the script it skipped.
         let result = run(&mut cmd, &format!("script `{name}`"));
-        if result
-            .as_ref()
-            .is_err_and(|e| e.to_string().contains("exit status: 126"))
-        {
+        if result.as_ref().is_err_and(|e| {
+            let text = e.to_string();
+            text.contains("exit status: 126") || text.contains("exit status: 127")
+        }) {
             self.warn(format!(
-                "script `{name}` runs a binary this host cannot execute; skipped"
+                "script `{name}` runs a tool this host does not carry; skipped"
             ));
             return Ok(());
         }
