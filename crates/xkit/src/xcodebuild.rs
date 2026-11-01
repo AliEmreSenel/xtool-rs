@@ -80,27 +80,13 @@ struct PackageBuild {
     products: BTreeSet<String>,
 }
 
-/// A `Package.resolved` pin: the commit a package's checkout is fixed to.
-#[derive(Deserialize)]
-struct Resolved {
-    pins: Vec<ResolvedPin>,
-}
-
-#[derive(Deserialize)]
-struct ResolvedPin {
-    identity: String,
-    state: ResolvedState,
-}
-
-#[derive(Deserialize)]
-struct ResolvedState {
-    revision: String,
-}
-
-/// The pins of the workspace a project belongs to, by package identity.
-/// Xcode keeps the shared resolved file in the workspace, next to the project
-/// for a single-project workspace, one level up for a multi-project one.
-fn load_pins(project: &Project) -> BTreeMap<String, String> {
+/// The pins of the workspace a project belongs to, by package identity: the
+/// state each carries, `revision` and `version` together. Xcode keeps the
+/// shared resolved file in the workspace, next to the project for a
+/// single-project workspace, one level up for a multi-project one, and the
+/// state answers both halves of a resolution: the `revision` a checkout moves
+/// to, and the `version` that answers a manifest's range.
+fn resolved_pins(project: &Project) -> Vec<(String, serde_json::Value)> {
     let dir = project.project_dir();
     let mut files = vec![dir.join("project.xcworkspace")];
     if let Some(parent) = dir.parent() {
@@ -118,16 +104,64 @@ fn load_pins(project: &Project) -> BTreeMap<String, String> {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        let Ok(resolved) = serde_json::from_str::<Resolved>(&text) else {
+        let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        return resolved
-            .pins
-            .into_iter()
-            .map(|pin| (pin.identity, pin.state.revision))
+        let Some(pins) = root.get("pins").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        return pins
+            .iter()
+            .filter_map(|pin| {
+                let identity = pin.get("identity")?.as_str()?.to_owned();
+                Some((identity, pin.get("state").cloned().unwrap_or_default()))
+            })
             .collect();
     }
-    BTreeMap::new()
+    Vec::new()
+}
+
+/// The commits of the workspace's pins, by package identity.
+fn load_pins(project: &Project) -> BTreeMap<String, String> {
+    resolved_pins(project)
+        .into_iter()
+        .filter_map(|(identity, state)| {
+            Some((identity, state.get("revision")?.as_str()?.to_owned()))
+        })
+        .collect()
+}
+
+/// The workspace's pins written over one package's resolved file: every
+/// identity the two files share takes the workspace's state, so the package
+/// resolves its dependencies to the versions the workspace resolved - the
+/// versions Xcode's one graph gave every package - and a pin the workspace
+/// has no answer for keeps its own. Whether any pin moved.
+fn merge_pin_states(
+    value: &mut serde_json::Value,
+    states: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let Some(pins) = value
+        .get_mut("pins")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for pin in pins {
+        let Some(state) = pin
+            .get("identity")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|identity| states.get(identity))
+        else {
+            continue;
+        };
+        if pin.get("state") == Some(state) {
+            continue;
+        }
+        pin["state"] = state.clone();
+        changed = true;
+    }
+    changed
 }
 
 /// The version of a tag name: its last run of digits and dots, so `v1.2.0`
@@ -799,6 +833,13 @@ struct Context<'a> {
     packages: PathBuf,
     /// `Package.resolved`: the commit each package identity is pinned to.
     pins: BTreeMap<String, String>,
+    /// The workspace's pins with the state each carries, by identity, read
+    /// the first time a package's own resolution is unified with them.
+    pin_states: BTreeMap<String, serde_json::Value>,
+    pins_loaded: bool,
+    /// The package targets whose objects joined a link's line: one module's
+    /// code enters a link once, from the first scratch that built it.
+    built_targets: BTreeSet<String>,
     /// The directories a workspace lists as members that are Swift packages:
     /// their manifests own the products no reference of the project names -
     /// one app's LibCoreFfi is a product of the workspace's
@@ -881,6 +922,9 @@ impl<'a> Context<'a> {
             sdk_version,
             packages: request.out_dir.join("SourcePackages"),
             pins: load_pins(request.target.project()),
+            pin_states: BTreeMap::new(),
+            pins_loaded: false,
+            built_targets: BTreeSet::new(),
             workspace_packages: Vec::new(),
             workspace_roots: BTreeMap::new(),
             package_builds: BTreeMap::new(),
@@ -1550,10 +1594,8 @@ impl<'a> Context<'a> {
             // product's archive. The graph's walk below skips the declared
             // ids, so no object enters the link twice.
             if let Some(done) = self.package_builds.get(&id) {
-                collect_objects(
-                    &done.scratch.join("out/Intermediates.noindex"),
-                    &mut flags.objects,
-                );
+                let scratch = done.scratch.clone();
+                self.merge_objects(&scratch, &mut flags.objects);
             }
         }
         for (id, names) in &graph {
@@ -1642,10 +1684,7 @@ impl<'a> Context<'a> {
             // its link flags; here only the packages this target's phases do
             // not name, so no object enters the link twice.
             if !declared.contains(id) {
-                collect_objects(
-                    &scratch.join("out/Intermediates.noindex"),
-                    &mut flags.objects,
-                );
+                self.merge_objects(&scratch, &mut flags.objects);
             }
         }
         // Linux reads module names case-sensitively: a source's
@@ -1838,6 +1877,31 @@ impl<'a> Context<'a> {
             .unwrap_or_default()
     }
 
+    /// The objects of a package's build, minus the targets an earlier
+    /// package build already compiled. A package builds the targets of its
+    /// dependencies into its own intermediates - swift-log's Logging.build
+    /// sits inside paykit's scratch, beside the SwiftProtobuf.build of
+    /// the vendored copy - and one module's objects enter a link's line
+    /// once: loose objects are always linked, and two copies of a module
+    /// define its symbols twice. Xcode's one graph builds each target once,
+    /// and the build keeps that answer by giving every target name to the
+    /// first scratch that compiled it. The unified pins give the merge its
+    /// safety: a dependency's copy in two scratches is built from one
+    /// source, so any scratch's answer is the same code.
+    fn merge_objects(&mut self, scratch: &Path, out: &mut Vec<PathBuf>) {
+        let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        collect_objects(
+            &scratch.join("out/Intermediates.noindex"),
+            None,
+            &mut targets,
+        );
+        for (target, objects) in targets {
+            if self.built_targets.insert(target) {
+                out.extend(objects);
+            }
+        }
+    }
+
     /// Build one package's products with `swift build` and the bundle's iOS
     /// SDK, answering from the record of a build that has built them all.
     fn build_package(
@@ -1886,6 +1950,13 @@ impl<'a> Context<'a> {
             .packages
             .join("build")
             .join(root.file_name().unwrap_or_default());
+        // A checkout under SourcePackages belongs to the build, and its
+        // dependencies resolve as the workspace resolved them; a path
+        // package is the project's own directory, whose manifest and
+        // resolution are inputs the build reads as they are.
+        if root.starts_with(&self.packages) {
+            self.unify_pins(&root, &scratch);
+        }
         // A package's dependencies are checked out under its scratch, and
         // the package's build spawns the tools from those roots too.
         if root.starts_with(&self.packages) {
@@ -1937,6 +2008,56 @@ impl<'a> Context<'a> {
             },
         );
         Ok(dir)
+    }
+
+    /// One checkout's resolution, pinned to the workspace's. Xcode resolves
+    /// the graph's packages in one workspace: swift-log is checked out once,
+    /// at the version the workspace's file pins, and every archive that
+    /// embeds its objects carries the same code. Here each package builds in
+    /// its own SwiftPM workspace, and a manifest that wants swift-log
+    /// "from: 1.4.0" answers it on its own - paykit's checkout pinned
+    /// 1.5.2 while the workspace pinned 1.4.0 - so two versions of one
+    /// module reach a link's line: AppUI's objects load libLogging.a's
+    /// Logging.o for what they reference, paykit's objects load the copy
+    /// inside libMobileCoinCore.a for the symbols 1.4.0 has no answer to,
+    /// and every symbol the two copies define arrives twice. The workspace's
+    /// pins are written over the checkout's resolved file - a manifest's own
+    /// range answers them, the way Xcode's one graph answered them - and the
+    /// scratch's resolution state, which keeps the checkouts of the last
+    /// run's pins, is dropped so the file is what SwiftPM reads.
+    fn unify_pins(&mut self, root: &Path, scratch: &Path) {
+        if !self.pins_loaded {
+            self.pin_states = resolved_pins(self.root)
+                .into_iter()
+                .filter_map(|(identity, state)| state.is_object().then_some((identity, state)))
+                .collect();
+            self.pins_loaded = true;
+        }
+        if self.pin_states.is_empty() {
+            return;
+        }
+        let file = root.join("Package.resolved");
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            return;
+        };
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        let states = self.pin_states.clone();
+        if !merge_pin_states(&mut value, &states) {
+            return;
+        }
+        let Ok(text) = serde_json::to_string_pretty(&value) else {
+            return;
+        };
+        if let Err(e) = std::fs::write(&file, text + "\n") {
+            self.warn(format!("{}: {e}", file.display()));
+            return;
+        }
+        // The state carries the resolution the last run made, and SwiftPM
+        // keeps a checkout its manifest still answers: the rewritten file
+        // reaches the build only with the state dropped from under it.
+        let _ = std::fs::remove_file(scratch.join("workspace-state.json"));
     }
 
     /// The checkout of one package reference: cloned into the build's
@@ -3852,11 +3973,17 @@ fn collect_module_maps(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every object file under one directory, recursively: the code a package's
-/// build compiled, which is what its dynamic products are made of.
-fn collect_objects(dir: &Path, out: &mut Vec<PathBuf>) {
+/// The objects under one directory, keyed by the `.build` directory that
+/// names the target they were compiled for: the code a package's build made,
+/// module by module.
+fn collect_objects(dir: &Path, target: Option<&str>, out: &mut BTreeMap<String, Vec<PathBuf>>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if path.is_dir() {
             // A test bundle's objects answer no product's link: SwiftBuild
             // names the bundle's target after the package with a `-t`
@@ -3864,14 +3991,23 @@ fn collect_objects(dir: &Path, out: &mut Vec<PathBuf>) {
             // `core_encrypt_base64` - belong to no product. `swift build
             // --product` builds no test target; one left by a previous
             // build's test run must not leak into this build's link.
-            if !path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with("-t.build"))
-            {
-                collect_objects(&path, out);
+            if name.ends_with("-t.build") {
+                continue;
             }
+            // The directory that names a target owns the objects under it:
+            // `Logging.build` is Logging's code, wherever it was built -
+            // inside the Logging scratch, and inside paykit's, where
+            // the dependency's build sits beside the package's own.
+            let target = if name.ends_with(".build") {
+                name.as_str()
+            } else {
+                target.unwrap_or(&name)
+            };
+            collect_objects(&path, Some(target), out);
         } else if path.extension().is_some_and(|ext| ext == "o") {
-            out.push(path);
+            out.entry(target.unwrap_or(&name).to_owned())
+                .or_default()
+                .push(path);
         }
     }
 }
@@ -4946,6 +5082,63 @@ mod tests {
             pins.get("swift-collections").map(String::as_str),
             Some("af2dbc5")
         );
+    }
+
+    #[test]
+    fn a_packages_resolution_takes_the_workspaces_pins() {
+        // paykit's checkout pins swift-log 1.5.2, the version its own
+        // resolution answered; the workspace pins 1.4.0, and Xcode's one
+        // graph resolves every package to one version. The identities the
+        // two files share take the workspace's state - the `version` that
+        // answers the manifest's range and the `revision` the checkout
+        // moves to - and a pin the workspace has no answer for keeps its
+        // own.
+        let mut file: serde_json::Value = serde_json::from_str(
+            r#"{"pins":[
+                 {"identity":"swift-log","state":{"revision":"r152","version":"1.5.2"}},
+                 {"identity":"swift-collections","state":{"revision":"rc","version":"1.1.0"}}
+               ],"version":2}"#,
+        )
+        .unwrap();
+        let states: BTreeMap<String, serde_json::Value> = serde_json::from_str(
+            r#"{"swift-log":{"revision":"r140","version":"1.4.0","branch":null}}"#,
+        )
+        .unwrap();
+        assert!(merge_pin_states(&mut file, &states));
+        let pins = file["pins"].as_array().unwrap();
+        assert_eq!(pins[0]["state"]["version"], "1.4.0");
+        assert_eq!(pins[0]["state"]["revision"], "r140");
+        assert_eq!(pins[1]["state"]["version"], "1.1.0");
+        // The file answers the workspace already: a second merge moves
+        // nothing.
+        assert!(!merge_pin_states(&mut file, &states));
+    }
+
+    #[test]
+    fn package_objects_answer_by_the_target_that_built_them() {
+        // Each target's objects live under a directory naming it, a test
+        // bundle's objects answer no link, and a dependency's build sits
+        // inside the package's scratch beside the package's own: swift-log's
+        // Logging.build answers the Logging product's scratch and
+        // paykit's alike, and the merge hands one module's code to a
+        // link.
+        let root = tempfile::tempdir().unwrap();
+        let intermediates = root.path().join("out/Intermediates.noindex");
+        for dir in [
+            "swift-log.build/Release-iphoneos-arm64/Logging.build/Objects-normal/arm64",
+            "swift-log.build/Release-iphoneos-arm64/Logging-t.build/Objects-normal/arm64",
+        ] {
+            let dir = intermediates.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Logging.o"), "o").unwrap();
+        }
+        let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        collect_objects(&intermediates, None, &mut targets);
+        assert_eq!(
+            targets.keys().cloned().collect::<Vec<_>>(),
+            vec!["Logging.build".to_owned()]
+        );
+        assert_eq!(targets["Logging.build"].len(), 1);
     }
 
     #[test]
