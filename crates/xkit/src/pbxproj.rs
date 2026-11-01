@@ -1540,6 +1540,13 @@ impl Settings {
         self.path_setting("SWIFT_OBJC_BRIDGING_HEADER")
     }
 
+    /// The `GCC_PREFIX_HEADER` every compile of the target includes first,
+    /// whose macros answer the headers it reads - CocoaPods writes one per
+    /// pod, importing the platform's SDK so `TARGET_OS_*` is decided.
+    pub fn prefix_header(&self) -> Option<PathBuf> {
+        self.path_setting("GCC_PREFIX_HEADER")
+    }
+
     pub fn header_search_paths(&self) -> Vec<String> {
         self.list("HEADER_SEARCH_PATHS")
     }

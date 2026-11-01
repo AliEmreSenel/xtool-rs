@@ -1086,17 +1086,18 @@ impl<'a> Context<'a> {
     }
 
     /// Everything one compile, link or archive step of `target` reads.
-    fn job<'c>(&'c self, settings: &'c Settings, work: &'c Path, kind: TargetKind) -> Job<'c> {
+    fn job<'c>(&'c self, target: &'c Target, settings: &'c Settings, work: &'c Path) -> Job<'c> {
         let arch = self.arch.clone();
         let deployment = settings.deployment_target();
         Job {
             tools: self.tools,
             settings,
+            target,
             sdk: self.sdk,
             triple: triple(&arch, &deployment),
             arch,
             work,
-            kind,
+            kind: target.kind(),
             pkgs: &self.pkgs,
             products: &self.products,
         }
@@ -2114,7 +2115,7 @@ impl<'a> Context<'a> {
             match phase {
                 Phase::Sources { .. } => {
                     if !swift.is_empty() {
-                        let job = self.job(settings, work, target.kind());
+                        let job = self.job(target, settings, work);
                         let object =
                             work.join(format!("{}.o", module_name(&settings.product_name())));
                         job.compile_swift(&swift, &object, module.as_deref())?;
@@ -2168,7 +2169,7 @@ impl<'a> Context<'a> {
         // the programs that link it name it by.
         let install_name =
             (package == PackageType::Framework).then(|| format!("@rpath/{file_name}/{executable}"));
-        let job = self.job(settings, work, target.kind());
+        let job = self.job(target, settings, work);
         if swift.is_empty() {
             job.link_c(&objects, &links, &binary, install_name.as_deref())?;
         } else {
@@ -2225,7 +2226,7 @@ impl<'a> Context<'a> {
         let mut objects = Vec::new();
         if !swift.is_empty() {
             let object = work.join(format!("{}.o", module_name(&settings.product_name())));
-            let job = self.job(settings, work, target.kind());
+            let job = self.job(target, settings, work);
             job.compile_swift(&swift, &object, None)?;
             objects.push(object);
         }
@@ -2259,7 +2260,7 @@ impl<'a> Context<'a> {
                 }
             });
         }
-        let job = self.job(settings, work, target.kind());
+        let job = self.job(target, settings, work);
         job.archive(&objects, &out)?;
         Ok(Product::Path(out))
     }
@@ -2366,9 +2367,7 @@ impl<'a> Context<'a> {
     ) -> Result<Vec<PathBuf>> {
         match target.rule_for(source.kind) {
             Some(rule) => self.run_rule(target, source, &rule, settings, work),
-            None => Ok(vec![self
-                .job(settings, work, target.kind())
-                .compile(source)?]),
+            None => Ok(vec![self.job(target, settings, work).compile(source)?]),
         }
     }
 
@@ -2412,7 +2411,7 @@ impl<'a> Context<'a> {
             &rule_env(&source.path, &dir, &outputs),
         )?;
 
-        let job = self.job(settings, work, target.kind());
+        let job = self.job(target, settings, work);
         let mut objects = Vec::new();
         for output in outputs.into_iter().map(PathBuf::from) {
             let kind = pbxproj::file_type_of(&output);
@@ -2809,6 +2808,9 @@ fi
 struct Job<'a> {
     tools: &'a Tools,
     settings: &'a Settings,
+    /// The target being built: its phases say what the bundle carries, and
+    /// a framework's own Swift sources read the clang module that carries.
+    target: &'a Target<'a>,
     sdk: &'a SdkPaths,
     triple: String,
     arch: String,
@@ -2835,6 +2837,11 @@ impl Job<'_> {
         cmd.env_remove("SDKROOT");
         cmd.arg("-target").arg(&self.triple);
         cmd.arg("-isysroot").arg(&self.sdk.sdk);
+        // Xcode compiles a target's C-family sources with its prefix header
+        // included first, so the macros it declares answer the source.
+        if let Some(header) = self.settings.prefix_header() {
+            cmd.arg("-include").arg(header);
+        }
         cmd.arg("-c").arg(&source.path).arg("-o").arg(&object);
         // The C dialect is a C setting; ARC is only read by Objective-C, and
         // clang warns about it elsewhere.
@@ -2918,6 +2925,26 @@ impl Job<'_> {
         Ok(object)
     }
 
+    /// Whether the target's Swift sources compile against the clang module
+    /// of their own framework: a framework that defines a module needs the
+    /// umbrella header its module map declares - the `<Module>.h` its
+    /// Headers phase publishes, the same one `framework_headers` writes the
+    /// map around - and Xcode hands that module to swiftc as the target's
+    /// underlying module.
+    fn underlying_module(&self) -> bool {
+        self.kind == TargetKind::Framework && self.settings.flag("DEFINES_MODULE", false) && {
+            let module = module_name(&self.settings.product_name());
+            self.target
+                .public_headers(self.settings)
+                .iter()
+                .any(|header| {
+                    header
+                        .file_name()
+                        .is_some_and(|name| name == module.as_str())
+                })
+        }
+    }
+
     /// swiftc's flags for this target, up to the point the inputs are added.
     fn swift_base(&self) -> Command {
         let mut cmd = Command::new(&self.tools.swiftc);
@@ -2968,6 +2995,25 @@ impl Job<'_> {
         }
         if let Some(header) = self.settings.bridging_header() {
             cmd.arg("-import-objc-header").arg(header);
+        }
+        // Xcode hands the embedded clang importer the target's prefix
+        // header, so the macros it declares answer the C headers the module
+        // reads: MediaRTC's prefix header imports UIKit, which carries
+        // TargetConditionals.h, and its rtccore.h guards the iOS API with
+        // `#if defined(TARGET_OS_IOS)` - read without it, the guarded types
+        // are missing from scope entirely.
+        if let Some(header) = self.settings.prefix_header() {
+            clang_flag(&mut cmd, "-include", &header);
+        }
+        // A framework that defines a module compiles its Swift sources
+        // against that module, the way Xcode compiles a pod framework: the
+        // umbrella its module map declares - the `<Module>.h` its Headers
+        // phase publishes - reaches swiftc as the target's *underlying
+        // module*, so Foundation, which MediaRTC's umbrella imports,
+        // answers the `Thread`, `Data` and `Date` its sources import no
+        // Swift module for.
+        if self.underlying_module() {
+            cmd.arg("-import-underlying-module");
         }
         for condition in self.settings.swift_conditions() {
             cmd.arg("-D").arg(condition);
