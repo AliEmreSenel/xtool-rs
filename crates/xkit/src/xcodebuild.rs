@@ -3848,8 +3848,25 @@ fn declare_missing(header: &Path, text: &str) -> Result<bool> {
             continue;
         }
         seen.push(marker.clone());
+        // The selector the diagnostic names ends with its colon; the
+        // declaration spells each keyword with an `id` argument, the shape
+        // that answers a call of pointers, and an `id` return, the shape a
+        // void statement of a call accepts.
+        let mut words = String::from("(id)");
+        for (index, keyword) in selector
+            .split(':')
+            .filter(|keyword| !keyword.is_empty())
+            .enumerate()
+        {
+            if index > 0 {
+                words.push(' ');
+            }
+            words.push_str(keyword);
+            words.push_str(":(id)arg");
+            words.push_str(&index.to_string());
+        }
         additions.push_str(&format!(
-            "\n@interface {class} ({marker})\n- (void){selector}:;\n+ (void){selector}:;\n@end\n"
+            "\n@interface {class} ({marker})\n- {words};\n+ {words};\n@end\n"
         ));
     }
     if additions.is_empty() {
