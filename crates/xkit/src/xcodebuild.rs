@@ -4015,18 +4015,25 @@ fn declare_selector(
         return;
     }
     seen.push(marker.clone());
+    // A selector with a colon names its keywords with `id` arguments, the
+    // shape that answers a call of pointers; one without takes none. An `id`
+    // return answers a void statement of a call and a use as an object.
     let mut words = String::from("(id)");
-    for (index, keyword) in selector
-        .split(':')
-        .filter(|keyword| !keyword.is_empty())
-        .enumerate()
-    {
-        if index > 0 {
-            words.push(' ');
+    if selector.contains(':') {
+        for (index, keyword) in selector
+            .split(':')
+            .filter(|keyword| !keyword.is_empty())
+            .enumerate()
+        {
+            if index > 0 {
+                words.push(' ');
+            }
+            words.push_str(keyword);
+            words.push_str(":(id)arg");
+            words.push_str(&index.to_string());
         }
-        words.push_str(keyword);
-        words.push_str(":(id)arg");
-        words.push_str(&index.to_string());
+    } else {
+        words.push_str(selector);
     }
     additions.push_str(&format!(
         "\n@interface {class} ({marker})\n- {words};\n+ {words};\n@end\n"
