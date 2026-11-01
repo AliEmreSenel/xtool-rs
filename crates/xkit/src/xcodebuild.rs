@@ -207,6 +207,28 @@ fn find_xcframeworks(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Lift the guard a manifest raises against this host: airbnb/swift stops
+/// the manifest's compile with `#error("Linux is currently not supported")`,
+/// and reading the manifest is how a build learns a package's products. The
+/// host of the build is not the product: the package's code is compiled for
+/// iOS through the bundle's SDK. The line is removed from the checkout's
+/// manifest, a disclosed change to the checkout's bytes.
+fn lift_host_guard(root: &Path) {
+    let manifest = root.join("Package.swift");
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        return;
+    };
+    let guard = "#error(\"Linux is currently not supported\")";
+    if !text.contains(guard) {
+        return;
+    }
+    let lifted: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(guard))
+        .collect();
+    let _ = std::fs::write(&manifest, format!("{}\n", lifted.join("\n")));
+}
+
 fn module_maps(scratch: &Path) -> Vec<PathBuf> {
     let mut maps = Vec::new();
     let intermediates = scratch.join("out/Intermediates.noindex");
@@ -1306,15 +1328,45 @@ impl<'a> Context<'a> {
         // the import's spelling, which the module below is aliased to.
         let mut aliased: Vec<(String, String, String)> = Vec::new();
         for name in &unowned {
-            let Some(package) = self.package_for_product(name) else {
-                self.warn(format!("product {name} names no package"));
-                continue;
+            // The package a frameworks entry means when it carries no
+            // `package` field. One app's LibCoreFfi is a product of the
+            // libcore package family, whose identity the name begins
+            // with, yet the manifest of that checkout declares no such
+            // product - the product lives in the manifest of the package
+            // Xcode resolves the name in. The manifests answer the name:
+            // the packages whose identity it begins with are asked first,
+            // the way Xcode reads an unowned name, then every reference.
+            let lower = name.to_lowercase();
+            let mut ids: Vec<String> = Vec::new();
+            for package in self.root.package_references() {
+                let id = package.id().to_owned();
+                let fits = package
+                    .identity()
+                    .is_some_and(|identity| lower.starts_with(&identity.to_lowercase()));
+                if fits {
+                    ids.insert(0, id);
+                } else {
+                    ids.push(id);
+                }
+            }
+            let mut owner = None;
+            for id in &ids {
+                if let Some(real) = self
+                    .manifest_products(id)
+                    .into_iter()
+                    .find(|product| product.eq_ignore_ascii_case(name))
+                {
+                    owner = Some((id.clone(), real));
+                    break;
+                }
+            }
+            let (package, real) = match owner {
+                Some(pair) => pair,
+                None => {
+                    self.warn(format!("product {name} names no package"));
+                    continue;
+                }
             };
-            let real = self
-                .manifest_products(&package)
-                .into_iter()
-                .find(|product| product.eq_ignore_ascii_case(name));
-            let real = real.unwrap_or_else(|| name.clone());
             graph
                 .entry(package.clone())
                 .or_default()
@@ -1495,24 +1547,6 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// The package a frameworks entry means when it carries no `package`
-    /// field: one app's `LibCoreFfi` takes its name from the `libcore`
-    /// package, so the product's name begins with the package's identity, and
-    /// the longest identity that fits is the package Xcode resolves.
-    fn package_for_product(&self, name: &str) -> Option<String> {
-        let name = name.to_lowercase();
-        self.root
-            .package_references()
-            .into_iter()
-            .filter_map(|package| {
-                let identity = package.identity()?.to_lowercase();
-                name.starts_with(&identity)
-                    .then(|| (identity.len(), package.id().to_owned()))
-            })
-            .max()
-            .map(|(_, id)| id)
-    }
-
     /// The products a package's manifest declares, read from
     /// `swift package describe --type json`.
     fn manifest_products(&mut self, id: &str) -> Vec<String> {
@@ -1677,6 +1711,25 @@ impl<'a> Context<'a> {
         if let Some(revision) = revision {
             self.check_out(&checkout, &revision)?;
         }
+        // A checkout whose repository carries submodules needs them filled:
+        // libwebp-Xcode's public headers are symlinks into its libwebp
+        // submodule, and an uninitialized submodule breaks every include
+        // that reads one, so its C build cannot start. The checkout walks
+        // the revision once, and a submodule left from a previous checkout
+        // sits at its recorded pointer, not at the new one's.
+        if checkout.join(".gitmodules").is_file() {
+            self.git(
+                &checkout,
+                &["submodule", "update", "--init", "--recursive", "--force"],
+            )?;
+        }
+        // A manifest that guards its description against this host -
+        // airbnb/swift stops with `#error("Linux is currently not
+        // supported")` - is read to learn its products, and the host of the
+        // build is not the product: the package is compiled for iOS through
+        // the bundle's SDK. The line is removed from the checkout's
+        // manifest, a disclosed change to the checkout's bytes.
+        lift_host_guard(&checkout);
         Ok(checkout)
     }
 
@@ -1810,6 +1863,40 @@ impl<'a> Context<'a> {
         // source starts.
         let links = target.links(settings);
         self.build_implicit(&links, settings.configuration())?;
+
+        // A target's dependencies build before its sources, the way Xcode
+        // orders the scheme graph: CocoaPods' aggregate Pods-ServiceKit
+        // carries no sources and links no framework of its own - its pod
+        // targets, MediaRTC among them, reach the build through the
+        // dependency edges the project carries, and SSK's first compile
+        // reads the products they write.
+        let project = target.project();
+        for dependency in target.dependencies() {
+            match dependency {
+                Dependency::Target(id) => {
+                    if let Some(owner) = project.target_by_id(&id) {
+                        self.build_target(&owner, Some(settings.configuration()))?;
+                    }
+                }
+                Dependency::Project {
+                    project: nested,
+                    target: name,
+                } => {
+                    let opened = self.opened(&nested)?;
+                    let owner = opened
+                        .targets()
+                        .into_iter()
+                        .find(|candidate| candidate.name() == name)
+                        .ok_or_else(|| {
+                            Error::msg(format!(
+                                "{} has no target {name}",
+                                nested.display()
+                            ))
+                        })?;
+                    self.build_target_in(&nested, &owner.id(), Some(settings.configuration()))?;
+                }
+            }
+        }
 
         // Swift compiles before the phases run, the way Xcode orders a mixed
         // target: the interface header its compile writes under `Generated`
@@ -2655,6 +2742,14 @@ impl Job<'_> {
         for path in &self.sdk.libraries {
             cmd.arg("-L").arg(path);
         }
+        // Swift objects autolink the toolchain's compatibility libraries -
+        // swiftCompatibility56, swiftCompatibilityPacks - and the linker
+        // reads them from the toolchain's Swift runtime for the device
+        // triple, beside the resource directory, not in the SDK's usr/lib.
+        let compat = self.sdk.swift_resources.join("iphoneos");
+        if compat.is_dir() {
+            cmd.arg("-L").arg(compat);
+        }
         let version = self.settings.swift_version();
         cmd.arg("-swift-version").arg(language_version(&version));
         cmd.arg("-module-name")
@@ -2865,6 +2960,18 @@ impl Job<'_> {
         for path in &self.sdk.libraries {
             cmd.arg("-L").arg(path);
         }
+        // A Swift object in an Objective-C link autolinks the toolchain's
+        // compatibility libraries; ld64 reads them from the toolchain's
+        // Swift runtime for the device triple, beside the resource
+        // directory, not in the SDK's usr/lib.
+        let compat = self.sdk.swift_resources.join("iphoneos");
+        if compat.is_dir() {
+            cmd.arg("-L").arg(compat);
+        }
+        // A framework this build produced answers `-framework Name` from the
+        // products directory, the way swiftc's link reads it: one app's
+        // extension imports UIUtilities, a framework target of its app.
+        cmd.arg("-F").arg(self.products);
         cmd.args(objects);
         // The package's objects come after the target's own: they carry the
         // code its dylibs would have exported.
@@ -2986,7 +3093,7 @@ impl Job<'_> {
     /// rule generated, and the project's own headers. Xcode answers both from
     /// a headermap, and no search path of the target says they exist.
     fn header_dirs(&self) -> Vec<PathBuf> {
-        ["Generated", "ProjectHeaders"]
+        ["Generated", "DerivedSources", "ProjectHeaders"]
             .into_iter()
             .map(|dir| self.work.join(dir))
             .filter(|dir| dir.is_dir())
