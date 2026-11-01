@@ -1120,7 +1120,6 @@ impl<'a> Context<'a> {
                         }),
                 )
                 .collect::<BTreeSet<String>>();
-            let mut dynamic = false;
             for name in &names {
                 let stem = dir.join(format!("lib{name}"));
                 let archive = stem.with_extension("a");
@@ -1145,14 +1144,12 @@ impl<'a> Context<'a> {
                     flags.lib_dirs.push(dir.clone());
                     flags.libs.push(name.clone());
                     flags.dylibs.push(dylib);
-                    dynamic = true;
                 } else if so.is_file() {
                     // The stack names Mach-O dylibs `lib<name>.so`, the naming
                     // the Android toolchain has always used.
                     flags.lib_dirs.push(dir.clone());
                     flags.libs.push(name.clone());
                     flags.dylibs.push(so);
-                    dynamic = true;
                 } else if let Some(framework) = framework {
                     // A binary target arrives as a framework bundle: the driver
                     // links it by name from the directory that holds it, and
@@ -1162,7 +1159,6 @@ impl<'a> Context<'a> {
                         .push(framework.parent().unwrap_or(dir.as_path()).to_path_buf());
                     self.alias_framework(&framework);
                     flags.frameworks.push(framework);
-                    dynamic = true;
                 } else {
                     self.warn(format!("the package build has no product named {name}"));
                 }
@@ -1171,14 +1167,16 @@ impl<'a> Context<'a> {
             // links for iOS, so an app binary cannot bind their symbols at a
             // dynamic link; it takes the package's code statically instead.
             // Every object the build compiled is under the intermediates,
-            // dependency targets included: the product's whole closure.
-            if dynamic {
-                if let Some(done) = self.package_builds.get(&id) {
-                    collect_objects(
-                        &done.scratch.join("out/Intermediates.noindex"),
-                        &mut flags.objects,
-                    );
-                }
+            // dependency targets included, and the app links a product's
+            // whole closure: a source imports a dependency target by name -
+            // OrderedCollections behind Collections - and its code is in no
+            // product's archive. The graph's walk below skips the declared
+            // ids, so no object enters the link twice.
+            if let Some(done) = self.package_builds.get(&id) {
+                collect_objects(
+                    &done.scratch.join("out/Intermediates.noindex"),
+                    &mut flags.objects,
+                );
             }
         }
         // Xcode compiles every target with the workspace's whole package
@@ -1216,7 +1214,15 @@ impl<'a> Context<'a> {
             if includes.is_dir() {
                 flags.includes.push(includes);
             }
-            flags.module_maps.extend(module_maps(&scratch));
+            let generated = module_maps(&scratch);
+            // A graph package's public headers answer every compile, the way
+            // Xcode hands a target the umbrella directory of every module
+            // map in the workspace's graph: an angle include of a package
+            // the target's phases do not declare resolves all the same.
+            for map in &generated {
+                flags.includes.extend(public_header_dirs(map));
+            }
+            flags.module_maps.extend(generated);
             for map in &maps {
                 if let Some(parent) = map.parent() {
                     flags.includes.push(parent.to_path_buf());
@@ -1363,29 +1369,36 @@ impl<'a> Context<'a> {
             }
         }
         let swift = toolchain::swift_binary()?;
-        let mut cmd = Command::new(&swift);
-        cmd.args(toolchain::build_args(
-            &root,
-            toolchain::IOS_TRIPLE,
-            configuration,
-            &[],
-        ));
-        cmd.arg("--scratch-path").arg(&scratch);
+        let platforms = self.sdk.bundle.join("Developer/Platforms");
+        // The engine builds the closure of the last `--product` of one
+        // invocation and keeps what the earlier runs wrote, so a package's
+        // products are built one per run: every product's closure joins the
+        // scratch, and a product's dependency targets come with it -
+        // Collections brings OrderedCollections, the way Xcode builds the
+        // closure of every product a target declares.
         for name in &all {
-            cmd.arg("--product").arg(name);
+            let mut cmd = Command::new(&swift);
+            cmd.args(toolchain::build_args(
+                &root,
+                toolchain::IOS_TRIPLE,
+                configuration,
+                &[],
+            ));
+            cmd.arg("--scratch-path")
+                .arg(&scratch)
+                .arg("--product")
+                .arg(name);
+            cmd.current_dir(&root);
+            // An inherited macOS SDKROOT makes the driver pick the wrong target.
+            cmd.env_remove("SDKROOT");
+            // SwiftBuild registers the platforms it finds in the toolchain's
+            // developer directory, and the Swift toolchain's carries none on
+            // Linux: the bundle's own platform manifests are added through
+            // this variable, the way Xcode's extra platform folders are on
+            // macOS.
+            cmd.env("XCODE_EXTRA_PLATFORM_FOLDERS", &platforms);
+            run(&mut cmd, "swift build")?;
         }
-        cmd.current_dir(&root);
-        // An inherited macOS SDKROOT makes the driver pick the wrong target.
-        cmd.env_remove("SDKROOT");
-        // SwiftBuild registers the platforms it finds in the toolchain's
-        // developer directory, and the Swift toolchain's carries none on
-        // Linux: the bundle's own platform manifests are added through this
-        // variable, the way Xcode's extra platform folders are on macOS.
-        cmd.env(
-            "XCODE_EXTRA_PLATFORM_FOLDERS",
-            self.sdk.bundle.join("Developer/Platforms"),
-        );
-        run(&mut cmd, "swift build")?;
         let dir = product_dir(&scratch, configuration)?;
         self.package_builds.insert(
             id.to_owned(),
