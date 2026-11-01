@@ -2099,6 +2099,17 @@ exec "$BIN/$tool" "$@"
     /// how an app extension lands in `PlugIns`.
     fn copy_files(&mut self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
         for (file, directory) in target.copied_files(settings) {
+            // A copied product no dependency builds, the extension an app
+            // copies into its bundle, is built first: a copy phase reads what
+            // it copies, the way a link reads the library build_implicit
+            // builds. A producer already built answers at once.
+            if let Some(owner) = file
+                .file_name()
+                .and_then(|name| self.producers.get(&name.to_string_lossy().into_owned()))
+                .cloned()
+            {
+                self.build_target_in(&owner.0, &owner.1, Some(settings.configuration()))?;
+            }
             let base = dir.join(&directory);
             std::fs::create_dir_all(&base)?;
             copy_into(&file, &base)?;
@@ -3220,7 +3231,7 @@ mod tests {
     #[test]
     fn a_copy_destination_is_a_folder_in_the_bundle() {
         assert_eq!(copy_destination("", 13), "PlugIns");
-        assert_eq!(copy_destination("", 16), "Frameworks");
+        assert_eq!(copy_destination("", 16), "", "products dir is the bundle");
     }
 
     #[test]

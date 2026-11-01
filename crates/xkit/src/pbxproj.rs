@@ -876,7 +876,10 @@ impl<'a> Target<'a> {
             else {
                 continue;
             };
-            let dir = copy_destination(&dst_path, dst_subfolder_spec);
+            // `dstPath` names its folder through settings: an app copies its
+            // foundation extensions to `$(EXTENSIONS_FOLDER_PATH)`, which only
+            // resolves after expansion.
+            let dir = copy_destination(&settings.expand(&dst_path, 0), dst_subfolder_spec);
             for file in files {
                 if let Some(path) = file.file_ref().and_then(|f| f.resolve(&locator)) {
                     out.push((path, dir.clone()));
@@ -1130,6 +1133,7 @@ fn builtin_vars(
         ("PRODUCT_NAME", target.product_name()),
         ("EXECUTABLE_NAME", target.product_name()),
         ("IPHONEOS_DEPLOYMENT_TARGET", crate::pack::MIN_OS_VERSION),
+        ("EXTENSIONS_FOLDER_PATH", "Extensions"),
         ("SWIFT_VERSION", "5.0"),
         ("ARCHS", "arm64"),
         ("DEVELOPMENT_LANGUAGE", "en"),
@@ -2092,14 +2096,16 @@ pub fn parse_xcconfig(path: &Path, out: &mut Dictionary, visited: &mut Vec<PathB
 
 /// Where a CopyFiles phase puts its files inside the bundle. The spec names a
 /// standard folder and `dstPath` hangs below it, which is how an app extension
-/// (spec 13) lands in `PlugIns` and a framework (16) in `Frameworks`.
+/// (spec 13) lands in `PlugIns` and a framework (7/10) in `Frameworks`. Spec
+/// 16 is the products directory, which for a bundled product is the bundle
+/// root itself, so foundation extensions reach it through their `dstPath`.
 pub fn copy_destination(dst_path: &str, subfolder_spec: i64) -> String {
     let base = match subfolder_spec {
         // An absolute `dstPath` is the destination, taken whole.
         0 => return dst_path.to_owned(),
-        1 | 6 | 15 => "",
+        1 | 6 | 15 | 16 => "",
         13 => "PlugIns",
-        7 | 10 | 16 => "Frameworks",
+        7 | 10 => "Frameworks",
         11 => "SharedSupport",
         12 => "Applications",
         14 => "Scripts",
@@ -2616,7 +2622,7 @@ mod tests {
             "/usr/share/man/man1/"
         );
         assert_eq!(copy_destination("", 13), "PlugIns");
-        assert_eq!(copy_destination("", 16), "Frameworks");
+        assert_eq!(copy_destination("", 16), "", "products dir is the bundle");
         assert_eq!(copy_destination("Assets", 1), "Assets");
         assert_eq!(copy_destination("", 6), "");
     }
