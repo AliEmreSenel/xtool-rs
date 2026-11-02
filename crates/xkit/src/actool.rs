@@ -402,7 +402,7 @@ pub fn walk(dir: &Path) -> Result<Vec<Asset>> {
                 .and_then(|v| v.get(0))
                 .and_then(|v| v.get("name"))
                 .and_then(|v| v.as_str())
-                .map_or(0, |n| appearance_id(n));
+                .map_or(0, appearance_id);
             let scale = item
                 .get("scale")
                 .and_then(|v| v.as_str())
