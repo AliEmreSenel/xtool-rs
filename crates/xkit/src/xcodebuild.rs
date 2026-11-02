@@ -1575,6 +1575,10 @@ impl<'a> Context<'a> {
         // with the outer target's flags, and restores them when it returns.
         let pkgs = self.package_flags(target, &settings, configuration);
         let outer = std::mem::replace(&mut self.pkgs, pkgs);
+        // A package's headers answer the project's bare includes too, and its
+        // module maps are known only now that the packages are built: the
+        // links above ran without them, and this fills in what they carry.
+        self.expose_headers(target.project(), &work, configuration)?;
         let product = match kind {
             TargetKind::App => self.bundle(target, &settings, &work, PackageType::App),
             TargetKind::AppExtension => {
