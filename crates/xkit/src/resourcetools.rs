@@ -1,29 +1,38 @@
-//! The resource tools SwiftBuild asks for and Linux does not carry.
+//! The string-catalog compiler SwiftBuild asks for and Linux does not carry.
 //!
-//! swift-build's SwiftBuild backend compiles a package's assets, interfaces
-//! and string catalogs with `actool`, `ibtool` and `xcstringstool` - tools of
-//! the macOS toolchain - and it looks for a bare tool name in the package
-//! root. With nothing there the whole package's build fails, and the app that
-//! imports the package loses a module: a wall no source of the app can move.
-//! A package's code builds without compiled resources, so xtool leaves a
-//! stub in the checkout: it answers the tool's version probe as the real tool
-//! does, and a compile writes the outputs its task declared - a compiled
-//! catalog's archive, an interface's nib, a string catalog's per-language
-//! strings. Their contents only matter at run time, to a bundle that carries
-//! them; a compile needs the files to exist.
+//! swift-build's SwiftBuild backend compiles a package's string catalogs with
+//! `xcstringstool`, a tool of the macOS toolchain, and it looks for a bare
+//! tool name in the package root. With nothing there the whole package's
+//! build fails, and the app that imports the package loses a module. A
+//! string catalog is JSON, and its compile is a transformation the catalog's
+//! bytes answer: every key and every localization becomes an entry of the
+//! `.strings` file Foundation reads, and a plural key becomes the
+//! `.stringsdict` a language's plural rules count with. xtool carries that
+//! compiler here, standing as `xcstringstool`.
+//!
+//! Asset catalogs and interface files are compiled by Apple's `actool` and
+//! `ibtool` into binary formats of Apple's own, which no open compiler here
+//! answers. This module carries neither: a build that needs one fails,
+//! naming the tool and the file, and the bundle stays unbuilt rather than
+//! false.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::{Error, Result};
 
-/// The tools SwiftBuild spawns by bare name for a package's resources.
-pub const TOOLS: [&str; 3] = ["actool", "ibtool", "xcstringstool"];
+/// The tool SwiftBuild spawns by bare name for a package's resources, and
+/// xtool compiles for real.
+pub const TOOLS: [&str; 1] = ["xcstringstool"];
 
-/// Install one stub per tool in the package root: a script that answers as
+/// The compiler's own version, as the probe prints it.
+const VERSION: &str = "xcstringstool version xtool-1.0\n";
+
+/// Install the compiler in the package root: a script that answers as
 /// `program` tells it to, under the tool's own name.
 ///
-/// A stub that is already there is left standing. Writing in place truncates
+/// A tool that is already there is left standing. Writing in place truncates
 /// the file first, and the new file carries the default mode until the
 /// chmod: a spawn that lands inside that window reports the tool as "not an
 /// executable file", which fails the package build of whichever build
@@ -46,7 +55,7 @@ pub fn install(root: &Path, program: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Install the stubs in every checkout of a build's SourcePackages. A
+/// Install the compiler in every checkout of a build's SourcePackages. A
 /// package's build compiles the targets of the packages it depends on, and
 /// SwiftBuild spawns the tool from the root of the dependency being built -
 /// not only from the root the build was asked for.
@@ -63,26 +72,28 @@ pub fn install_all(checkouts: &Path, program: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Answer one tool's invocation: `xtool __resource-tool actool --version ...`.
+/// Answer one tool's invocation: `xtool __resource-tool xcstringstool ...`.
 pub fn run(tool: &str, args: &[String]) -> Result<()> {
-    match tool {
-        "actool" | "ibtool" | "xcstringstool" => {}
-        other => return Err(Error::msg(format!("no resource tool answers as {other}"))),
+    if tool != "xcstringstool" {
+        return Err(Error::msg(format!(
+            "no tool answers as {tool}: an asset catalog needs Apple's actool, an \
+             interface needs Apple's ibtool, and this host carries neither"
+        )));
     }
     if args.iter().any(|arg| arg == "--version") {
-        print!("{}", version(tool));
+        print!("{VERSION}");
         return Ok(());
     }
-    // The Info.plist fragment every resource task is told to leave behind,
-    // for bundle keys this build's Info.plist assembles without it.
+    // The Info.plist fragment the compile task is told to leave behind, for
+    // the bundle's plist assembly to merge. A string catalog adds no
+    // bundle keys, so the fragment is an empty dict.
     if let Some(path) = value(args, "--output-partial-info-plist") {
         std::fs::write(path, EMPTY_PLIST)?;
     }
-    match tool {
-        "actool" => catalog(args),
-        "ibtool" => interface(args),
-        _ => strings(args),
+    if args.iter().any(|arg| arg == "generate-symbols") {
+        return symbols(args);
     }
+    compile(args)
 }
 
 /// The argument after `flag`, as the tool was given it.
@@ -93,121 +104,119 @@ fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// An asset catalog's compile: the archive the task declares, in the
-/// directory it was told to write, and the dependency file naming what the
-/// catalog was built from - the link task reads it, and fails on its absence.
-fn catalog(args: &[String]) -> Result<()> {
-    let Some(dir) = value(args, "--compile") else {
-        return Ok(());
-    };
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(Path::new(dir).join("Assets.car"), "")?;
-    if let Some(path) = value(args, "--export-dependency-info") {
-        // The build system reads this file in llbuild's binary dep-info
-        // format: records of (opcode, NUL-terminated operand), the version
-        // record first, the whole file NUL-terminated. An empty file fails
-        // that parser and fails the task, so write the smallest valid one:
-        // a producer version and no dependencies to track.
-        std::fs::write(path, b"\0actool-15.4\0")?;
-    }
-    // The symbols task names its generated files with these flags; the
-    // module's Swift compile lists the Swift source among its inputs, so
-    // leave a compilable file at every path. A catalog that names no
-    // symbols compiles to a source with no declarations.
-    for flag in [
-        "--generate-swift-asset-symbols",
-        "--generate-objc-asset-symbols",
-        "--generate-asset-symbol-index",
-        "--generate-asset-symbol-backwards-deployment-support",
-    ] {
-        let Some(path) = value(args, flag) else {
-            continue;
-        };
-        if let Some(parent) = Path::new(path).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let source = matches!(
-            Path::new(path).extension().and_then(|ext| ext.to_str()),
-            Some("swift") | Some("h")
-        );
-        std::fs::write(
-            path,
-            if source {
-                "// xtool: no asset symbols.\n"
-            } else {
-                "{}"
-            },
-        )?;
-    }
-    Ok(())
+fn read(path: &Path) -> Result<serde_json::Value> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+    serde_json::from_str(&text).map_err(|e| Error::msg(format!("{path:?} is not JSON: {e}")))
 }
 
-/// An interface's compile: a nib for a xib, a directory of plists for a
-/// storyboard. The task's declared output is the file it names.
-fn interface(args: &[String]) -> Result<()> {
-    let Some(out) = value(args, "--compile") else {
-        return Ok(());
-    };
-    let path = Path::new(out);
-    if path.extension().is_some_and(|ext| ext == "storyboardc") {
-        std::fs::create_dir_all(path)?;
-        std::fs::write(path.join("Info.plist"), EMPTY_PLIST)?;
-        std::fs::write(path.join("PkgInfo"), "ibTO")?;
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, "")?;
-    Ok(())
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// A string catalog's compile: one `.strings` per language the catalog
-/// declares, in the layouts Xcode's naming has for them. The dry run is a
-/// probe: it reads the catalog and writes nothing. The symbol generation is
-/// a different verb: the module's compile lists the Swift source it names,
-/// so leave a compilable file at that path.
-fn strings(args: &[String]) -> Result<()> {
+/// The keys a catalog carries, in the sorted order serde_json's map gives.
+fn entries(catalog: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    catalog
+        .get("strings")
+        .and_then(|v| v.as_object())
+        .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// A catalog's compile, `xcstringstool compile`: one `.strings` per language,
+/// in the layouts Xcode's naming has for them, and one `.stringsdict` per
+/// language a plural key counts with. The dry run is a probe: it reads the
+/// catalog and writes nothing.
+fn compile(args: &[String]) -> Result<()> {
     let Some(dir) = value(args, "--output-directory") else {
         return Ok(());
     };
-    if args.iter().any(|arg| arg == "--dry-run") {
-        return Ok(());
-    }
-    if args.iter().any(|arg| arg == "generate-symbols") {
-        // The task names its output after the catalog, in the directory it
-        // was given. A catalog whose code uses no symbols compiles to a
-        // source with no declarations.
-        for input in args.iter().filter(|arg| arg.ends_with(".xcstrings")) {
-            let base = Path::new(input.as_str())
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            std::fs::create_dir_all(dir)?;
-            std::fs::write(
-                Path::new(dir).join(format!("GeneratedStringSymbols_{base}.swift")),
-                "// xtool: no string symbols.\n",
-            )?;
-        }
-        return Ok(());
-    }
+    let dry_run = args.iter().any(|arg| arg == "--dry-run");
     for input in args.iter().filter(|arg| arg.ends_with(".xcstrings")) {
-        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input)?)
-            .map_err(|e| Error::msg(format!("{input} is not readable: {e}")))?;
-        let base = Path::new(input.as_str())
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let catalog = read(Path::new(input.as_str()))?;
+        let base = stem(Path::new(input.as_str()));
+        let source = catalog
+            .get("sourceLanguage")
+            .and_then(|value| value.as_str())
+            .unwrap_or("en");
         for language in languages(&catalog) {
+            let mut plain: Vec<(String, String, Option<String>)> = Vec::new();
+            let mut plurals: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+            for (key, entry) in entries(&catalog) {
+                // A key the catalog marks stale is not compiled: the
+                // source no longer calls it.
+                if entry.get("extractionState").and_then(|v| v.as_str()) == Some("stale") {
+                    continue;
+                }
+                let loc = entry
+                    .get("localizations")
+                    .and_then(|v| v.get(language.as_str()));
+                let variants = loc
+                    .and_then(|v| v.get("variants"))
+                    .and_then(|v| v.as_object())
+                    .map(|map| {
+                        map.iter()
+                            .filter_map(|(category, variant)| {
+                                variant
+                                    .get("stringUnit")?
+                                    .get("value")?
+                                    .as_str()
+                                    .map(|value| (category.clone(), value.to_owned()))
+                            })
+                            .collect::<BTreeMap<_, _>>()
+                    })
+                    .filter(|map: &BTreeMap<String, String>| !map.is_empty());
+                if let Some(map) = variants {
+                    plurals.push((key, map));
+                    continue;
+                }
+                let value = loc
+                    .and_then(|v| v.get("stringUnit"))
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    // The source language keeps the key as its value when
+                    // the catalog carries none.
+                    .or_else(|| (language == source).then(|| key.clone()));
+                let Some(value) = value else { continue };
+                let comment = entry
+                    .get("comments")
+                    .and_then(|v| v.as_array())
+                    .and_then(|list| list.first())
+                    .and_then(|c| c.get("value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                plain.push((key, value, comment));
+            }
+            if plain.is_empty() && plurals.is_empty() {
+                continue;
+            }
+            if dry_run {
+                continue;
+            }
             let lproj = Path::new(dir).join(format!("{language}.lproj"));
             std::fs::create_dir_all(&lproj)?;
-            std::fs::write(lproj.join(format!("{base}.strings")), "")?;
-            std::fs::write(
-                Path::new(dir).join(format!("{base}.{language}.strings")),
-                "",
-            )?;
+            if !plain.is_empty() {
+                let text = strings_text(&plain);
+                // The layout a bundle's copy reads, and the flat layout
+                // the build's own naming has for the same file.
+                std::fs::write(lproj.join(format!("{base}.strings")), &text)?;
+                std::fs::write(
+                    Path::new(dir).join(format!("{base}.{language}.strings")),
+                    &text,
+                )?;
+            }
+            if !plurals.is_empty() {
+                let text = stringsdict_text(&plurals, &language)?;
+                std::fs::write(lproj.join(format!("{base}.stringsdict")), &text)?;
+                std::fs::write(
+                    Path::new(dir).join(format!("{base}.{language}.stringsdict")),
+                    &text,
+                )?;
+            }
         }
     }
     Ok(())
@@ -239,38 +248,205 @@ fn languages(catalog: &serde_json::Value) -> Vec<String> {
     list
 }
 
-/// The tool's own version probe answer, in the format the probe asks for.
-///
-/// The build decodes the answer into its own record, not into a free dict:
-/// it looks for a dict keyed by the tool's name - `com.apple.actool.version`
-/// for the tool standing as `actool` - and reads the two versions under it.
-/// An answer carrying the keys the old tool printed (`productVersion` and
-/// friends) is a record it cannot find, and the package build dies with
-/// "Failed to decode version info". A string catalog's tool is not probed
-/// this way, so it answers a plain line.
-fn version(tool: &str) -> String {
-    match tool {
-        "xcstringstool" => "xcstringstool version 15.4 (15F31d)\n".to_owned(),
-        _ => format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>com.apple.{tool}.version</key>
-	<dict>
-		<key>bundle-version</key>
-		<string>15.4</string>
-		<key>short-bundle-version</key>
-		<string>15.4</string>
-	</dict>
-</dict>
-</plist>
-"#
-        ),
+/// One language's `.strings`: the OpenStep text Foundation reads, every
+/// entry under the comment the catalog carries.
+fn strings_text(entries: &[(String, String, Option<String>)]) -> String {
+    let mut text = String::new();
+    for (key, value, comment) in entries {
+        if let Some(comment) = comment {
+            text.push_str(&format!("/* {} */\n", comment.replace("*/", "* /")));
+        }
+        text.push_str(&format!("\"{}\" = \"{}\";\n", escape(key), escape(value)));
+    }
+    text
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// One language's `.stringsdict`: the YAML plist a plural count reads, each
+/// key under the variants its language's plural rules count with.
+fn stringsdict_text(
+    plurals: &[(String, BTreeMap<String, String>)],
+    language: &str,
+) -> Result<String> {
+    let keep = categories(language);
+    let mut file = serde_json::Map::new();
+    for (key, variants) in plurals {
+        let mut strings = serde_json::Map::new();
+        for (category, value) in variants {
+            if keep.is_empty() || keep.iter().any(|c| c == category) {
+                strings.insert(category.clone(), serde_json::Value::String(value.clone()));
+            }
+        }
+        if strings.is_empty() {
+            continue;
+        }
+        let mut entry = serde_json::Map::new();
+        entry.insert("strings".to_owned(), serde_json::Value::Object(strings));
+        // The token the count is read as: the argument's own value.
+        entry.insert(
+            "singular".to_owned(),
+            serde_json::Value::String("%@".to_owned()),
+        );
+        file.insert(key.clone(), serde_json::Value::Object(entry));
+    }
+    let body = serde_yaml::to_string(&serde_json::Value::Object(file))
+        .map_err(|e| Error::msg(format!("stringsdict is not writable: {e}")))?;
+    Ok(format!("%YAML 1.2\n---\n{body}"))
+}
+
+/// The CLDR cardinal categories one language counts with. A language the
+/// table does not carry keeps the variants its catalog spells.
+fn categories(language: &str) -> &'static [&'static str] {
+    match language.split(['-', '_']).next().unwrap_or(language) {
+        "az" | "bm" | "bo" | "dz" | "ia" | "id" | "ig" | "jbo" | "ja" | "km" | "ko" | "ln"
+        | "lo" | "mg" | "mi" | "ms" | "my" | "su" | "th" | "tn" | "vi" | "wo" | "zh" => &["other"],
+        "af" | "bg" | "bn" | "da" | "de" | "el" | "en" | "es" | "et" | "eu" | "fa" | "fi"
+        | "gl" | "gu" | "ha" | "hu" | "is" | "it" | "ka" | "kk" | "kn" | "ku" | "ml" | "mn"
+        | "nb" | "nl" | "nn" | "no" | "om" | "or" | "pa" | "pt" | "so" | "sq" | "sv" | "sw"
+        | "ta" | "te" | "tk" | "tr" | "ur" | "uz" | "yo" | "zu" => &["one", "other"],
+        "ar" => &["zero", "one", "two", "few", "many", "other"],
+        "bs" | "cs" | "hr" | "pl" | "ru" | "sh" | "sk" | "sr" | "uk" => {
+            &["one", "few", "many", "other"]
+        }
+        "fr" => &["one", "many", "other"],
+        "he" => &["one", "two", "many", "other"],
+        "lt" | "ro" => &["one", "few", "other"],
+        "mt" => &["one", "few", "many", "other"],
+        "ga" => &["one", "two", "few", "many", "other"],
+        _ => &[],
     }
 }
 
-/// The partial Info.plist a resource compile leaves for the bundle's plist.
+/// The symbols generation, `xcstringstool generate-symbols`: one Swift
+/// source, one declaration per key, as the module's compile lists it.
+fn symbols(args: &[String]) -> Result<()> {
+    let Some(dir) = value(args, "--output-directory") else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(dir)?;
+    for input in args.iter().filter(|arg| arg.ends_with(".xcstrings")) {
+        let catalog = read(Path::new(input.as_str()))?;
+        let base = stem(Path::new(input.as_str()));
+        let mut out = String::from(
+            "// Generated by xtool's xcstringstool. Do not edit.\n\
+             \nimport Foundation\n\ninternal enum ",
+        );
+        out.push_str(&enum_name(&base));
+        out.push_str(" {\n");
+        let mut names: Vec<String> = Vec::new();
+        for (key, entry) in entries(&catalog) {
+            if entry.get("extractionState").and_then(|v| v.as_str()) == Some("stale") {
+                continue;
+            }
+            if let Some(comment) = entry
+                .get("comments")
+                .and_then(|v| v.as_array())
+                .and_then(|list| list.first())
+                .and_then(|c| c.get("value"))
+                .and_then(|v| v.as_str())
+            {
+                out.push_str("    /// ");
+                out.push_str(&comment.replace('\n', "\n    /// "));
+                out.push('\n');
+            }
+            let mut name = identifier(&key);
+            if names.contains(&name) {
+                let mut index = 1;
+                while names.contains(&format!("{name}_{index}")) {
+                    index += 1;
+                }
+                name = format!("{name}_{index}");
+            }
+            names.push(name.clone());
+            out.push_str(&format!(
+                "    internal static let {name}: LocalizedStringResource = \"{}\";\n",
+                escape(&key)
+            ));
+        }
+        out.push_str("}\n");
+        std::fs::write(
+            Path::new(dir).join(format!("GeneratedStringSymbols_{base}.swift")),
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+/// A key as a Swift identifier: the non-words split, the words joined in
+/// camel case, a leading digit's word named, a reserved word marked.
+fn identifier(key: &str) -> String {
+    let words: Vec<&str> = key
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut name = String::new();
+    for (at, word) in words.iter().enumerate() {
+        if at == 0 {
+            name.push_str(&word.to_lowercase());
+        } else {
+            let mut letters = word.chars();
+            if let Some(first) = letters.next() {
+                name.extend(first.to_uppercase());
+                name.push_str(letters.as_str());
+            }
+        }
+    }
+    if name.is_empty() {
+        return "key".to_owned();
+    }
+    if name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        name = format!("key_{name}");
+    }
+    if KEYWORDS.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
+}
+
+fn enum_name(base: &str) -> String {
+    let name = identifier(base);
+    let mut letters = name.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + letters.as_str(),
+        None => "Catalog".to_owned(),
+    }
+}
+
+const KEYWORDS: [&str; 16] = [
+    "as",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "default",
+    "else",
+    "enum",
+    "extension",
+    "false",
+    "for",
+    "func",
+    "if",
+    "in",
+    "return",
+    "true",
+];
+
+/// The partial Info.plist a compile leaves for the bundle's plist. A string
+/// catalog adds no bundle keys, so the dict is empty.
 const EMPTY_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -284,94 +460,168 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("xtool-res-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = std::env::temp_dir().join(format!("xtool-res-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp");
         dir
     }
 
-    #[test]
-    fn install_leaves_an_executable_stub_per_tool() {
-        let root = temp("install");
-        install(&root, Path::new("/bin/xtool")).expect("installs");
-        for tool in TOOLS {
-            let file = root.join(tool);
-            assert!(file.is_file(), "{tool}");
-            let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
-            assert_eq!(mode & 0o111, 0o111, "{tool} is not executable");
-            let text = std::fs::read_to_string(&file).expect("text");
-            assert!(
-                text.contains(&format!("__resource-tool {tool}")),
-                "stub names its tool: {text}"
-            );
-        }
+    const CATALOG: &str = r#"{
+        "sourceLanguage": "en",
+        "strings": {
+            "hello": {
+                "localizations": {
+                    "en": { "stringUnit": { "state": "translated", "value": "Hello" } },
+                    "de": { "stringUnit": { "state": "translated", "value": "Hallo" } }
+                },
+                "comments": [{ "value": "A greeting" }]
+            },
+            "cats": {
+                "localizations": {
+                    "en": { "variants": {
+                        "one": { "stringUnit": { "value": "%d cat" } },
+                        "other": { "stringUnit": { "value": "%d cats" } }
+                    } },
+                    "ja": { "variants": {
+                        "one": { "stringUnit": { "value": "%d 匹" } },
+                        "other": { "stringUnit": { "value": "%d 匹" } }
+                    } }
+                }
+            },
+            "gone": {
+                "extractionState": "stale",
+                "localizations": { "en": { "stringUnit": { "value": "Old" } } }
+            }
+        },
+        "version": "1.0"
+    }"#;
+
+    fn catalog(dir: &Path) -> std::path::PathBuf {
+        let file = dir.join("Localizable.xcstrings");
+        std::fs::write(&file, CATALOG).expect("write");
+        file
     }
 
     #[test]
-    fn an_installed_stub_stands_through_the_next_install() {
+    fn the_compiler_installs_under_its_own_name_alone() {
+        let root = temp("install");
+        install(&root, Path::new("/bin/xtool")).expect("installs");
+        let file = root.join("xcstringstool");
+        assert!(file.is_file());
+        let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o111, 0o111, "executable");
+        // The asset and interface compilers are not carried: no stub
+        // stands where they would lie.
+        assert!(!root.join("actool").exists());
+        assert!(!root.join("ibtool").exists());
+    }
+
+    #[test]
+    fn an_installed_tool_stands_through_the_next_install() {
         let root = temp("keep");
         install(&root, Path::new("/bin/xtool")).expect("installs");
-        let file = root.join("actool");
+        let file = root.join("xcstringstool");
         std::fs::write(&file, "kept").expect("replaced");
         install(&root, Path::new("/bin/other")).expect("installs again");
-        // A rewrite truncates the stub first: a build's tool probe that
-        // lands in that window fails the spawn. The stub is left standing.
+        // A rewrite truncates the file first: a build's tool probe that
+        // lands in that window fails the spawn. The file is left standing.
         assert_eq!(std::fs::read_to_string(&file).expect("text"), "kept");
     }
 
     #[test]
-    fn a_catalog_compile_writes_its_declared_outputs() {
-        let dir = temp("catalog");
+    fn a_catalog_compiles_to_real_localized_values() {
+        let dir = temp("compile");
+        catalog(&dir);
         let out = dir.join("out");
-        let plist = dir.join("partial.plist");
-        let deps = dir.join("deps");
         run(
-            "actool",
+            "xcstringstool",
             &[
-                "--compile".to_owned(),
+                "compile".to_owned(),
+                "--output-directory".to_owned(),
                 out.display().to_string(),
-                "--output-partial-info-plist".to_owned(),
-                plist.display().to_string(),
-                "--export-dependency-info".to_owned(),
-                deps.display().to_string(),
+                dir.join("Localizable.xcstrings").display().to_string(),
             ],
         )
-        .expect("answers");
-        assert!(out.join("Assets.car").is_file());
-        assert!(plist.is_file());
-        // The link task reads the dependency file in llbuild's binary
-        // dep-info format: a version record first, NUL-terminated operands,
-        // NUL-terminated file. An empty file fails that parser.
-        assert_eq!(std::fs::read(&deps).expect("read deps"), b"\0actool-15.4\0");
+        .expect("compiles");
+        let english =
+            std::fs::read_to_string(out.join("en.lproj").join("Localizable.strings")).expect("en");
+        assert!(english.contains("\"hello\" = \"Hello\";"), "{english}");
+        assert!(english.contains("/* A greeting */"), "{english}");
+        let german =
+            std::fs::read_to_string(out.join("de.lproj").join("Localizable.strings")).expect("de");
+        assert!(german.contains("\"hello\" = \"Hallo\";"), "{german}");
+        // A stale key is not compiled.
+        assert!(!english.contains("gone"), "{english}");
+        // A plural key leaves the .strings: it lives in the stringsdict.
+        assert!(!english.contains("cats"), "{english}");
+        // The flat layout the build's naming has, as well.
+        assert!(out.join("Localizable.en.strings").is_file());
     }
 
     #[test]
-    fn a_symbols_task_leaves_sources_where_the_compile_looks() {
-        let dir = temp("symbols");
-        let swift = dir.join("DerivedSources/GeneratedAssetSymbols.swift");
-        let index = dir.join("symindex");
+    fn a_plural_key_compiles_to_a_stringsdict_of_the_languages_rules() {
+        let dir = temp("plurals");
+        catalog(&dir);
+        let out = dir.join("out");
         run(
-            "actool",
+            "xcstringstool",
             &[
-                "--compile".to_owned(),
-                dir.join("out").display().to_string(),
-                "--generate-swift-asset-symbols".to_owned(),
-                swift.display().to_string(),
-                "--generate-asset-symbol-index".to_owned(),
-                index.display().to_string(),
+                "compile".to_owned(),
+                "--output-directory".to_owned(),
+                out.display().to_string(),
+                dir.join("Localizable.xcstrings").display().to_string(),
             ],
         )
-        .expect("answers");
-        // The module's Swift compile lists the generated source as an input,
-        // in a directory that does not exist until the tool makes it.
-        assert!(swift.is_file());
-        assert!(index.is_file());
+        .expect("compiles");
+        // The file is a YAML 1.2 document: the header line, then one key
+        // per plural rule, whose `strings` map carries the language's own
+        // CLDR categories and whose `singular` names the count's format.
+        // The quoting style is the serializer's business, so the rules are
+        // read back as YAML, not matched as text.
+        let english = std::fs::read_to_string(out.join("en.lproj").join("Localizable.stringsdict"))
+            .expect("en");
+        assert!(english.starts_with("%YAML 1.2\n---\n"), "{english}");
+        let body = english.trim_start_matches("%YAML 1.2\n---\n");
+        let tree: serde_json::Value =
+            serde_yaml::from_str(body).expect("the stringsdict is valid YAML");
+        let cats = &tree["cats"];
+        assert_eq!(cats["strings"]["one"], "%d cat", "{english}");
+        assert_eq!(cats["strings"]["other"], "%d cats", "{english}");
+        assert_eq!(cats["singular"], "%@", "{english}");
+        // A language with one plural form keeps only the `other` variant.
+        let japanese =
+            std::fs::read_to_string(out.join("ja.lproj").join("Localizable.stringsdict"))
+                .expect("ja");
+        let tree: serde_json::Value =
+            serde_yaml::from_str(japanese.trim_start_matches("%YAML 1.2\n---\n"))
+                .expect("the Japanese stringsdict is valid YAML");
+        assert_eq!(tree["cats"]["strings"]["other"], "%d 匹", "{japanese}");
+        assert!(tree["cats"]["strings"].get("one").is_none(), "{japanese}");
     }
 
     #[test]
-    fn a_string_symbols_task_leaves_the_source_the_compile_lists() {
-        let dir = temp("stringsymbols");
-        let catalog = dir.join("Localizable.xcstrings");
-        std::fs::write(&catalog, r#"{"sourceLanguage":"en","version":"1.0"}"#).expect("write");
+    fn the_dry_run_is_a_probe_writing_nothing() {
+        let dir = temp("dry");
+        catalog(&dir);
+        let out = dir.join("out");
+        run(
+            "xcstringstool",
+            &[
+                "compile".to_owned(),
+                "--dry-run".to_owned(),
+                "--output-directory".to_owned(),
+                out.display().to_string(),
+                dir.join("Localizable.xcstrings").display().to_string(),
+            ],
+        )
+        .expect("probes");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn symbols_are_generated_from_the_catalogs_keys() {
+        let dir = temp("symbols");
+        catalog(&dir);
         let out = dir.join("DerivedSources");
         run(
             "xcstringstool",
@@ -381,74 +631,36 @@ mod tests {
                 "swift".to_owned(),
                 "--output-directory".to_owned(),
                 out.display().to_string(),
-                catalog.display().to_string(),
+                dir.join("Localizable.xcstrings").display().to_string(),
             ],
         )
-        .expect("answers");
-        // The task names its output after the catalog; the module's compile
-        // lists that source among its inputs.
-        assert!(out
-            .join("GeneratedStringSymbols_Localizable.swift")
-            .is_file());
+        .expect("generates");
+        let source = std::fs::read_to_string(out.join("GeneratedStringSymbols_Localizable.swift"))
+            .expect("swift");
+        assert!(source.contains("internal enum Localizable"), "{source}");
+        assert!(
+            source.contains("internal static let hello: LocalizedStringResource = \"hello\";"),
+            "{source}"
+        );
+        // A stale key names no symbol.
+        assert!(!source.contains("gone"), "{source}");
     }
 
     #[test]
-    fn a_string_catalog_compile_writes_one_strings_per_language() {
-        let dir = temp("strings");
-        let catalog = dir.join("Localizable.xcstrings");
-        std::fs::write(
-            &catalog,
-            r#"{"sourceLanguage":"en","strings":{"hello":{"localizations":{"de":{},"fr":{}}}},"version":"1.0"}"#,
-        )
-        .expect("write");
-        let out = dir.join("out");
-        run(
-            "xcstringstool",
-            &[
-                "compile".to_owned(),
-                "--output-directory".to_owned(),
-                out.display().to_string(),
-                catalog.display().to_string(),
-            ],
-        )
-        .expect("answers");
-        for language in ["en", "de", "fr"] {
-            assert!(
-                out.join(format!("{language}.lproj"))
-                    .join("Localizable.strings")
-                    .is_file(),
-                "{language}"
-            );
-        }
-        // A dry run is a probe: it writes nothing.
-        std::fs::remove_dir_all(&out).expect("clean");
-        run(
-            "xcstringstool",
-            &[
-                "compile".to_owned(),
-                "--dry-run".to_owned(),
-                "--output-directory".to_owned(),
-                out.display().to_string(),
-                catalog.display().to_string(),
-            ],
-        )
-        .expect("probes");
-        assert!(!out.exists());
-    }
-
-    #[test]
-    fn the_version_probe_answers_the_record_the_build_decodes() {
-        // The build decodes the answer as a record keyed by the tool's name,
-        // carrying the two versions it reads. An answer without them dies at
-        // the probe: "Failed to decode version info".
+    fn an_asset_or_interface_tool_answers_nothing() {
+        // The formats Apple's tools own are not compiled here: the build
+        // hears it, and fails.
         for tool in ["actool", "ibtool"] {
-            let answer = version(tool);
-            assert!(
-                answer.contains(&format!("<key>com.apple.{tool}.version</key>")),
-                "{tool} names its own record: {answer}"
-            );
-            assert!(answer.contains("<key>bundle-version</key>"), "{tool}");
-            assert!(answer.contains("<key>short-bundle-version</key>"), "{tool}");
+            let error = run(tool, &[]).unwrap_err().to_string();
+            assert!(error.contains(tool), "{tool}: {error}");
         }
+    }
+
+    #[test]
+    fn the_version_probe_names_the_compiler_itself() {
+        assert!(
+            VERSION.starts_with("xcstringstool version xtool-"),
+            "{VERSION}"
+        );
     }
 }

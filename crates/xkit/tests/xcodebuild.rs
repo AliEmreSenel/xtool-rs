@@ -59,17 +59,23 @@ fn the_bundle_plist_is_the_projects_own_expanded() {
 
 /// The pipeline end to end: compile, link and bundle a Swift app for arm64 iOS
 /// with the toolchain and Darwin SDK `xtool setup` reports. Cold, this builds
-/// the SDK's Swift interfaces first, which takes minutes.
+/// the SDK's Swift interfaces first, which takes minutes. It runs on every
+/// host that carries its tools - the SDK's installation and a `swiftc` on the
+/// `PATH` - and says what it skipped on one that does not.
 #[test]
-#[ignore = "needs the Swift toolchain and an installed Darwin SDK; run with --ignored"]
 fn builds_a_swift_app_for_the_device() {
-    let installed = sdk::DarwinSDK::current()
-        .unwrap()
-        .expect("no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`");
+    let installed = sdk::DarwinSDK::current().expect("the SDK's own record is readable");
+    let Some(installed) = installed else {
+        eprintln!("skipped: no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`");
+        return;
+    };
+    let Ok(tools) = xcodebuild::Tools::find() else {
+        eprintln!("skipped: swiftc and clang are not on this host's PATH");
+        return;
+    };
     let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).unwrap();
     let project = project();
     let target = project.app_target().unwrap();
-    let tools = xcodebuild::Tools::find().expect("swiftc and clang");
 
     let out = tempfile::tempdir().unwrap();
     let build = xcodebuild::build(&xcodebuild::Request {

@@ -19,6 +19,7 @@
 
 pub mod ds;
 pub mod error;
+pub mod genstrings;
 pub mod gs;
 pub mod intents;
 pub mod lsp;

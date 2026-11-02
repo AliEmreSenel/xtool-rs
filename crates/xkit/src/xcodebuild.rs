@@ -17,11 +17,14 @@
 //! an `xcrun` that answers for it — which is what lets a project's own scripts
 //! run unmodified.
 //!
-//! Three Xcode build tools have no Linux equivalent, and a bundle that needs
-//! them hears about it as a warning, never as a silent gap: an asset catalog is
-//! not compiled (there is no `actool`; the app icon is taken out as a PNG), a
-//! storyboard is not compiled (no `ibtool`), and `.metal` sources are not
-//! compiled.
+//! Three Xcode build tools have no Linux equivalent, and a target that needs
+//! one fails its build with an error naming the tool: an asset catalog cannot
+//! be compiled without `actool`, a storyboard without `ibtool`, and a `.metal`
+//! source without the Metal compiler. Nothing is faked in their place - a
+//! build that needs them stops rather than shipping an empty product. String
+//! catalogs are a different case: `xcstringstool` and `genstrings` are
+//! implemented here for real, so a `.xcstrings` catalog and a
+//! `NSLocalizedString` scan compile from the project's own sources.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -267,38 +270,6 @@ fn slice_archives(slice: &Path, stem: &str) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// Lift the guard a manifest raises against this host, and the dependency
-/// entry that drags a guarded package into the graph. airbnb/swift stops
-/// the manifest's compile with `#error("Linux is currently not supported")`,
-/// and reading the manifest is how a build learns a package's products. The
-/// host of the build is not the product: the package's code is compiled for
-/// iOS through the bundle's SDK. The line is removed from the checkout's
-/// manifest, a disclosed change to the checkout's bytes.
-///
-/// A dependency's manifest is read from the git objects of its checkout,
-/// where no working-tree edit reaches, so a package that pulls airbnb/swift
-/// as a dependency drops the entry from its own manifest - read from disk
-/// as the root of its build. lottie-ios declares airbnb/swift, the SwiftLint
-/// tooling package, and the Lottie library target never names it; the graph
-/// loads the package and builds the library without the tool. A disclosed
-/// change to the checkout's bytes.
-fn lift_host_guard(root: &Path) {
-    let manifest = root.join("Package.swift");
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
-        return;
-    };
-    let guard = "#error(\"Linux is currently not supported\")";
-    let tooling = ".package(url: \"https://github.com/airbnb/swift\"";
-    if !text.contains(guard) && !text.contains(tooling) {
-        return;
-    }
-    let lifted: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with(guard) && !line.contains(tooling))
-        .collect();
-    let _ = std::fs::write(&manifest, format!("{}\n", lifted.join("\n")));
 }
 
 /// The workspace beside a project, when the build runs in one: Xcode opens
@@ -950,6 +921,13 @@ pub fn app_icon(catalog: &Path, name: &str) -> Result<Option<PathBuf>> {
 /// The framework of the `.xcframework` slice built for iOS on `arch`, as the
 /// catalog's own Info.plist describes it: the directory to search for it and
 /// its name.
+///
+/// A slice is taken only as its entry describes it, and the catalog is
+/// validated as it is read: an entry missing a key it must carry, a slice
+/// directory the catalog promises but does not contain, and a catalog with no
+/// iOS device slice at all each fail the build, naming what is missing. An
+/// empty `SupportedPlatform` answers no platform, and a simulator slice is
+/// not a device slice.
 fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
     let plist_path = path.join("Info.plist");
     let plist = plist::Value::from_file(&plist_path)
@@ -967,46 +945,83 @@ fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
     } else {
         "libraries"
     };
-    for value in plist.array(key).unwrap_or_default() {
+    let entries = plist
+        .array(key)
+        .ok_or_else(|| Error::msg(format!("{} carries no {key} list", plist_path.display())))?;
+    // A device slice for another architecture is remembered, so a catalog
+    // that carries iOS slices only for, say, x86_64 says so plainly.
+    let mut other_arch = None;
+    for value in entries {
         let Some(entry) = value.as_dictionary() else {
-            continue;
+            return Err(Error::msg(format!(
+                "{} lists a slice that is not a dictionary",
+                plist_path.display()
+            )));
         };
-        let identifier = entry.str("LibraryIdentifier").unwrap_or_default();
-        let platform = entry.str("SupportedPlatform").unwrap_or_default();
-        // Device iOS only: the simulator and Mac Catalyst slices belong to other
-        // builds, and the identifiers name them plainly.
-        let device = (platform.is_empty()
-            || platform.eq_ignore_ascii_case("ios")
-            || identifier.contains("-ios"))
-            && !identifier.contains("simulator")
-            && !identifier.contains("maccatalyst");
-        let has_arch = entry
+        let missing = |key: &str| {
+            Error::msg(format!(
+                "{}: a slice carries no {key}",
+                plist_path.display()
+            ))
+        };
+        let identifier = entry
+            .str("LibraryIdentifier")
+            .ok_or_else(|| missing("LibraryIdentifier"))?;
+        let library = entry
+            .str("LibraryPath")
+            .ok_or_else(|| missing("LibraryPath"))?;
+        let platform = entry
+            .str("SupportedPlatform")
+            .ok_or_else(|| missing("SupportedPlatform"))?;
+        let archs = entry
             .array("SupportedArchitectures")
-            .unwrap_or_default()
-            .iter()
-            .any(|a| a.as_string() == Some(arch));
-        let Some(library) = entry.str("LibraryPath") else {
+            .ok_or_else(|| missing("SupportedArchitectures"))?;
+        // Device iOS only. The variant key marks the slices that belong to
+        // another build - the simulator, Mac Catalyst - and the identifier
+        // names them too.
+        if !platform.eq_ignore_ascii_case("ios")
+            || entry.contains_key("SupportedPlatformVariant")
+            || identifier.ends_with("-simulator")
+            || identifier.ends_with("-maccatalyst")
+        {
             continue;
-        };
-        if device && has_arch {
-            // The library sits at the catalog's root, the way a framework
-            // catalog's Info.plist spells it, or - as a bare archive's does,
-            // with LibraryPath naming the file alone - inside the slice's own
-            // directory, named by LibraryIdentifier.
-            let framework = [path.join(library), path.join(identifier).join(library)]
-                .into_iter()
-                .find(|candidate| candidate.exists())
-                .unwrap_or_else(|| path.join(library));
-            let name = framework
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            return Ok((framework.parent().unwrap_or(path).to_path_buf(), name));
         }
+        if !archs.iter().any(|a| a.as_string() == Some(arch)) {
+            other_arch = Some(identifier.to_string());
+            continue;
+        }
+        // The library lives in the slice's own directory, named by
+        // LibraryIdentifier. Both the directory and the library it promises
+        // must be on disk; a catalog that says otherwise is broken.
+        let slice = path.join(identifier);
+        if !slice.is_dir() {
+            return Err(Error::msg(format!(
+                "{} promises a slice named {identifier} that it does not contain",
+                path.display()
+            )));
+        }
+        let framework = slice.join(library);
+        if !framework.exists() {
+            return Err(Error::msg(format!(
+                "{}: slice {identifier} promises {library}, which is not there",
+                framework.display()
+            )));
+        }
+        let name = framework
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        return Ok((slice, name));
+    }
+    if let Some(identifier) = other_arch {
+        return Err(Error::msg(format!(
+            "{} carries no iOS slice for {arch}; its device slice is {identifier}",
+            path.display()
+        )));
     }
     Err(Error::msg(format!(
-        "{} has no iOS slice for {arch}",
+        "{} carries no iOS device slice",
         path.display()
     )))
 }
@@ -1094,13 +1109,6 @@ impl Layout {
             product_settings_path: String::new(),
         }
     }
-}
-
-/// The icon an app bundle ships: the name the Info.plist uses and the PNG file
-/// inside the bundle.
-struct Icon {
-    name: String,
-    file: String,
 }
 
 /// Targets already built: project file and target id, to the product path.
@@ -2391,11 +2399,12 @@ impl<'a> Context<'a> {
             }
         }
         // SwiftBuild spawns the resource tools from the package root, and
-        // Linux carries none: leave a stub in a checkout of this build so a
-        // package's resources do not fail its build. Every checkout of the
-        // graph is armed, because a package's build compiles the targets of
-        // its dependencies too, from their roots. A path package is the
-        // project's own directory, and is left untouched.
+        // Linux carries xcstringstool: the real compiler is placed in the
+        // checkouts of this build, so a package's string catalogs compile
+        // for its resources. Every checkout of the graph is armed, because a
+        // package's build compiles the targets of its dependencies too, from
+        // their roots. A path package is the project's own directory, and is
+        // left untouched.
         let exe = std::env::current_exe()?;
         if root.starts_with(&self.packages) {
             resourcetools::install_all(&self.packages.join("checkouts"), &exe)?;
@@ -2582,13 +2591,6 @@ impl<'a> Context<'a> {
                 &["submodule", "update", "--init", "--recursive", "--force"],
             )?;
         }
-        // A manifest that guards its description against this host -
-        // airbnb/swift stops with `#error("Linux is currently not
-        // supported")` - is read to learn its products, and the host of the
-        // build is not the product: the package is compiled for iOS through
-        // the bundle's SDK. The line is removed from the checkout's
-        // manifest, a disclosed change to the checkout's bytes.
-        lift_host_guard(&checkout);
         Ok(checkout)
     }
 
@@ -2596,8 +2598,7 @@ impl<'a> Context<'a> {
     /// wrote under a scratch: a nested checkout's headers can live in a
     /// submodule - sdwebimagewebpcoder builds libwebp-Xcode, whose
     /// `include/webp` is symlinks into its libwebp submodule, and SSK's
-    /// compile reads those headers - and a manifest guarded against this
-    /// host stops the graph that reads it.
+    /// compile reads those headers.
     fn arm_scratch_checkouts(&mut self, scratch: &Path) -> Result<()> {
         let dir = scratch.join("checkouts");
         for checkout in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -2608,7 +2609,6 @@ impl<'a> Context<'a> {
                     &["submodule", "update", "--init", "--recursive", "--force"],
                 )?;
             }
-            lift_host_guard(&path);
         }
         Ok(())
     }
@@ -2844,7 +2844,6 @@ impl<'a> Context<'a> {
         });
         let swift = self.swift_sources(target, settings, work)?;
         let mut objects = Vec::new();
-        let mut icon = None;
         for phase in target.phases() {
             match phase {
                 Phase::Sources { .. } => {
@@ -2860,10 +2859,12 @@ impl<'a> Context<'a> {
                             // Swift, and the Swift an intent definition
                             // generated, compiled above.
                             FileType::Swift | FileType::IntentDefinition => {}
-                            FileType::Metal => self.warn(format!(
-                                "no Metal compiler on Linux: not compiled: {}",
-                                source.path.display()
-                            )),
+                            FileType::Metal => {
+                                return Err(Error::msg(format!(
+                                    "{} is a Metal source: compiling it needs the Metal compiler, which this host does not carry",
+                                    source.path.display()
+                                )))
+                            }
                             _ => objects
                                 .extend(self.compile_source(target, &source, settings, work)?),
                         }
@@ -2872,7 +2873,7 @@ impl<'a> Context<'a> {
                 // The links were collected, and their producers built,
                 // before anything compiled.
                 Phase::Frameworks { .. } => {}
-                Phase::Resources { .. } => icon = self.copy_resources(target, settings, &dir)?,
+                Phase::Resources { .. } => self.copy_resources(target, settings, &dir)?,
                 Phase::CopyFiles { .. } => self.copy_files(target, settings, &dir)?,
                 Phase::ShellScript {
                     name,
@@ -2932,7 +2933,7 @@ impl<'a> Context<'a> {
         // A package product built as a dynamic library rides in the bundle,
         // where the link's `@executable_path/Frameworks` rpath finds it.
         self.embed_dylibs(&dir)?;
-        let plist = self.bundle_plist(settings, work, icon.as_ref(), package)?;
+        let plist = self.bundle_plist(settings, work, package)?;
         Value::Dictionary(plist).to_file_xml(dir.join("Info.plist"))?;
 
         // Signing reads the entitlements from the bundle, under the name Xcode uses.
@@ -3009,10 +3010,12 @@ impl<'a> Context<'a> {
                 // Swift, and the Swift an intent definition generated,
                 // compiled before the sources ran.
                 FileType::Swift | FileType::IntentDefinition => {}
-                FileType::Metal => self.warn(format!(
-                    "no Metal compiler on Linux: not compiled: {}",
-                    source.path.display()
-                )),
+                FileType::Metal => {
+                    return Err(Error::msg(format!(
+                        "{} is a Metal source: compiling it needs the Metal compiler, which this host does not carry",
+                        source.path.display()
+                    )))
+                }
                 _ => objects.extend(self.compile_source(target, &source, settings, work)?),
             }
         }
@@ -3263,14 +3266,16 @@ impl<'a> Context<'a> {
         settings: &Settings,
         work: &Path,
     ) -> Result<Vec<PathBuf>> {
+        // A source whose rule names a compiler this build does not carry
+        // cannot be built, and a source that is not compiled is a symbol the
+        // product will not have. The build stops, naming the rule.
         if rule.compiler_spec() != "com.apple.compilers.proxy.script" {
-            self.warn(format!(
+            return Err(Error::msg(format!(
                 "{} is built by {}, which this build does not run: {}",
                 source.kind.pbx_name(),
                 rule.compiler_spec(),
                 source.path.display()
-            ));
-            return Ok(Vec::new());
+            )));
         }
         let dir = work.join("Generated");
         std::fs::create_dir_all(&dir)?;
@@ -3332,23 +3337,12 @@ impl<'a> Context<'a> {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg(&file).current_dir(settings.src_root()).envs(env);
         tracing::info!("running script phase `{name}`");
-        // A script that runs an Apple-compiled helper - one pod's Crashlytics
-        // `upload-symbols` - meets the shell's 126: the command exists, and
-        // this host cannot execute it. A script that asks for a tool the host
-        // does not carry meets 127. Both name a tool the build cannot run, and
-        // the scripts that use them copy resources the build cannot produce,
-        // so the build continues, naming the script it skipped.
-        let result = run(&mut cmd, &format!("script `{name}`"));
-        if result.as_ref().is_err_and(|e| {
-            let text = e.to_string();
-            text.contains("exit status: 126") || text.contains("exit status: 127")
-        }) {
-            self.warn(format!(
-                "script `{name}` runs a tool this host does not carry; skipped"
-            ));
-            return Ok(());
-        }
-        result
+        // A script's failure is the build's. A script that runs a tool this
+        // host does not carry - the shell's 126, the shell's 127 - names a
+        // tool the build cannot run, and the build stops: a resource the
+        // script was to produce is a resource the bundle will not have, and
+        // shipping it missing is not an answer.
+        run(&mut cmd, &format!("script `{name}`"))
     }
 
     /// The environment a script runs under: the settings table, the directories
@@ -3507,16 +3501,15 @@ exec "$BIN/$tool" "$@"
             version = version,
         );
         write_script(&self.bin.join("xcrun"), &xcrun)?;
-        // genstrings scans code for NSLocalizedString keys and writes them to
-        // a strings file; it is a tool of the macOS toolchain this host does
-        // not carry, and a project's script phase runs it to refresh the
-        // strings file the repo keeps. The file rides in the tree with the
-        // keys its sources call, so a scan that finds nothing keeps the
-        // shipped contents, and the bundle carries the strings as they ship.
-        write_script(
-            &self.bin.join("genstrings"),
-            "#!/bin/sh\necho \"xtool: genstrings is a macOS tool this host does not carry; the strings file keeps its shipped contents\" >&2\nexit 0\n",
-        )?;
+        // genstrings scans code for NSLocalizedString keys and writes them
+        // to a strings file. A project's script phase runs it to refresh the
+        // strings file the repo keeps, and xtool carries the scan: the shim
+        // runs this build's own, so the keys come from the project's sources.
+        if let Ok(exe) = std::env::current_exe() {
+            let exe = quote(&exe);
+            let script = format!("#!/bin/sh\nexec {exe} __genstrings \"$@\"\n", exe = exe);
+            write_script(&self.bin.join("genstrings"), &script)?;
+        }
 
         // A build tool that runs a plain `clang` gets this build's compiler:
         // the triple, the SDK and the linker.
@@ -3574,40 +3567,26 @@ fi
         Ok(())
     }
 
-    /// The resources phase: files copied into the bundle. An asset catalog has
-    /// no compiler here, so its app icon is taken out as a PNG and the catalog
-    /// itself is left out; a storyboard cannot be compiled either.
-    fn copy_resources(
-        &mut self,
-        target: &Target,
-        settings: &Settings,
-        dir: &Path,
-    ) -> Result<Option<Icon>> {
-        let mut icon = None;
-        let mut skipped = Vec::new();
+    /// The resources phase: files copied into the bundle. An asset catalog is
+    /// compiled by `actool` and a storyboard by `ibtool`; this host carries
+    /// neither, so a target that carries one fails its build naming the tool
+    /// and the file, instead of shipping a bundle whose resources are missing.
+    fn copy_resources(&mut self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
         for resource in target.resources(settings) {
             match resource.kind {
                 FileType::AssetCatalog => {
-                    if icon.is_none() {
-                        if let Some(name) = settings.app_icon_name() {
-                            if let Some(path) = app_icon(&resource.path, &name)? {
-                                let file = "AppIcon.png".to_owned();
-                                std::fs::copy(&path, dir.join(&file)).map_err(|e| {
-                                    Error::msg(format!("cannot copy {}: {e}", path.display()))
-                                })?;
-                                icon = Some(Icon { name, file });
-                            }
-                        }
-                    }
-                    self.warn(format!(
-                        "{} is not compiled: there is no actool on Linux",
+                    return Err(Error::msg(format!(
+                        "{} is an asset catalog: compiling it needs actool, which this host does not carry",
                         resource.path.display()
-                    ));
+                    )));
                 }
-                // Compiled by tools that do not exist on Linux. Copying the
-                // source in would ship a file the app cannot read.
+                // A storyboard needs ibtool; copying the source in would ship
+                // a file the app cannot read.
                 FileType::Other if is_storyboard(&resource.path) => {
-                    skipped.push(resource.path.display().to_string());
+                    return Err(Error::msg(format!(
+                        "{} is an interface file: compiling it needs ibtool, which this host does not carry",
+                        resource.path.display()
+                    )));
                 }
                 // A product reference is a build's output, not an input.
                 FileType::Product => {}
@@ -3631,13 +3610,7 @@ fi
                 }
             }
         }
-        if !skipped.is_empty() {
-            self.warn(format!(
-                "not compiled, there is no ibtool on Linux: {}",
-                skipped.join(", ")
-            ));
-        }
-        Ok(icon)
+        Ok(())
     }
 
     /// A CopyFiles phase: files copied to a folder inside the bundle, which is
@@ -3686,17 +3659,13 @@ fi
         &self,
         settings: &Settings,
         work: &Path,
-        icon: Option<&Icon>,
         package: PackageType,
     ) -> Result<Dictionary> {
         let mut plist = self.read_plist(settings, work)?;
-        finish_plist(
-            &mut plist,
-            settings,
-            icon.map(|i| i.name.as_str()),
-            icon.map(|i| i.file.as_str()),
-            package,
-        )?;
+        // A bundle's icon is compiled by actool from its asset catalog, which
+        // this host does not carry; a target with a catalog fails at its
+        // resources phase, so no bundle reaching here has an icon to name.
+        finish_plist(&mut plist, settings, None, None, package)?;
         Ok(plist)
     }
 
@@ -3887,31 +3856,19 @@ impl Job<'_> {
             cmd.arg(flag);
         }
         tracing::debug!("compiling {}", source.path.display());
-        // The generated header of a mixed-language target declares its public
-        // `@objc` members; Xcode's toolchain also declared internal ones, and
-        // a framework's Objective-C sources call those. When clang reports a
-        // call with no visible declaration, the header grows it - the way
-        // Xcode's header carried it - and the source compiles again.
-        let header = self
-            .work
-            .join("DerivedSources")
-            .join(format!("{}-Swift.h", self.swift_module()));
-        // An Objective-C compile answers its failures in turn: the generated
-        // header of a mixed target grows a declaration the source calls with
-        // no visible one, a type the header cannot name is repaired, and a
-        // header the source asks for by a spelling the filesystem does not
-        // carry is linked to the file that exists - the ways this build
-        // answers what a macOS build's filesystem answers by itself.
+        // An Objective-C compile gets one repair, the one a macOS filesystem
+        // performs by itself: a header the source asks for by a spelling the
+        // case-sensitive filesystem does not carry is linked to the file the
+        // tree has. Anything else clang reports - a call with no visible
+        // declaration, a type the header cannot name - is the source's own
+        // error. This build does not invent declarations in the generated
+        // header to hide one; the compile fails with clang's diagnostics.
         if matches!(source.kind, FileType::ObjC | FileType::ObjCxx) {
             // The case fixture: where a header's requested spelling is
             // linked to the file the filesystem carries, for a quoted
             // include that names no path to fall back to.
             cmd.arg("-I").arg(self.work.join("CaseFix"));
             tracing::debug!("clang: {cmd:?}");
-            // The module's whole-module object carries the runtime names Swift
-            // gives its classes; a class the header must declare borrows one.
-            let module = self.swift_module();
-            let module_object = self.work.join(format!("{module}.o"));
             let mut text = String::new();
             for _ in 0..10 {
                 let output = cmd.output()?;
@@ -3919,13 +3876,7 @@ impl Job<'_> {
                     return Ok(object);
                 }
                 text = String::from_utf8_lossy(&output.stderr).into_owned();
-                let mut grew = false;
-                if header.is_file() {
-                    grew = declare_missing(&header, &text, &module, &module_object)?;
-                    grew = repair_types(&header, &text)? || grew;
-                }
-                let linked = self.repair_case(source, &text)?;
-                if !(grew || linked) {
+                if !self.repair_case(source, &text)? {
                     break;
                 }
             }
@@ -4207,28 +4158,13 @@ impl Job<'_> {
         }
         cmd.arg("-module-cache-path")
             .arg(self.work.join("ModuleCache"));
-        // The repo's own OTHER_SWIFT_FLAGS pass -warnings-as-errors, written
-        // for the Xcode the project pins, whose compiler reads these modules
-        // without a warning. This build runs the Swift 6.4 of the artifact
-        // bundle, which reports the SE-0466 preconcurrency and Sendable
-        // warnings the pinned compiler never saw, and the flag turns every
-        // one of them into an error. The driver rejects the flag beside
-        // -suppress-warnings, so it is dropped, not overridden: the drift
-        // belongs to the toolchain, not to the repo.
-        for flag in self.settings.other_swift_flags() {
-            if flag == "-warnings-as-errors" {
-                continue;
-            }
-            cmd.arg(flag);
-        }
-        cmd.arg("-suppress-warnings");
-        // swiftc 6.4 reads an availability guard in an app-context compile -
-        // `if #available(iOSApplicationExtension 16.0, *)` around a use of
-        // isEntireLengthAvailableOnDemand - as an error the guard cannot
-        // answer; Xcode 16.x reads the extension's scope as the iOS scope.
-        // The guard runs before the call, so the check is dropped: toolchain
-        // drift, the repo's sources untouched.
-        cmd.arg("-Xfrontend").arg("-disable-availability-checking");
+        // The flags the project adds. OTHER_SWIFT_FLAGS reach the compile
+        // verbatim: a project's `-warnings-as-errors` is its own contract
+        // with its sources, and a warning a build hides is a defect the
+        // build keeps. Availability is the toolchain's answer for the SDK
+        // it ships, and a check dropped to pass a compile is a check the
+        // shipping binary never had.
+        cmd.args(self.settings.other_swift_flags());
         cmd
     }
 
@@ -4288,7 +4224,7 @@ impl Job<'_> {
                 .arg("-Xlinker")
                 .arg("@executable_path/Frameworks");
         }
-        self.link_flags(links, &mut cmd);
+        self.link_flags(links, &mut cmd)?;
         for path in self.settings.runpath_search_paths() {
             cmd.arg("-Xlinker").arg("-rpath").arg("-Xlinker").arg(path);
         }
@@ -4672,7 +4608,7 @@ impl Job<'_> {
         for flag in self.settings.other_ld_flags() {
             cmd.arg(flag);
         }
-        self.link_flags(links, &mut cmd);
+        self.link_flags(links, &mut cmd)?;
         for path in self.settings.runpath_search_paths() {
             cmd.arg("-Xlinker").arg("-rpath").arg("-Xlinker").arg(path);
         }
@@ -4740,7 +4676,7 @@ impl Job<'_> {
     }
 
     /// What the frameworks phase links, as linker arguments.
-    fn link_flags(&self, links: &[Link], cmd: &mut Command) {
+    fn link_flags(&self, links: &[Link], cmd: &mut Command) -> Result<()> {
         // A framework's binary autolinks the frameworks its own code links —
         // ServiceKit carries `-framework MediaRTC` — and the link
         // reads those names from the directories the producer's settings
@@ -4765,11 +4701,13 @@ impl Job<'_> {
                 Link::StaticLibrary(path) | Link::Dylib(path) => {
                     cmd.arg(path);
                 }
+                // The catalog is validated as it is read. A link that names
+                // a catalog with no iOS device slice for this architecture
+                // fails the build naming the catalog and what it carries,
+                // rather than leaving the link to fail later on a missing
+                // framework.
                 Link::XcFramework(path) => {
-                    let Ok((dir, name)) = xcframework_slice(path, &self.arch) else {
-                        tracing::warn!("{} has no slice for {}", path.display(), self.arch);
-                        continue;
-                    };
+                    let (dir, name) = xcframework_slice(path, &self.arch)?;
                     cmd.arg("-F").arg(dir);
                     cmd.arg("-Xlinker")
                         .arg("-framework")
@@ -4782,6 +4720,7 @@ impl Job<'_> {
                 Link::Package { .. } => {}
             }
         }
+        Ok(())
     }
 
     /// The directories that answer a bare `#include "Name.h"`: what a build
@@ -5119,535 +5058,6 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
         return Err(Error::msg(format!("{what} failed: {status}")));
     }
     Ok(())
-}
-
-/// Append to a framework's generated header the declarations its Objective-C
-/// sources call: clang names the class and the selector it cannot see, and
-/// Xcode's toolchain had declared them - its header carried a framework's
-/// internal `@objc` members, and this toolchain's carries only public ones.
-/// A legacy selector (`- (void)sel:;`) answers a call of any arguments, and
-/// the `@objc` method the Swift side carries answers it at runtime. The
-/// module-style twin, the copy an Objective-C source's
-/// `<Module/Module-Swift.h>` reads, grows the same way.
-/// The index of `needle` in `hay`, found by scanning for its first byte.
-fn find_slice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    let mut at = 0;
-    while let Some(offset) = hay[at..].iter().position(|byte| *byte == needle[0]) {
-        at += offset;
-        if hay[at..at + needle.len()] == *needle {
-            return Some(at);
-        }
-        at += 1;
-    }
-    None
-}
-
-/// The Objective-C runtime name Swift gives an internal `@objc` class: the
-/// module and the class, each with its length, behind `_TtC`. The name
-/// answers only when the module's Swift object really names it - a class
-/// from a plain Objective-C library keeps its raw one. The check reads the
-/// module's object once per class; the process remembers the answer.
-fn swift_runtime_name(module: &str, class: &str, module_object: &Path) -> Option<String> {
-    static FOUND: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
-    > = std::sync::OnceLock::new();
-    let mangled = format!("_TtC{}{}{}{}", module.len(), module, class.len(), class);
-    let key = (module_object.to_path_buf(), mangled.clone());
-    let found = FOUND.get_or_init(Default::default);
-    if found.lock().unwrap().contains(&key) {
-        return Some(mangled);
-    }
-    let Ok(bytes) = std::fs::read(module_object) else {
-        return None;
-    };
-    if find_slice(&bytes, mangled.as_bytes()).is_some() {
-        found.lock().unwrap().insert(key);
-        Some(mangled)
-    } else {
-        None
-    }
-}
-
-fn declare_missing(header: &Path, text: &str, module: &str, module_object: &Path) -> Result<bool> {
-    const MARK: &str = "no visible @interface for '";
-    const SEL: &str = " declares the selector '";
-    // The appended declarations carry no nullability of their own, and an
-    // `id` property with `assign` is not an object type. Both are warnings
-    // the build has no use for; a real diagnostic must stay readable.
-    const GUARD: &str = "#pragma clang diagnostic push\n\
-                         #pragma clang diagnostic ignored \"-Wnullability-completeness\"\n\
-                         #pragma clang diagnostic ignored \"-Wproperty-attribute-mismatch\"\n";
-    const UNLOCK: &str = "#pragma clang diagnostic pop\n";
-    let existing = std::fs::read_to_string(header)?;
-    let mut additions = String::new();
-    let mut seen: Vec<String> = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(MARK) {
-        rest = &rest[start + MARK.len()..];
-        let Some(class_end) = rest.find('\'') else {
-            break;
-        };
-        let class = &rest[..class_end];
-        rest = &rest[class_end + 1..];
-        let Some(sel_start) = rest.find(SEL) else {
-            break;
-        };
-        rest = &rest[sel_start + SEL.len()..];
-        let Some(sel_end) = rest.find('\'') else {
-            break;
-        };
-        let selector = &rest[..sel_end];
-        declare_selector(&mut additions, &mut seen, &existing, class, selector);
-    }
-    // A class method the header omits: the class is visible, its member is not,
-    // so clang's diagnostic names the selector alone. The call's receiver -
-    // read from the source at the diagnostic's location - names the class.
-    const CLASS_METHOD: &str = "error: no known class method for selector '";
-    for line in text.lines() {
-        let Some(at) = line.find(CLASS_METHOD) else {
-            continue;
-        };
-        let loc = line[..at].trim_end().trim_end_matches(':');
-        let rest = &line[at + CLASS_METHOD.len()..];
-        let Some(end) = rest.find('\'') else {
-            continue;
-        };
-        let selector = &rest[..end];
-        let mut parts = loc.rsplitn(3, ':');
-        parts.next();
-        let Ok(at) = parts.next().unwrap_or_default().parse::<usize>() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
-            continue;
-        };
-        let Some(class) = receiver_class(path, at, selector) else {
-            continue;
-        };
-        declare_selector(&mut additions, &mut seen, &existing, &class, selector);
-    }
-    // The class method names its class from the call's receiver. When the
-    // class itself is missing - a Swift-internal `@objc` class Xcode's header
-    // carried and this toolchain's omits - clang reports an undeclared
-    // identifier. The source spells it as a message's receiver, and a class
-    // is the shape that answers; the header declares it, and the real class
-    // the Swift side carries answers the calls at runtime.
-    const UNDECLARED: &str = "error: use of undeclared identifier '";
-    for line in text.lines() {
-        let Some(at) = line.find(UNDECLARED) else {
-            continue;
-        };
-        let rest = &line[at + UNDECLARED.len()..];
-        let Some(end) = rest.find('\'') else {
-            continue;
-        };
-        let class = &rest[..end];
-        // A receiver is a class: capitalized, and not yet declared.
-        if !class.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-            continue;
-        }
-        if existing.contains(&format!("@interface {class}")) {
-            continue;
-        }
-        let loc = line[..at].trim_end().trim_end_matches(':');
-        let mut parts = loc.rsplitn(3, ':');
-        parts.next();
-        let Ok(at) = parts.next().unwrap_or_default().parse::<usize>() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
-            continue;
-        };
-        let Some(src) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|source| source.lines().nth(at - 1).map(str::to_owned))
-        else {
-            continue;
-        };
-        // The identifier answers a send: `[Class selector ...]`.
-        if !(src.contains(&format!("[{class} ")) || src.contains(&format!("[{class}]"))) {
-            continue;
-        }
-        let marker = format!("XTOOL_SWIFT_COMPAT_CLASS_{class}");
-        if existing.contains(&marker) || seen.contains(&marker) {
-            continue;
-        }
-        seen.push(marker.clone());
-        // An internal `@objc` class reaches the runtime under a mangled name
-        // - the module and the class, each with its length - and the real
-        // header carries it in `SWIFT_CLASS`, so clang's class reference
-        // reads the mangled symbol and finds Swift's class. A declared
-        // interface without the name points clang at a raw symbol no object
-        // defines: SSK's link landed on `OBJC_CLASS_$_ProtoUtils`, where its
-        // Swift object carries `OBJC_CLASS_$__TtC10ServiceKit10ProtoUtils`.
-        // The name rides the line above the interface, as the header's own
-        // classes carry theirs: an attribute between the class name and its
-        // superclass is a syntax error, and `swift_name` names the class for
-        // Swift, not for the runtime. `objc_runtime_name` is the name clang
-        // reads when it emits the class reference.
-        let attribute = swift_runtime_name(module, class, module_object)
-            .map(|name| format!("SWIFT_RUNTIME_NAME(\"{name}\")\n"))
-            .unwrap_or_default();
-        additions.push_str(&format!(
-            "\n// {marker}\n{attribute}@interface {class} : NSObject\n@end\n"
-        ));
-    }
-    // The same members read as properties. The header omits them as it omits
-    // the methods, and the source assigns to and reads from them; clang names
-    // the class and the property it cannot see. `assign` keeps a scalar's
-    // value, which is what a repaired declaration will name.
-    const PROPERTY: &str = "error: property '";
-    const ON: &str = "not found on object of type '";
-    let mut rest = text;
-    while let Some(start) = rest.find(PROPERTY) {
-        rest = &rest[start + PROPERTY.len()..];
-        let Some(end) = rest.find('\'') else {
-            break;
-        };
-        let property = &rest[..end];
-        rest = &rest[end..];
-        let Some(at) = rest.find(ON) else {
-            break;
-        };
-        rest = &rest[at + ON.len()..];
-        let Some(end) = rest.find('\'') else {
-            break;
-        };
-        let class = rest[..end].trim_end_matches(" *");
-        let marker = format!(
-            "XTOOL_SWIFT_COMPAT_{class}__prop_{}",
-            property.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-        );
-        if existing.contains(&marker) || seen.contains(&marker) {
-            continue;
-        }
-        seen.push(marker.clone());
-        additions.push_str(&format!(
-            "\n@interface {class} ({marker})\n@property (nonatomic, assign) id {property};\n@end\n"
-        ));
-    }
-    if additions.is_empty() {
-        return Ok(false);
-    }
-    let additions = format!("{GUARD}{additions}{UNLOCK}");
-    for path in [Some(header.to_path_buf()), twin_of(header)]
-        .into_iter()
-        .flatten()
-    {
-        if !path.is_file() {
-            continue;
-        }
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
-        file.write_all(additions.as_bytes())?;
-    }
-    Ok(true)
-}
-
-/// The module-style twin of a generated header: the copy an Objective-C
-/// source's `<Module/Module-Swift.h>` reads. Both carry the same lines, so a
-/// diagnostic's line number answers both.
-fn twin_of(header: &Path) -> Option<PathBuf> {
-    let name = header.file_name()?.to_string_lossy().into_owned();
-    let module = name.strip_suffix("-Swift.h").unwrap_or(&name);
-    Some(
-        header
-            .parent()?
-            .parent()?
-            .join("ProjectHeaders")
-            .join(module)
-            .join(&name),
-    )
-}
-
-/// One selector's declaration for one class: a category names it with `id`
-/// arguments, the shape that answers a call of pointers, and an `id` return,
-/// the shape a void statement of a call accepts. The repaired declaration
-/// adopts the scalar types a call sends.
-fn declare_selector(
-    additions: &mut String,
-    seen: &mut Vec<String>,
-    existing: &str,
-    class: &str,
-    selector: &str,
-) {
-    let marker = format!(
-        "XTOOL_SWIFT_COMPAT_{class}__{}",
-        selector.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-    );
-    if existing.contains(&marker) || seen.contains(&marker) {
-        return;
-    }
-    seen.push(marker.clone());
-    // A selector with a colon names its keywords with `id` arguments, the
-    // shape that answers a call of pointers; one without takes none. An `id`
-    // return answers a void statement of a call and a use as an object.
-    let mut words = String::from("(id)");
-    if selector.contains(':') {
-        for (index, keyword) in selector
-            .split(':')
-            .filter(|keyword| !keyword.is_empty())
-            .enumerate()
-        {
-            if index > 0 {
-                words.push(' ');
-            }
-            words.push_str(keyword);
-            words.push_str(":(id)arg");
-            words.push_str(&index.to_string());
-        }
-    } else {
-        words.push_str(selector);
-    }
-    additions.push_str(&format!(
-        "\n@interface {class} ({marker})\n- {words};\n+ {words};\n@end\n"
-    ));
-}
-
-/// The class a missing class method belongs to: the call's receiver, read
-/// from the source at the diagnostic's location, `[Class selector...]`. The
-/// receiver names the class when it spells one - an identifier, and by
-/// convention a class starts with a capital letter.
-fn receiver_class(path: &str, at: usize, selector: &str) -> Option<String> {
-    let source = std::fs::read_to_string(path).ok()?;
-    let line = source.lines().nth(at - 1)?;
-    let first = selector.split(':').next()?;
-    let at = line.find(first)?;
-    let open = line[..at].rfind('[')?;
-    let class: String = line[open + 1..]
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    (class.chars().next().is_some_and(|c| c.is_ascii_uppercase())).then_some(class)
-}
-
-/// An appended declaration spells its arguments `id`, the shape that answers
-/// a call of pointers. A call of a scalar (an `@objc` enum, a `BOOL`, a count)
-/// is no pointer under ARC, and clang names both sides of the mismatch: the
-/// parameter and the declaration's line, and the type the call sends. The
-/// declaration adopts that type; it is the type the Swift side carries, and
-/// the message send at runtime passes exactly it.
-fn repair_types(header: &Path, text: &str) -> Result<bool> {
-    let twin = twin_of(header);
-    let mut lines: Vec<String> = std::fs::read_to_string(header)?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let mut sent: Option<String> = None;
-    let mut calls: Vec<(String, usize, String)> = Vec::new();
-    let mut changed = false;
-    for line in text.lines() {
-        let Some((path, at, msg)) = diagnostic(line) else {
-            continue;
-        };
-        if let Some(rest) = msg.strip_prefix("passing argument to parameter '") {
-            let param = rest.split('\'').next().unwrap_or_default();
-            let Some(ty) = sent.take() else { continue };
-            if twin.as_deref() != Some(Path::new(&path)) {
-                continue;
-            }
-            if lines
-                .get_mut(at - 1)
-                .is_some_and(|line| retype(line, param, &ty))
-            {
-                changed = true;
-            }
-            continue;
-        }
-        if let Some(ty) = sent_type(&msg) {
-            sent = Some(ty);
-            continue;
-        }
-        if let Some(ty) = returned_type(&msg) {
-            calls.push((path, at, ty));
-        }
-    }
-    for (path, at, ty) in calls {
-        let Ok(source) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(line) = source.lines().nth(at - 1) else {
-            continue;
-        };
-        if retarget(&mut lines, line, &ty) {
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(false);
-    }
-    let body = format!("{}\n", lines.join("\n"));
-    std::fs::write(header, &body)?;
-    if let Some(twin) = twin {
-        if twin.is_file() {
-            std::fs::write(&twin, &body)?;
-        }
-    }
-    Ok(true)
-}
-
-/// Location and message of a clang diagnostic line, `path:line:col: kind: message`.
-fn diagnostic(line: &str) -> Option<(String, usize, String)> {
-    let (loc, msg) = line
-        .split_once(": error: ")
-        .or_else(|| line.split_once(": note: "))?;
-    let mut parts = loc.rsplitn(3, ':');
-    parts.next()?;
-    let at = parts.next()?.parse().ok()?;
-    Some((parts.next()?.to_owned(), at, msg.to_owned()))
-}
-
-/// The type a call sends to a parameter the declaration spells `id`.
-fn sent_type(msg: &str) -> Option<String> {
-    // ARC names some forbidden shapes by kind, not by type. The declaration
-    // adopts a plain pointer: a call's pointer - an `NSError **`
-    // out-parameter, a C string, a `void *` - converts to it with a warning,
-    // and the Swift method reads the pointer it carries.
-    if msg.contains("indirect pointer to an Objective-C pointer") {
-        return Some("void *".to_owned());
-    }
-    if msg.contains("C string literal") {
-        return Some("const char *".to_owned());
-    }
-    if msg.contains("non-ARC-aware pointer type") {
-        return Some("void *".to_owned());
-    }
-    let tail = ["sending '", "conversion of '", "rvalue of type '"]
-        .into_iter()
-        .find_map(|marker| msg.find(marker).map(|at| &msg[at + marker.len()..]))?;
-    let ty = tail.split('\'').next()?.trim().to_owned();
-    (ty != "id"
-        && (msg.contains("parameter of type 'id'")
-            || msg.contains("to 'id' is disallowed with ARC")))
-    .then_some(ty)
-}
-
-/// The type a call's result is used as, where the declaration returns `id`.
-fn returned_type(msg: &str) -> Option<String> {
-    let tail = [
-        "conversion initializing '",
-        "conversion assigning to '",
-        "conversion passing 'id' to parameter of type '",
-        "to non-scalar type '",
-        "assigning to 'id' from incompatible type '",
-    ]
-    .into_iter()
-    .find_map(|marker| msg.find(marker).map(|at| &msg[at + marker.len()..]))?;
-    let ty = tail.split('\'').next()?.trim().to_owned();
-    (ty != "id").then_some(ty)
-}
-
-/// One appended declaration adopts a real type for one argument: clang named
-/// the parameter, and the type is what the call sends. The setter of an
-/// appended property names its parameter with the property.
-fn retype(line: &mut String, param: &str, ty: &str) -> bool {
-    // The parameter's current type: what the append gave it, and what a
-    // previous repair gave it - the repairs run in this order.
-    for old in ["(id)", "(void **)", "(void *)", "(const char *)"] {
-        let needle = format!("{old}{param}");
-        if let Some(at) = line.find(&needle) {
-            *line = format!("{}({}){}", &line[..at], ty, &line[at + old.len()..]);
-            return true;
-        }
-    }
-    // The setter of an appended property names its parameter with the property.
-    if let Some(at) = line.find(&format!(" id {param};")) {
-        *line = format!("{}{}{}", &line[..at + 1], ty, &line[at + 3..]);
-        return true;
-    }
-    false
-}
-
-/// The declaration whose result the call line uses: an appended declaration
-/// returns `id`, and the line's selector names one. The best match - the most
-/// keywords it spells - adopts the type the call uses.
-fn retarget(lines: &mut [String], call: &str, ty: &str) -> bool {
-    let mut best: Option<(usize, usize)> = None;
-    let mut appended = false;
-    for (index, line) in lines.iter().enumerate() {
-        if line.starts_with("@interface") {
-            appended = line.contains("XTOOL_SWIFT_COMPAT_");
-        } else if line.starts_with("@end") {
-            appended = false;
-        } else if !appended {
-            continue;
-        } else {
-            let score = match line
-                .strip_prefix("- (id)")
-                .or_else(|| line.strip_prefix("+ (id)"))
-            {
-                Some(decl) => {
-                    let keywords = keywords(decl);
-                    if keywords.is_empty() {
-                        let name = decl.trim_end_matches(';').trim();
-                        (call.contains(&format!(".{name}")) || call.contains(&format!("{name}]")))
-                            .then_some(1)
-                    } else {
-                        keywords
-                            .iter()
-                            .all(|keyword| call.contains(&format!("{keyword}:")))
-                            .then_some(keywords.len())
-                    }
-                }
-                None => property_name(line).and_then(|name| {
-                    (call.contains(&format!(".{name}")) || call.contains(&format!("{name}]")))
-                        .then_some(1)
-                }),
-            };
-            if score.is_some_and(|score| best.is_none_or(|(best, _)| score > best)) {
-                best = score.map(|score| (score, index));
-            }
-        }
-    }
-    let Some((_, index)) = best else {
-        return false;
-    };
-    let line = &mut lines[index];
-    if let Some(at) = line.find("(id)") {
-        *line = format!("{}({}){}", &line[..at], ty, &line[at + 4..]);
-    } else if let Some(at) = line.find(" id ") {
-        *line = format!("{}{}{}", &line[..at + 1], ty, &line[at + 3..]);
-    } else {
-        return false;
-    }
-    true
-}
-
-/// The selector keywords a declaration spells: `initWithThread:(id)a errorType:(id)b`
-/// names `initWithThread` and `errorType`.
-fn keywords(decl: &str) -> Vec<String> {
-    let chars: Vec<char> = decl.chars().collect();
-    let mut words = Vec::new();
-    let mut index = 0;
-    while index < chars.len() {
-        let start = index;
-        while index < chars.len() && (chars[index].is_ascii_alphanumeric() || chars[index] == '_') {
-            index += 1;
-        }
-        if start == index {
-            index += 1;
-            continue;
-        }
-        let mut after = index;
-        while chars.get(after) == Some(&' ') {
-            after += 1;
-        }
-        if chars.get(after) == Some(&':') {
-            words.push(chars[start..index].iter().collect());
-            index = after + 1;
-        }
-    }
-    words
-}
-
-/// The property an appended declaration declares: `@property (nonatomic, assign) id name;`.
-fn property_name(line: &str) -> Option<&str> {
-    line.strip_prefix("@property (nonatomic, assign) id ")?
-        .strip_suffix(';')
 }
 
 /// A project links files its own build steps produce. A dependency built by
@@ -6187,44 +5597,145 @@ mod tests {
         assert_eq!(d.str("CFBundleVersion"), Some("42"));
     }
 
+    /// One slice's entry, as a catalog's Info.plist spells it.
+    fn slice(
+        identifier: &str,
+        library: &str,
+        platform: &str,
+        variant: bool,
+        archs: &[&str],
+    ) -> Value {
+        dict_with(|d| {
+            d.insert("LibraryIdentifier".to_owned(), Value::from(identifier));
+            d.insert("LibraryPath".to_owned(), Value::from(library));
+            d.insert("SupportedPlatform".to_owned(), Value::from(platform));
+            if variant {
+                d.insert(
+                    "SupportedPlatformVariant".to_owned(),
+                    Value::from("simulator"),
+                );
+            }
+            d.insert(
+                "SupportedArchitectures".to_owned(),
+                Value::from(archs.iter().map(|a| Value::from(*a)).collect::<Vec<_>>()),
+            );
+        })
+    }
+
+    fn catalog(path: &Path, entries: Vec<Value>) {
+        std::fs::create_dir_all(path).unwrap();
+        plist::Value::from(Dictionary::from_iter([(
+            "AvailableLibraries".to_owned(),
+            Value::from(entries),
+        )]))
+        .to_file_xml(path.join("Info.plist"))
+        .unwrap();
+    }
+
     #[test]
     fn xcframework_slices_pick_the_device_architecture() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Foo.xcframework");
-        std::fs::create_dir_all(&path).unwrap();
-        plist::Value::from(Dictionary::from_iter([(
-            "AvailableLibraries".to_owned(),
-            Value::from(vec![
-                dict_with(|d| {
-                    d.insert(
-                        "LibraryIdentifier".to_owned(),
-                        Value::from("ios-arm64_x86_64-simulator"),
-                    );
-                    d.insert("LibraryPath".to_owned(), Value::from("Foo.framework"));
-                    d.insert("SupportedPlatform".to_owned(), Value::from("iOS"));
-                    d.insert(
-                        "SupportedArchitectures".to_owned(),
-                        Value::from(vec![Value::from("arm64"), Value::from("x86_64")]),
-                    );
-                }),
-                dict_with(|d| {
-                    d.insert("LibraryIdentifier".to_owned(), Value::from("ios-arm64"));
-                    d.insert("LibraryPath".to_owned(), Value::from("Foo.framework"));
-                    d.insert("SupportedPlatform".to_owned(), Value::from("iOS"));
-                    d.insert(
-                        "SupportedArchitectures".to_owned(),
-                        Value::from(vec![Value::from("arm64")]),
-                    );
-                }),
-            ]),
-        )]))
-        .to_file_xml(path.join("Info.plist"))
-        .unwrap();
+        // A slice is the directory its identifier names, and the reader
+        // checks the promise: both slices the catalog lists are on disk.
+        std::fs::create_dir_all(path.join("ios-arm64/Foo.framework")).unwrap();
+        std::fs::create_dir_all(path.join("ios-arm64_x86_64-simulator/Foo.framework")).unwrap();
+        catalog(
+            &path,
+            vec![
+                slice(
+                    "ios-arm64_x86_64-simulator",
+                    "Foo.framework",
+                    "iOS",
+                    true,
+                    &["arm64", "x86_64"],
+                ),
+                slice("ios-arm64", "Foo.framework", "iOS", false, &["arm64"]),
+            ],
+        );
 
         let (dir, name) = xcframework_slice(&path, "arm64").unwrap();
-        assert_eq!(dir, path);
+        assert_eq!(dir, path.join("ios-arm64"));
         assert_eq!(name, "Foo");
-        assert!(xcframework_slice(&path, "x86_64").is_err());
+        // The x86_64 of the simulator slice answers no device link: the
+        // device slice carries arm64 alone, and the error says so.
+        let error = xcframework_slice(&path, "x86_64").unwrap_err().to_string();
+        assert!(error.contains("carries no iOS slice for x86_64"), "{error}");
+    }
+
+    #[test]
+    fn a_catalog_of_simulator_slices_answers_no_device() {
+        // The old reader answered an empty `SupportedPlatform` with any
+        // slice, and read no `SupportedPlatformVariant` at all: a catalog
+        // that carries only the simulator has no answer for a device
+        // build, and the build must hear that, not link a simulator
+        // binary into a device app.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Foo.xcframework");
+        std::fs::create_dir_all(path.join("ios-arm64_x86_64-simulator/Foo.framework")).unwrap();
+        catalog(
+            &path,
+            vec![slice(
+                "ios-arm64_x86_64-simulator",
+                "Foo.framework",
+                "iOS",
+                true,
+                &["arm64"],
+            )],
+        );
+        let error = xcframework_slice(&path, "arm64").unwrap_err().to_string();
+        assert!(error.contains("carries no iOS device slice"), "{error}");
+    }
+
+    #[test]
+    fn a_catalog_must_carry_the_slice_it_promises() {
+        // A catalog trimmed by hand, or a copy that lost its directory:
+        // the Info.plist promises a slice the bundle does not contain, and
+        // the build stops naming it - not the link that dies later on the
+        // framework that is not there.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Foo.xcframework");
+        catalog(
+            &path,
+            vec![slice(
+                "ios-arm64",
+                "Foo.framework",
+                "iOS",
+                false,
+                &["arm64"],
+            )],
+        );
+        let error = xcframework_slice(&path, "arm64").unwrap_err().to_string();
+        assert!(
+            error.contains("promises a slice named ios-arm64"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_slice_missing_a_key_fails_the_read() {
+        // The keys are not optional: a slice that names no platform, no
+        // library or no architecture is a catalog the build cannot read,
+        // and the error names the key.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Foo.xcframework");
+        std::fs::create_dir_all(path.join("ios-arm64/Foo.framework")).unwrap();
+        catalog(
+            &path,
+            vec![dict_with(|d| {
+                d.insert("LibraryIdentifier".to_owned(), Value::from("ios-arm64"));
+                d.insert("LibraryPath".to_owned(), Value::from("Foo.framework"));
+                d.insert(
+                    "SupportedArchitectures".to_owned(),
+                    Value::from(vec![Value::from("arm64")]),
+                );
+            })],
+        );
+        let error = xcframework_slice(&path, "arm64").unwrap_err().to_string();
+        assert!(
+            error.contains("a slice carries no SupportedPlatform"),
+            "{error}"
+        );
     }
 
     #[test]

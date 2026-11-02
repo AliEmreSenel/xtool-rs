@@ -71,6 +71,13 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Refresh the .strings files a script phase's genstrings call names
+    #[command(name = "__genstrings", hide = true)]
+    Genstrings {
+        /// genstrings' own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Interact with Apple Developer Services
     Ds {
         #[command(subcommand)]
@@ -458,6 +465,7 @@ async fn main() -> Result<()> {
         Command::Project { cmd } => project(cmd.unwrap_or(ProjectCmd::List { path: None })).await,
         Command::Mig { args } => mig(&args),
         Command::ResourceTool { tool, args } => resource_tool(&tool, &args),
+        Command::Genstrings { args } => xkit::genstrings::run(&args).map_err(anyhow::Error::from),
         Command::Ds { cmd } => ds(cmd).await,
         Command::Devices {
             conn,

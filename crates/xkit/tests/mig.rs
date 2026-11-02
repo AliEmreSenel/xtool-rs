@@ -79,17 +79,22 @@ void run_server(mach_port_t server) {
 "#;
 
 /// Generate from the SDK's real `mach_exc.defs` and compile what comes out for
-/// arm64 iOS: the server, and an app written against the header.
+/// arm64 iOS: the server, and an app written against the header. The host
+/// needs the installed SDK and clang; without them the test says so.
 #[test]
-#[ignore = "needs an installed Darwin SDK and clang; run with --ignored"]
 fn the_sdk_definitions_generate_c_that_compiles_for_a_device() {
-    let installed = sdk::DarwinSDK::current()
-        .unwrap()
-        .expect("no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`");
+    let installed = sdk::DarwinSDK::current().expect("the SDK's own record is readable");
+    let Some(installed) = installed else {
+        eprintln!("skipped: no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`");
+        return;
+    };
     let defs = mach_exc_defs(&installed.bundle);
     assert!(defs.is_file(), "{} is not there", defs.display());
     let ios = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).unwrap();
-    let tools = xcodebuild::Tools::find().expect("clang");
+    let Ok(tools) = xcodebuild::Tools::find() else {
+        eprintln!("skipped: clang is not on this host's PATH");
+        return;
+    };
     let out = tempfile::tempdir().unwrap();
 
     // Exactly what a project's build rule asks of `mig`.

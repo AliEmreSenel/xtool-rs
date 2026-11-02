@@ -1,16 +1,18 @@
-//! The built-in anisette provider: the machine identity it stores, and —
-//! under `--ignored` — Apple's own attestation library, loaded for real.
+//! The built-in anisette provider: the machine identity it stores, and
+//! Apple's own attestation library, loaded for real.
 //!
 //! The library needs a directory with `libstoreservicescore.so` and
 //! `libCoreADI.so` (xtool downloads them into its cache on first use):
 //!
 //! ```text
-//! XTOOL_ANISETTE_LIBS=/path/to/natives cargo test -p xkit --test anisette -- --ignored
+//! XTOOL_ANISETTE_LIBS=/path/to/natives cargo test -p xkit --test anisette
 //! ```
 //!
-//! The last test also needs a provisioning record made by the reference tool:
-//! point `$XTOOL_ANISETTE_STATE` at a directory holding its `adi.pb` and
-//! `device.json`.
+//! A host that names no such directory says so and passes for what it cannot
+//! run. The test that mints passwords also needs a provisioning record made by
+//! the reference tool: point `$XTOOL_ANISETTE_STATE` at a directory holding
+//! its `adi.pb` and `device.json`. Only the last test, which talks to Apple's
+//! provisioning service, stays behind `--ignored`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -62,11 +64,10 @@ fn one_uuid_is_the_device_the_user_and_the_library_id() {
 /// Apple's library loads, initialises, and reports a fresh machine as
 /// unprovisioned — the state the provisioning handshake starts from.
 #[test]
-#[ignore = "needs Apple's natives: $XTOOL_ANISETTE_LIBS"]
 fn a_fresh_machine_reports_itself_unprovisioned() {
     let _turn = ENV.lock().unwrap();
     let Some(libs) = natives() else {
-        eprintln!("set $XTOOL_ANISETTE_LIBS to a directory holding both natives");
+        eprintln!("skipped: set $XTOOL_ANISETTE_LIBS to a directory holding both natives");
         return;
     };
     let home = tempfile::tempdir().unwrap();
@@ -83,14 +84,13 @@ fn a_fresh_machine_reports_itself_unprovisioned() {
 /// loader under the identity we derive: the record is recognised, so the
 /// identifier, the user id and the on-disk layout all agree with the tool's.
 #[test]
-#[ignore = "needs Apple's natives and a record: $XTOOL_ANISETTE_STATE"]
 fn a_record_from_the_reference_tool_mints_passwords() {
     let _turn = ENV.lock().unwrap();
     let (Some(libs), Some(state)) = (
         natives(),
         std::env::var_os("XTOOL_ANISETTE_STATE").map(PathBuf::from),
     ) else {
-        eprintln!("set $XTOOL_ANISETTE_LIBS and $XTOOL_ANISETTE_STATE");
+        eprintln!("skipped: set $XTOOL_ANISETTE_LIBS and $XTOOL_ANISETTE_STATE");
         return;
     };
     let reference: serde_json::Value =

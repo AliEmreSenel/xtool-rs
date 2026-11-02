@@ -825,12 +825,13 @@ exec "$bin_dir/orig/ld64.lld" "$@"
 /// `bin/llvm-lib`.
 ///
 /// Xcode's Libtool job names a target's objects with `-filelist`, and a target
-/// that compiles no sources - the wrapper product of a binary target, which
-/// carries its code in from the archive a `-l` flag names - names none. Real
-/// libtool merges that archive's members into the product, and writes an empty
-/// archive when nothing is named; this librarian stops at the empty list, and
-/// the job fails. The empty list gets its archive here: the members of every
-/// library the `-L` directories answer, and an empty one when none does.
+/// that compiles no sources - the wrapper product of a binary target - names
+/// none. Real libtool answers an empty list with an empty archive: the product
+/// has no objects of its own, and the code it stands for reaches the link that
+/// imports it from the archives its own flags name. This librarian writes the
+/// same empty archive, and merges nothing: a member borrowed from a library
+/// the job did not name would put code into a product its build never
+/// compiled.
 const LIBTOOL_TRAMPOLINE: &str = r#"#!/bin/sh
 
 set -eu
@@ -849,8 +850,6 @@ bin_dir="$(CDPATH= cd -P "$script_dir" && pwd -P)"
 filelist=
 output=
 dependency_info=
-names=
-dirs=
 expecting=
 for argument do
     if [ -n "$expecting" ]; then
@@ -866,53 +865,18 @@ for argument do
         -filelist) expecting=filelist ;;
         -o) expecting=output ;;
         -dependency_info) expecting=dependency_info ;;
-        -l*) names="$names
-${argument#-l}" ;;
-        -L*) dirs="$dirs
-${argument#-L}" ;;
     esac
 done
 
 if [ -n "$filelist" ] && [ ! -s "$filelist" ] && [ -n "$output" ]; then
-    tmp=$(mktemp -d)
-    found=
-    index=0
-    oldifs=$IFS
-    IFS='
-'
-    for name in $names; do
-        [ -n "$name" ] || continue
-        for dir in $dirs; do
-            library="$dir/lib$name.a"
-            if [ -f "$library" ]; then
-                index=$((index + 1))
-                mkdir "$tmp/$index"
-                (cd "$tmp/$index" && "$bin_dir/llvm-ar" x "$library")
-                found=1
-                break
-            fi
-        done
-    done
-    IFS=$oldifs
+    # The job names no objects, and real libtool answers with an empty
+    # archive. Nothing is merged in from a library the job did not name.
+    printf '!<arch>\n' > "$output"
     # The driver reads the dependency file as ld64 records: an opcode byte
-    # opens each, a NUL ends its name. The file opens with a version record,
-    # opcode 0x00, and every name the archive carries follows as an input,
-    # opcode 0x10. A file that opens any other way the driver calls corrupt.
-    if [ -z "$found" ] || ! ls "$tmp"/*/* >/dev/null 2>&1; then
-        printf '!<arch>\n' > "$output"
-        [ -n "$dependency_info" ] && printf '\000libtool\000' > "$dependency_info"
-    else
-        # The members of every named library: one target's link, whose
-        # archives carry the names their build wrote.
-        "$bin_dir/llvm-ar" rcs "$output" "$tmp"/*/*
-        if [ -n "$dependency_info" ]; then
-            printf '\000libtool\000' > "$dependency_info"
-            for member in "$tmp"/*/*; do
-                printf '\020%s\000' "$member" >> "$dependency_info"
-            done
-        fi
-    fi
-    rm -rf "$tmp"
+    # opens each, a NUL ends its name. The file opens with a version
+    # record, opcode 0x00, and this archive carries no input to name. A
+    # file that opens any other way the driver calls corrupt.
+    [ -n "$dependency_info" ] && printf '\000libtool\000' > "$dependency_info"
     exit 0
 fi
 
@@ -1510,9 +1474,8 @@ impl Builder {
         // Swift's swift-build backend expects an Apple-flavoured librarian for
         // Apple platforms; it accepts `llvm-lib` when it is named explicitly.
         // Xcode's Libtool job of a target that compiles no sources names an
-        // empty file list, and this librarian stops there - the wrapper
-        // carries the archive its -l flags name - so the file is wrapped the
-        // way the linker is.
+        // empty file list, and real libtool answers it with an empty archive,
+        // so the file is wrapped to write what the empty list names.
         let llvm_lib = toolset.join("bin/llvm-lib");
         std::fs::rename(toolset.join("bin/libtool"), &llvm_lib)?;
         std::fs::rename(&llvm_lib, orig.join("llvm-lib"))?;
@@ -2375,10 +2338,12 @@ mod tests {
     }
 
     #[test]
-    fn the_librarian_merges_the_archives_an_empty_file_list_names() {
+    fn the_librarian_writes_the_empty_archive_a_job_with_no_objects_names() {
         // Xcode's Libtool job for the wrapper product of a binary target:
-        // no objects of its own, its code carried in by the archive its
-        // `-l` flag names, found in the `-L` directory.
+        // no objects of its own. Real libtool answers the empty list with
+        // an empty archive, and the librarian writes exactly that - it
+        // merges no member from the archive a `-l` flag happens to name,
+        // because code a build did not compile has no place in its product.
         let dir = fixture_dir("libtool");
         let products = dir.join("products");
         std::fs::create_dir_all(&products).unwrap();
@@ -2425,7 +2390,8 @@ mod tests {
             String::from_utf8_lossy(&run.stderr)
         );
 
-        // The archive carries the library's member, not nothing.
+        // The archive is empty: the format's magic and no member, not the
+        // member of a library the job's own -l flag named.
         let listed = std::process::Command::new("ar")
             .arg("t")
             .arg(&output)
@@ -2433,14 +2399,17 @@ mod tests {
             .unwrap();
         assert!(listed.status.success());
         let members = String::from_utf8_lossy(&listed.stdout);
-        assert!(members.contains("signal_ffi.c"), "{members}");
+        assert!(
+            members.trim().is_empty(),
+            "the librarian merged {members:?} into a job that named none"
+        );
         // The dependency file is ld64 records the driver reads: a version
-        // record opens it, and the member the archive carries follows as an
-        // input, every name ended by its own NUL.
+        // record opens it, and no input follows, every name of an archive
+        // that carries none.
         let bytes = std::fs::read(&dependency_info).unwrap();
         assert_eq!(bytes.first(), Some(&0), "{bytes:?}");
         assert!(bytes.windows(7).any(|w| w == b"libtool"), "{bytes:?}");
-        assert!(bytes.contains(&0x10), "{bytes:?}");
+        assert!(!bytes.contains(&0x10), "{bytes:?}");
         assert_eq!(bytes.last(), Some(&0), "{bytes:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
