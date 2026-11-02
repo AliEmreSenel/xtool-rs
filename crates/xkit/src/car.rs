@@ -464,6 +464,233 @@ impl<'a> Bom<'a> {
     }
 }
 
+/// A store under construction, laid out the way Apple's writer lays stores
+/// out: slot 0 is the empty slot every measured store starts with, data
+/// begins at 512 (where `CARHEADER` lives), every slot sits on an 8-byte
+/// boundary, gaps are zeros, and the name table and slot index close the
+/// file. The ids a tree hands out are allocation order, and slot ids ascend
+/// with file addresses — the invariant every measured store obeys.
+#[derive(Default)]
+pub struct StoreBuilder {
+    slots: Vec<Vec<u8>>,
+    names: Vec<(String, u32)>,
+}
+
+impl StoreBuilder {
+    /// A builder with slot 0 reserved empty, as every store's is.
+    pub fn new() -> Self {
+        Self {
+            slots: vec![Vec::new()],
+            names: Vec::new(),
+        }
+    }
+
+    /// Append a slot's bytes; its id is the returned index.
+    pub fn add(&mut self, bytes: &[u8]) -> u32 {
+        self.slots.push(bytes.to_vec());
+        (self.slots.len() - 1) as u32
+    }
+
+    /// Name a slot, in writer order.
+    pub fn name(&mut self, name: &str, slot: u32) {
+        self.names.push((name.to_string(), slot));
+    }
+
+    /// The id of the next slot, without reserving it.
+    pub fn next_slot(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    /// Tile the store: the 1024-byte header, slots 8-byte aligned from 512,
+    /// the name table, and the slot index at the end of the file.
+    pub fn finish(&self) -> Vec<u8> {
+        let mut addrs = vec![(0u32, 0u32); self.slots.len()];
+        let mut at = 512u32;
+        for (i, b) in self.slots.iter().enumerate().skip(1) {
+            if b.is_empty() {
+                continue;
+            }
+            at = (at + 7) & !7;
+            addrs[i] = (at, b.len() as u32);
+            at += b.len() as u32;
+        }
+        // Name table, clear of the 1024-byte header.
+        let vars_off = ((at + 7) & !7).max(HEADER_SIZE as u32);
+        let mut vars = Vec::new();
+        vars.extend_from_slice(&(self.names.len() as u32).to_be_bytes());
+        for (name, slot) in &self.names {
+            vars.extend_from_slice(&slot.to_be_bytes());
+            vars.push(name.len() as u8);
+            vars.extend_from_slice(name.as_bytes());
+        }
+        vars.extend_from_slice(&[0u8; 5]);
+        let vars_len = vars.len() as u32;
+        // Slot index, padded to 8 like the measured files.
+        let index_off = (vars_off + vars_len + 7) & !7;
+        let index_len = (4 + 8 * self.slots.len() as u32 + 7) & !7;
+        let used = addrs.iter().filter(|(a, l)| *a != 0 && *l != 0).count() as u32;
+        let mut out = vec![0u8; (index_off + index_len) as usize];
+        out[..MAGIC.len()].copy_from_slice(MAGIC);
+        for (at, v) in [
+            (0x08, 1u32),
+            (0x0c, used),
+            (0x10, index_off),
+            (0x14, index_len),
+            (0x18, vars_off),
+            (0x1c, vars_len),
+        ] {
+            out[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        for (i, b) in self.slots.iter().enumerate().skip(1) {
+            let (a, l) = addrs[i];
+            if l == 0 {
+                continue;
+            }
+            out[a as usize..a as usize + l as usize].copy_from_slice(b);
+        }
+        let vo = vars_off as usize;
+        out[vo..vo + vars.len()].copy_from_slice(&vars);
+        let io = index_off as usize;
+        out[io..io + 4].copy_from_slice(&(self.slots.len() as u32).to_be_bytes());
+        for (i, (a, l)) in addrs.iter().enumerate() {
+            out[io + 4 + 8 * i..io + 8 + 8 * i].copy_from_slice(&a.to_be_bytes());
+            out[io + 8 + 8 * i..io + 12 + 8 * i].copy_from_slice(&l.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// One tree record: its key bytes and its value bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record<'a>(pub &'a [u8], pub &'a [u8]);
+
+/// The layout knobs a tree header stores besides its records.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeParams {
+    /// The node block size: 4096 for name/key trees, 1024 for bitmap keys.
+    pub node_size: u32,
+    /// Header flags; bit 0 keeps each 4-byte key inside the entry.
+    pub flags: u8,
+    /// The key format: -1 for variable keys, 0 for none, n for fixed n.
+    pub key_len: i32,
+}
+
+/// Write a tree into a store the way Apple's writer does: a chain of leaves,
+/// a root above them when the chain runs long, keys and values in slots of
+/// their own (a `flags & 1` tree keeps its 4-byte keys inside the entries
+/// instead). Returns the tree's header slot.
+///
+/// `records` must ascend by key. Leaves fill to `node_size / 8 * 8` entries
+/// and about `4 * node_size` bytes, the budget the corpus' leaves measure.
+/// The root carries one entry per leaf except the last —
+/// `(leafSlot, leafLastKeySlot)` — so the chain's last leaf is reachable
+/// only by walking the chain, exactly as Apple's own trees are.
+pub fn add_tree(
+    sb: &mut StoreBuilder,
+    name: &str,
+    p: TreeParams,
+    records: &[Record<'_>],
+) -> Result<u32> {
+    let node_size = p.node_size;
+    if node_size < 20 {
+        return Err(Error::msg("tree: node size leaves no room for entries"));
+    }
+    let cap = ((node_size - 12) / 8) as usize;
+    let inline = p.flags & 1 != 0;
+    let mut starts = Vec::new();
+    let (mut start, mut size) = (0usize, 12usize);
+    for (i, Record(k, v)) in records.iter().enumerate() {
+        let item = 8 + if inline { v.len() } else { k.len() + v.len() };
+        if i > start && (i - start >= cap || size + item > 4 * node_size as usize) {
+            starts.push(start);
+            start = i;
+            size = 12;
+        }
+        size += item;
+    }
+    starts.push(start);
+    if records.is_empty() {
+        // An empty tree is one empty leaf, as measured.
+        starts = vec![0];
+    }
+    let leaves = starts.len();
+    let per = if inline { 1 } else { 2 };
+    let header = sb.add(&[0u8; 29]);
+    let leaf0 = header + 1;
+    let data0 = leaf0 + leaves as u32;
+    let key_of = |r: usize| -> Result<u32> {
+        if inline {
+            Ok(u32::from_be_bytes(records[r].0.try_into().map_err(
+                |_| Error::msg("tree: an inline key must be 4 bytes"),
+            )?))
+        } else {
+            Ok(data0 + (per * r) as u32)
+        }
+    };
+    // Leaf nodes in chain order: slot ids ascend with the chain, measured.
+    for (i, &from) in starts.iter().enumerate() {
+        let to = starts.get(i + 1).copied().unwrap_or(records.len());
+        let n = to - from;
+        let mut nb = Vec::with_capacity(12 + 8 * n);
+        nb.extend_from_slice(&1u16.to_be_bytes());
+        nb.extend_from_slice(&(n as u16).to_be_bytes());
+        nb.extend_from_slice(
+            &if i + 1 < leaves {
+                leaf0 + i as u32 + 1
+            } else {
+                0
+            }
+            .to_be_bytes(),
+        );
+        nb.extend_from_slice(&if i > 0 { leaf0 + i as u32 - 1 } else { 0 }.to_be_bytes());
+        for r in from..to {
+            let value = if inline {
+                data0 + r as u32
+            } else {
+                data0 + (2 * r) as u32 + 1
+            };
+            nb.extend_from_slice(&value.to_be_bytes());
+            nb.extend_from_slice(&key_of(r)?.to_be_bytes());
+        }
+        sb.add(&nb);
+    }
+    // Data slots in record order: key then value, so valueSlot == keySlot+1.
+    for Record(k, v) in records {
+        if !inline {
+            sb.add(k);
+        }
+        sb.add(v);
+    }
+    // The root above the chain, when there is a chain.
+    let child = if leaves == 1 {
+        leaf0
+    } else {
+        let mut rb = Vec::with_capacity(12 + 8 * (leaves - 1));
+        rb.extend_from_slice(&0u16.to_be_bytes());
+        rb.extend_from_slice(&((leaves - 1) as u16).to_be_bytes());
+        rb.extend_from_slice(&0u32.to_be_bytes());
+        rb.extend_from_slice(&0u32.to_be_bytes());
+        for i in 0..leaves - 1 {
+            let last = *starts.get(i + 1).unwrap() - 1;
+            rb.extend_from_slice(&(leaf0 + i as u32).to_be_bytes());
+            rb.extend_from_slice(&key_of(last)?.to_be_bytes());
+        }
+        sb.add(&rb)
+    };
+    let mut hdr = Vec::with_capacity(29);
+    hdr.extend_from_slice(b"tree");
+    hdr.extend_from_slice(&1u32.to_be_bytes());
+    hdr.extend_from_slice(&child.to_be_bytes());
+    hdr.extend_from_slice(&node_size.to_be_bytes());
+    hdr.extend_from_slice(&(records.len() as u32).to_be_bytes());
+    hdr.push(p.flags);
+    hdr.extend_from_slice(&p.key_len.to_be_bytes());
+    hdr.extend_from_slice(&0u32.to_be_bytes());
+    sb.slots[header as usize] = hdr;
+    sb.name(name, header);
+    Ok(header)
+}
+
 /// The catalog's own header, the `CARHEADER` block.
 #[derive(Debug, Clone, Default)]
 pub struct CarHeader {
@@ -802,6 +1029,95 @@ mod tests {
         let bom = Bom::parse(&data).unwrap();
         assert_eq!(bom.var_order, ["META"]);
         assert_eq!(bom.rebuild(), data);
+    }
+
+    #[test]
+    fn a_tree_round_trips_through_the_reader() {
+        let recs: Vec<(Vec<u8>, Vec<u8>)> = (0..3u32)
+            .map(|i| (format!("k{i:02}").into_bytes(), i.to_be_bytes().to_vec()))
+            .collect();
+        let rec: Vec<Record> = recs
+            .iter()
+            .map(|(k, v)| Record(k.as_slice(), v.as_slice()))
+            .collect();
+        let refs: Vec<(&[u8], &[u8])> = recs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let params = TreeParams {
+            node_size: 4096,
+            flags: 0,
+            key_len: -1,
+        };
+        let mut sb = StoreBuilder::new();
+        let h = add_tree(&mut sb, "T", params, &rec).unwrap();
+        let store = sb.finish();
+        let bom = Bom::parse(&store).unwrap();
+        assert_eq!(bom.var_order, ["T"]);
+        // One leaf, the tree's child, right under the header slot.
+        assert_eq!(bom.tree("T").unwrap().unwrap().child, h + 1);
+        assert_eq!(bom.records("T", true).unwrap(), refs);
+        // The builder's store is one the reader retiles byte for byte.
+        assert_eq!(bom.rebuild(), store);
+    }
+
+    #[test]
+    fn a_long_chain_gets_a_root_that_omits_its_last_leaf() {
+        let recs: Vec<(Vec<u8>, Vec<u8>)> = (0..(2 * 510 + 5) as u32)
+            .map(|i| (i.to_be_bytes().to_vec(), vec![i as u8]))
+            .collect();
+        let refs: Vec<(&[u8], &[u8])> = recs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let rec: Vec<Record> = refs.iter().copied().map(|(k, v)| Record(k, v)).collect();
+        let params = TreeParams {
+            node_size: 4096,
+            flags: 0,
+            key_len: -1,
+        };
+        let mut sb = StoreBuilder::new();
+        add_tree(&mut sb, "T", params, &rec).unwrap();
+        let store = sb.finish();
+        let bom = Bom::parse(&store).unwrap();
+        assert_eq!(bom.records("T", true).unwrap(), refs);
+        let t = bom.tree("T").unwrap().unwrap();
+        let leaves = bom.leaves("T").unwrap();
+        assert_eq!(leaves.len(), 3);
+        let root = bom.node(t.child).unwrap();
+        assert!(!root.is_leaf);
+        // One entry per leaf but the last, naming each leaf's slot.
+        assert_eq!(root.entries.len(), 2);
+        assert_eq!(root.entries[0].0, leaves[0].slot);
+        assert_eq!(root.entries[1].0, leaves[1].slot);
+        assert_eq!(bom.rebuild(), store);
+    }
+
+    #[test]
+    fn a_bitmap_tree_keeps_its_keys_inside() {
+        let recs: Vec<(Vec<u8>, Vec<u8>)> = (1..4u32)
+            .map(|i| (i.to_be_bytes().to_vec(), vec![i as u8; 8]))
+            .collect();
+        let refs: Vec<(&[u8], &[u8])> = recs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let rec: Vec<Record> = refs.iter().copied().map(|(k, v)| Record(k, v)).collect();
+        let params = TreeParams {
+            node_size: 1024,
+            flags: 1,
+            key_len: 0,
+        };
+        let mut sb = StoreBuilder::new();
+        add_tree(&mut sb, "B", params, &rec).unwrap();
+        let store = sb.finish();
+        let bom = Bom::parse(&store).unwrap();
+        let want: Vec<(u32, &[u8])> = refs
+            .iter()
+            .map(|(k, v)| (u32::from_be_bytes((*k).try_into().unwrap()), *v))
+            .collect();
+        assert_eq!(bom.bitmap_records("B").unwrap(), want);
+        assert_eq!(bom.rebuild(), store);
     }
 
     #[test]
