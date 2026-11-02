@@ -1962,7 +1962,13 @@ impl<'a> Context<'a> {
                 if let Some(parent) = map.parent() {
                     flags.includes.push(parent.to_path_buf());
                 }
-                flags.module_maps.push(map.clone());
+                // The map of a checkout builds a module only when the
+                // checkout carries its umbrella; a template beside a binary
+                // xcframework - MediaKit's - names a module no compile can
+                // build, and the bundle's own map answers it from `-F`.
+                if umbrella_dir(map).is_some() {
+                    flags.module_maps.push(map.clone());
+                }
             }
             for framework in [dir.clone(), dir.join("PackageFrameworks")]
                 .into_iter()
