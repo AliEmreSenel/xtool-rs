@@ -575,6 +575,28 @@ pub struct TreeParams {
     pub key_len: i32,
 }
 
+/// The record index each leaf starts at: the fill rule `add_tree` uses -
+/// a leaf takes `node_size / 8` entries at most, and about `4 * node_size`
+/// bytes of node and data - exposed so a caller can name a record's value
+/// slot from the tree's header slot.
+pub fn leaf_starts(p: TreeParams, records: &[Record<'_>]) -> Vec<usize> {
+    let cap = ((p.node_size.saturating_sub(12)) / 8).max(1) as usize;
+    let inline = p.flags & 1 != 0;
+    let mut starts = Vec::new();
+    let (mut start, mut size) = (0usize, 12usize);
+    for (i, Record(k, v)) in records.iter().enumerate() {
+        let item = 8 + if inline { v.len() } else { k.len() + v.len() };
+        if i > start && (i - start >= cap || size + item > 4 * p.node_size as usize) {
+            starts.push(start);
+            start = i;
+            size = 12;
+        }
+        size += item;
+    }
+    starts.push(start);
+    starts
+}
+
 /// Write a tree into a store the way Apple's writer does: a chain of leaves,
 /// a root above them when the chain runs long, keys and values in slots of
 /// their own (a `flags & 1` tree keeps its 4-byte keys inside the entries
@@ -595,20 +617,8 @@ pub fn add_tree(
     if node_size < 20 {
         return Err(Error::msg("tree: node size leaves no room for entries"));
     }
-    let cap = ((node_size - 12) / 8) as usize;
     let inline = p.flags & 1 != 0;
-    let mut starts = Vec::new();
-    let (mut start, mut size) = (0usize, 12usize);
-    for (i, Record(k, v)) in records.iter().enumerate() {
-        let item = 8 + if inline { v.len() } else { k.len() + v.len() };
-        if i > start && (i - start >= cap || size + item > 4 * node_size as usize) {
-            starts.push(start);
-            start = i;
-            size = 12;
-        }
-        size += item;
-    }
-    starts.push(start);
+    let mut starts = leaf_starts(p, records);
     if records.is_empty() {
         // An empty tree is one empty leaf, as measured.
         starts = vec![0];

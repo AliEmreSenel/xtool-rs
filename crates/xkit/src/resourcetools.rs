@@ -10,11 +10,11 @@
 //! `.stringsdict` a language's plural rules count with. xtool carries that
 //! compiler here, standing as `xcstringstool`.
 //!
-//! Asset catalogs and interface files are compiled by Apple's `actool` and
-//! `ibtool` into binary formats of Apple's own, which no open compiler here
-//! answers. This module carries neither: a build that needs one fails,
-//! naming the tool and the file, and the bundle stays unbuilt rather than
-//! false.
+//! An asset catalog is compiled by `actool`, which stands here as the real
+//! tool from the bytes measured in Apple's own catalogs; the compiler lives
+//! in [`crate::actool`]. Interface files stay Apple's `ibtool`'s own: a
+//! build that needs one fails, naming the tool and the file, and the bundle
+//! stays unbuilt rather than false.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -24,10 +24,13 @@ use crate::{Error, Result};
 
 /// The tool SwiftBuild spawns by bare name for a package's resources, and
 /// xtool compiles for real.
-pub const TOOLS: [&str; 1] = ["xcstringstool"];
+pub const TOOLS: [&str; 2] = ["xcstringstool", "actool"];
 
 /// The compiler's own version, as the probe prints it.
 const VERSION: &str = "xcstringstool version xtool-1.0\n";
+
+/// The asset compiler's own version.
+const ACTOOL_VERSION: &str = "actool version xtool-1.0\n";
 
 /// Install the compiler in the package root: a script that answers as
 /// `program` tells it to, under the tool's own name.
@@ -74,11 +77,21 @@ pub fn install_all(checkouts: &Path, program: &Path) -> Result<()> {
 
 /// Answer one tool's invocation: `xtool __resource-tool xcstringstool ...`.
 pub fn run(tool: &str, args: &[String]) -> Result<()> {
-    if tool != "xcstringstool" {
-        return Err(Error::msg(format!(
-            "no tool answers as {tool}: an asset catalog needs Apple's actool, an \
-             interface needs Apple's ibtool, and this host carries neither"
-        )));
+    match tool {
+        "actool" => {
+            if args.iter().any(|arg| arg == "--version") {
+                print!("{ACTOOL_VERSION}");
+                return Ok(());
+            }
+            return crate::actool::run(args);
+        }
+        "xcstringstool" => {}
+        _ => {
+            return Err(Error::msg(format!(
+                "no tool answers as {tool}: an interface needs Apple's ibtool, \
+                 which this host does not carry"
+            )));
+        }
     }
     if args.iter().any(|arg| arg == "--version") {
         print!("{VERSION}");
@@ -510,9 +523,10 @@ mod tests {
         assert!(file.is_file());
         let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
         assert_eq!(mode & 0o111, 0o111, "executable");
-        // The asset and interface compilers are not carried: no stub
-        // stands where they would lie.
-        assert!(!root.join("actool").exists());
+        // The asset compiler stands beside the string compiler; the
+        // interface compiler is not carried, and no stub lies where it
+        // would stand.
+        assert!(root.join("actool").is_file());
         assert!(!root.join("ibtool").exists());
     }
 
@@ -647,13 +661,11 @@ mod tests {
     }
 
     #[test]
-    fn an_asset_or_interface_tool_answers_nothing() {
-        // The formats Apple's tools own are not compiled here: the build
-        // hears it, and fails.
-        for tool in ["actool", "ibtool"] {
-            let error = run(tool, &[]).unwrap_err().to_string();
-            assert!(error.contains(tool), "{tool}: {error}");
-        }
+    fn an_interface_tool_answers_nothing() {
+        // The format ibtool owns is not compiled here: the build hears it,
+        // and fails.
+        let error = run("ibtool", &[]).unwrap_err().to_string();
+        assert!(error.contains("ibtool"), "{error}");
     }
 
     #[test]

@@ -1131,6 +1131,9 @@ struct Context<'a> {
     projects: BTreeMap<PathBuf, Rc<Project>>,
     /// Every target's product file name, so a linked file finds its producer.
     producers: Producers,
+    /// The app icon actool compiled from the target's asset catalog, which
+    /// keys the bundle's `CFBundleIcons`.
+    asset_icon: Option<String>,
     /// `BUILT_PRODUCTS_DIR`: every target's product lands here, the way Xcode's
     /// `Release-iphoneos` directory holds the whole build's.
     products: PathBuf,
@@ -1233,6 +1236,7 @@ impl<'a> Context<'a> {
             root: request.target.project(),
             projects: BTreeMap::new(),
             producers: Producers::new(),
+            asset_icon: None,
             products,
             work,
             bin: out.join("bin"),
@@ -3589,19 +3593,17 @@ fi
         Ok(())
     }
 
-    /// The resources phase: files copied into the bundle. An asset catalog is
-    /// compiled by `actool` and a storyboard by `ibtool`; this host carries
-    /// neither, so a target that carries one fails its build naming the tool
-    /// and the file, instead of shipping a bundle whose resources are missing.
+    /// The resources phase: files copied into the bundle. An asset catalog
+    /// is compiled by actool into the bundle's `Assets.car`, and the app icon
+    /// the build names keys its `CFBundleIcons`; a storyboard needs ibtool,
+    /// which this host does not carry, so a target with one fails its build
+    /// naming the tool and the file, instead of shipping a bundle whose
+    /// resources are missing.
     fn copy_resources(&mut self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
+        let mut catalogs: Vec<PathBuf> = Vec::new();
         for resource in target.resources(settings) {
             match resource.kind {
-                FileType::AssetCatalog => {
-                    return Err(Error::msg(format!(
-                        "{} is an asset catalog: compiling it needs actool, which this host does not carry",
-                        resource.path.display()
-                    )));
-                }
+                FileType::AssetCatalog => catalogs.push(resource.path.clone()),
                 // A storyboard needs ibtool; copying the source in would ship
                 // a file the app cannot read.
                 FileType::Other if is_storyboard(&resource.path) => {
@@ -3631,6 +3633,44 @@ fi
                     copy_into(&resource.path, &dir)?;
                 }
             }
+        }
+        // Every catalog of the target compiles into one car.
+        if !catalogs.is_empty() {
+            self.compile_catalogs(&catalogs, dir, settings)?;
+        }
+        Ok(())
+    }
+
+    /// Compile the target's asset catalogs into the bundle's `Assets.car`,
+    /// from the facts measured in Apple's own catalogs (see [`crate::actool`]),
+    /// and name the app icon the build asks for, when a catalog carries it.
+    fn compile_catalogs(
+        &mut self,
+        inputs: &[PathBuf],
+        dir: &Path,
+        settings: &Settings,
+    ) -> Result<()> {
+        let platform = settings
+            .get("SDKROOT")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "iphoneos".to_owned());
+        let min_os = app_defaults(settings)?.min_os;
+        let icon = settings
+            .get("ASSETCATALOG_COMPILER_APPICON_NAME")
+            .map(|s| s.to_string())
+            .filter(|name| !name.is_empty());
+        let mut names: Vec<String> = Vec::new();
+        for input in inputs {
+            if !input.is_dir() {
+                self.warn(format!("resource not found: {}", input.display()));
+                continue;
+            }
+            let compiled = crate::actool::compile_catalog(input, &platform, &min_os)?;
+            std::fs::write(dir.join("Assets.car"), &compiled.car)?;
+            names.extend(compiled.names);
+        }
+        if let Some(icon) = icon.filter(|name| names.iter().any(|a| a == name)) {
+            self.asset_icon = Some(icon);
         }
         Ok(())
     }
@@ -3684,10 +3724,15 @@ fi
         package: PackageType,
     ) -> Result<Dictionary> {
         let mut plist = self.read_plist(settings, work)?;
-        // A bundle's icon is compiled by actool from its asset catalog, which
-        // this host does not carry; a target with a catalog fails at its
-        // resources phase, so no bundle reaching here has an icon to name.
-        finish_plist(&mut plist, settings, None, None, package)?;
+        // The icon actool compiled from the target's asset catalog, when the
+        // build named one, keys the bundle's CFBundleIcons.
+        finish_plist(
+            &mut plist,
+            settings,
+            self.asset_icon.as_deref(),
+            self.asset_icon.as_deref(),
+            package,
+        )?;
         Ok(plist)
     }
 

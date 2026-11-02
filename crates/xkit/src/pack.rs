@@ -186,7 +186,7 @@ fn insert(d: &mut Dictionary, key: &str, value: impl Into<Value>) {
 /// The icon keys of a bundle, as iOS reads them: the asset-catalog name and the
 /// PNG file the bundle carries. A generated plist has no catalog, so it uses
 /// the file's own name for both.
-pub(crate) fn icon_keys(d: &mut Dictionary, name: &str, file: &str) {
+pub fn icon_keys(d: &mut Dictionary, name: &str, file: &str) {
     insert(d, "CFBundleIconName", name);
     insert(d, "CFBundleIconFile", file);
     insert(

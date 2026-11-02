@@ -18,6 +18,7 @@
 //! - [`ds`]: Apple developer services (App Store Connect API + developer.apple.com session)
 //! - [`mobdev`]: usbmuxd / lockdownd / device services (install, launch, DDI)
 
+pub mod actool;
 pub mod car;
 pub mod ds;
 pub mod error;

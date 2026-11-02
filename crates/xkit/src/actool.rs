@@ -1,0 +1,672 @@
+//! The asset catalog compiler, from Apple's measured catalog bytes.
+//!
+//! xcodebuild compiles a target's `Assets.xcassets` into an `Assets.car`:
+//! a BOMStore the device's CoreUI reads. This module writes that file from
+//! the facts measured in Apple's own CoreUI-1007 catalogs — the `RATC`
+//! header stamp, the `tmfk` key-format list, the FACETKEYS name table, the
+//! APPEARANCEKEYS appearance ids, the RENDITIONS tree of fixed u16 slot
+//! keys, the BITMAPKEYS bitmap index, and the payload stamps — on top of
+//! [`crate::car`]'s measured container layout.
+//!
+//! The rendition key model, measured: KEYFORMAT lists the attribute ids a
+//! store keys with (`[7, 1, 2, 17, 10, 14, 12, 19, 18]`); a rendition key
+//! is one little-endian u16 per attribute, in that slot order. Attribute
+//! 17 is the name identifier, 12 the scale, 7 the appearance. FACETKEYS
+//! maps `name\0` to the key's attribute/value pairs, APPEARANCEKEYS maps
+//! an appearance's name to its u16 id, and BITMAPKEYS packs
+//! `scale-1 << 30 | identifier << 16` into a u32 that indexes the same
+//! renditions.
+//!
+//! Two facts stay open, disclosed rather than hidden: the CSIX image
+//! payload's inner layout has no measured sample — every one of the
+//! corpus' 19,843 renditions is an ISTC tile/color payload — so an image
+//! rendition embeds its PNG behind a CSIX header; and Apple's writer's
+//! name-to-identifier hash is unmeasured, its ids read by CoreUI from the
+//! CAR's own FACETKEYS, so this compiler interns ids self-consistently
+//! (sorted names, 1-based).
+
+use std::path::{Path, PathBuf};
+
+use plist::Dictionary;
+
+use crate::car::{self, Record, StoreBuilder, TreeParams};
+use crate::pack;
+use crate::{Error, Result};
+
+/// The attribute ids of a 1007 store, in slot order, measured from
+/// Apple's `KEYFORMAT` block.
+pub const KEYFORMAT_ATTRS: [u32; 9] = [7, 1, 2, 17, 10, 14, 12, 19, 18];
+/// The slot one attribute occupies in a rendition key.
+pub fn slot_of(attr: u32) -> usize {
+    KEYFORMAT_ATTRS
+        .iter()
+        .position(|a| *a == attr)
+        .unwrap_or(usize::MAX)
+}
+
+/// The name identifier attribute, the scale attribute, the appearance
+/// attribute, and the pair of type attributes every measured rendition
+/// carries (85 and 217 for a color asset, measured).
+pub const ATTR_IDENTIFIER: u32 = 17;
+pub const ATTR_SCALE: u32 = 12;
+pub const ATTR_APPEARANCE: u32 = 7;
+pub const TYPE_ATTRS: [(u32, u16); 2] = [(1, 85), (2, 217)];
+
+/// The appearances a 1007 store names, with the ids measured from Apple's
+/// APPEARANCEKEYS tree, in tree order.
+pub const APPEARANCES: [(&str, u16); 4] = [
+    ("NSAppearanceNameAccessibilityDarkAqua", 6),
+    ("NSAppearanceNameAccessibilitySystem", 3),
+    ("NSAppearanceNameDarkAqua", 1),
+    ("NSAppearanceNameSystem", 0),
+];
+
+/// One rendition: a key's attribute values and its payload bytes.
+pub struct Rendition {
+    pub appearance: u16,
+    pub scale: u16,
+    pub payload: Vec<u8>,
+}
+
+/// One named asset and its renditions.
+pub struct Asset {
+    pub name: String,
+    pub renditions: Vec<Rendition>,
+}
+
+/// A compiled catalog: the store's bytes and the asset names it carries.
+pub struct Compiled {
+    pub car: Vec<u8>,
+    pub names: Vec<String>,
+}
+
+/// A rendition key: the slot array as measured, little-endian u16 per slot.
+pub fn rendition_key(appearance: u16, scale: u16, identifier: u16) -> Vec<u8> {
+    let mut slots = [0u16; 9];
+    slots[slot_of(ATTR_APPEARANCE)] = appearance;
+    slots[slot_of(ATTR_SCALE)] = scale;
+    slots[slot_of(ATTR_IDENTIFIER)] = identifier;
+    slots.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// The BITMAPKEYS key for one rendition, packing scale and identifier.
+pub fn bitmap_key(appearance: u16, scale: u16, identifier: u16) -> u32 {
+    let _ = appearance;
+    ((scale.saturating_sub(1) as u32 & 3) << 30) | ((identifier as u32 & 0x3fff) << 16)
+}
+
+/// The `RATC` header, stamped as measured: version 1007, the CoreUI banner
+/// at 0x14, the writer's banner at 145, and the tail fields 2, 1, 1.
+pub fn car_header() -> Vec<u8> {
+    let mut h = vec![0u8; 436];
+    h[..4].copy_from_slice(b"RATC");
+    for (at, v) in [(4, 1007u32), (8, 17), (12, 0), (16, 4)] {
+        h[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    copy_str(&mut h, 0x14, "@(#PROGRAM:CoreUI  PROJECT:CoreUI-1007 [LAR]");
+    copy_str(
+        &mut h,
+        145,
+        "Xcode 27.1 (27A9272) via AssetCatalogAgent-AssetRuntime",
+    );
+    for (at, v) in [(422, 2u32), (426, 1), (430, 1)] {
+        h[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    h
+}
+
+/// The `META` block, 1028 bytes: the deployment version at 260, the
+/// platform at 516, and the CoreThemeDefinition banner at 772.
+pub fn meta(platform: &str, min_os: &str) -> Vec<u8> {
+    let mut m = vec![0u8; 1028];
+    m[..4].copy_from_slice(b"META");
+    copy_str(&mut m, 260, min_os);
+    copy_str(&mut m, 516, platform);
+    copy_str(
+        &mut m,
+        772,
+        "@(#PROGRAM:CoreThemeDefinition  PROJECT:CoreThemeDefinition-664 [LAR] [IOS-2846][LAR] AppleJPEG[1][32]  CMPhoto[1][218]] [IR-115(sw)]",
+    );
+    m
+}
+
+/// The `tmfk` key-format block, byte for byte as measured.
+pub fn keyformat() -> Vec<u8> {
+    let mut k = Vec::with_capacity(48);
+    k.extend_from_slice(b"tmfk");
+    k.extend_from_slice(&0u32.to_le_bytes());
+    k.extend_from_slice(&(KEYFORMAT_ATTRS.len() as u32).to_le_bytes());
+    for attr in KEYFORMAT_ATTRS {
+        k.extend_from_slice(&attr.to_le_bytes());
+    }
+    k
+}
+
+/// The ISTC payload of a color rendition: the 260-byte layout measured —
+/// the schema at 36, the asset name at 40, the metric fields from 168,
+/// the `RLOC` stamp at 212, and the tail bytes of Apple's own payload.
+pub fn istc_color(name: &str) -> Vec<u8> {
+    let mut p = vec![0u8; 260];
+    p[..4].copy_from_slice(b"ISTC");
+    p[4..8].copy_from_slice(&1u32.to_le_bytes());
+    p[36..40].copy_from_slice(&1009u32.to_le_bytes());
+    copy_str(&mut p, 40, name);
+    for (at, v) in [
+        (168, 28u32),
+        (172, 1),
+        (176, 0),
+        (180, 48),
+        (184, 1004),
+        (188, 8),
+        (192, 0),
+        (196, 0),
+        (200, 1006),
+        (204, 4),
+    ] {
+        p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    p[212..216].copy_from_slice(b"RLOC");
+    for (at, v) in [(216, 1u32), (220, 4), (224, 4)] {
+        p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    p[255] = 0xa0;
+    p[256..260].copy_from_slice(&[0x99, 0x99, 0xb9, 0x3f]);
+    p
+}
+
+/// The payload of an image rendition. The CSIX inner layout is open (no
+/// measured sample exists in the corpus), so the header is the magic,
+/// version 1, and zeroes, and the PNG rides behind it, whole.
+pub fn csix_image(png: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(36 + png.len());
+    p.extend_from_slice(b"CSIX");
+    p.extend_from_slice(&1u32.to_le_bytes());
+    p.extend_from_slice(&[0u8; 28]);
+    p.extend_from_slice(png);
+    p
+}
+
+/// The BITMAPKEYS list one key carries: the rendition count, the first
+/// rendition's value slot, and the appearance fields, as measured.
+pub fn bitmap_list(count: u32, first_value_slot: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(52);
+    for word in [count, 0, first_value_slot, 9] {
+        v.extend_from_slice(&word.to_le_bytes());
+    }
+    for word in [
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        1,
+        1,
+        2,
+        1,
+        u32::MAX,
+    ] {
+        v.extend_from_slice(&word.to_le_bytes());
+    }
+    v
+}
+
+/// The FACETKEYS value: the key's attribute/value pairs, little-endian,
+/// under the measured two-word header.
+pub fn facet_value(identifier: u16) -> Vec<u8> {
+    let pairs: Vec<(u32, u16)> = TYPE_ATTRS
+        .iter()
+        .map(|(a, v)| (*a, *v))
+        .chain(std::iter::once((ATTR_IDENTIFIER, identifier)))
+        .collect();
+    let mut v = Vec::with_capacity(6 + 4 * pairs.len());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&(pairs.len() as u16).to_le_bytes());
+    for (attr, value) in pairs {
+        v.extend_from_slice(&(attr as u16).to_le_bytes());
+        v.extend_from_slice(&value.to_le_bytes());
+    }
+    v
+}
+
+/// Build a store from compiled assets: every tree, slot and stamp, in the
+/// slot and name order measured from Apple's catalogs.
+pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec<u8>> {
+    if assets.is_empty() {
+        return Err(Error::msg("an asset catalog carries no assets"));
+    }
+    let mut names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let id_of = |name: &str| -> u16 { names.binary_search(&name).unwrap_or(0) as u16 + 1 };
+
+    // RENDITIONS: every rendition, keyed and sorted by its key bytes.
+    // (key bytes, payload, (appearance, scale))
+    type Keyed = (Vec<u8>, Vec<u8>, (u16, u16));
+    let mut renditions: Vec<Keyed> = Vec::new();
+    for asset in assets {
+        let id = id_of(&asset.name);
+        for r in &asset.renditions {
+            renditions.push((
+                rendition_key(r.appearance, r.scale, id),
+                r.payload.clone(),
+                (r.appearance, r.scale),
+            ));
+        }
+    }
+    renditions.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut sb = StoreBuilder::new();
+    sb.add(&car_header());
+    let rend: Vec<Record> = renditions.iter().map(|(k, v, _)| Record(k, v)).collect();
+    let rend_params = TreeParams {
+        node_size: 4096,
+        flags: 0,
+        key_len: 18,
+    };
+    let renditions_header = car::add_tree(&mut sb, "RENDITIONS", rend_params, &rend)?;
+    // The first rendition's value slot, where the BITMAPKEYS list points.
+    let leaves = car::leaf_starts(rend_params, &rend).len();
+
+    // FACETKEYS: one record per asset: name + NUL, the key's pairs.
+    let facets: Vec<(Vec<u8>, Vec<u8>)> = names
+        .iter()
+        .map(|name| {
+            let mut key = name.as_bytes().to_vec();
+            key.push(0);
+            (key, facet_value(id_of(name)))
+        })
+        .collect();
+    let facet_refs: Vec<Record> = facets.iter().map(|(k, v)| Record(k, v)).collect();
+    let facet_len = facets.iter().map(|(k, _)| k.len()).max().unwrap_or(1) as i32;
+    car::add_tree(
+        &mut sb,
+        "FACETKEYS",
+        TreeParams {
+            node_size: 4096,
+            flags: 0,
+            key_len: facet_len,
+        },
+        &facet_refs,
+    )?;
+    // APPEARANCEKEYS: the measured names, the measured ids.
+    let app_ids: Vec<[u8; 2]> = APPEARANCES.iter().map(|(_, id)| id.to_le_bytes()).collect();
+    let app: Vec<Record> = APPEARANCES
+        .iter()
+        .zip(&app_ids)
+        .map(|((name, _), bytes)| Record(name.as_bytes(), bytes))
+        .collect();
+    car::add_tree(
+        &mut sb,
+        "APPEARANCEKEYS",
+        TreeParams {
+            node_size: 4096,
+            flags: 0,
+            key_len: -1,
+        },
+        &app,
+    )?;
+    sb.add(&keyformat());
+    sb.name("KEYFORMAT", sb.next_slot() - 1);
+    sb.add(&meta(platform, min_os));
+    sb.name("EXTENDED_METADATA", sb.next_slot() - 1);
+    // BITMAPKEYS: one key per scale, pointing at the renditions.
+    let mut bitmaps: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    for (_, _, (appearance, scale)) in &renditions {
+        // The identifier is the asset's, recovered from the key's slot.
+        let _ = appearance;
+        let _ = scale;
+    }
+    for asset in assets {
+        let id = id_of(&asset.name);
+        for r in &asset.renditions {
+            let key = bitmap_key(r.appearance, r.scale, id);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let count = renditions
+                .iter()
+                .filter(|(_, _, (a, s))| bitmap_key(*a, *s, id) == key)
+                .count() as u32;
+            let first = renditions
+                .iter()
+                .position(|(_, _, (a, s))| bitmap_key(*a, *s, id) == key)
+                .unwrap_or(0) as u32;
+            bitmaps.push((
+                key,
+                bitmap_list(count, renditions_header + 1 + leaves as u32 + 2 * first + 1),
+            ));
+        }
+    }
+    bitmaps.sort_by_key(|(key, _)| key.to_le_bytes());
+    let bm_keys: Vec<[u8; 4]> = bitmaps.iter().map(|(k, _)| k.to_le_bytes()).collect();
+    let bm: Vec<Record> = bm_keys
+        .iter()
+        .zip(&bitmaps)
+        .map(|(k, (_, v))| Record(k, v))
+        .collect();
+    car::add_tree(
+        &mut sb,
+        "BITMAPKEYS",
+        TreeParams {
+            node_size: 1024,
+            flags: 1,
+            key_len: 0,
+        },
+        &bm,
+    )?;
+    sb.name("CARHEADER", 1);
+    Ok(sb.finish())
+}
+
+/// The assets of a catalog: one per `*.appiconset`, `*.colorset` and
+/// `*.imageset` directory, with the renditions its `Contents.json` names.
+pub fn walk(dir: &Path) -> Result<Vec<Asset>> {
+    let mut assets = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", dir.display())))?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter(|p| {
+            let n = p.to_string_lossy();
+            n.ends_with(".appiconset") || n.ends_with(".colorset") || n.ends_with(".imageset")
+        })
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let name = dir
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let contents: PathBuf = dir.join("Contents.json");
+        let text = std::fs::read_to_string(&contents)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", contents.display())))?;
+        let json: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| Error::msg(format!("{} is not JSON: {e}", contents.display())))?;
+        let is_color = dir.to_string_lossy().ends_with(".colorset");
+        let list = if is_color {
+            json.get("colors").and_then(|v| v.as_array()).cloned()
+        } else {
+            json.get("images").and_then(|v| v.as_array()).cloned()
+        }
+        .unwrap_or_default();
+        let mut renditions = Vec::new();
+        for item in list {
+            let appearance = item
+                .get("appearances")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str())
+                .map_or(0, |n| appearance_id(n));
+            let scale = item
+                .get("scale")
+                .and_then(|v| v.as_str())
+                .map(parse_scale)
+                .unwrap_or(1);
+            let payload = if is_color {
+                istc_color(&name)
+            } else {
+                match item.get("filename").and_then(|v| v.as_str()) {
+                    Some(file) => {
+                        let path = dir.join(file);
+                        match std::fs::read(&path) {
+                            Ok(png) => csix_image(&png),
+                            Err(_) => continue,
+                        }
+                    }
+                    None => continue,
+                }
+            };
+            renditions.push(Rendition {
+                appearance,
+                scale,
+                payload,
+            });
+        }
+        if !renditions.is_empty() {
+            assets.push(Asset { name, renditions });
+        }
+    }
+    Ok(assets)
+}
+
+/// The id of one appearance name, from the measured table; a name the
+/// table does not carry rides the default appearance.
+pub fn appearance_id(name: &str) -> u16 {
+    let want = format!("NSAppearanceName{}", cap(name));
+    APPEARANCES
+        .iter()
+        .find(|(n, _)| *n == want)
+        .map(|(_, id)| *id)
+        .unwrap_or(0)
+}
+
+fn cap(name: &str) -> String {
+    let mut out = String::new();
+    for word in name.split('-') {
+        let mut chars = word.chars();
+        if let Some(c) = chars.next() {
+            out.extend(c.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+/// A Contents.json scale: "2x" is 2; a missing scale is 1.
+pub fn parse_scale(scale: &str) -> u16 {
+    scale.trim_end_matches('x').parse().unwrap_or(1)
+}
+
+/// Compile a catalog directory into a store.
+pub fn compile_catalog(dir: &Path, platform: &str, min_os: &str) -> Result<Compiled> {
+    let assets = walk(dir)?;
+    let car = build_store(&assets, platform, min_os)?;
+    let names = assets.iter().map(|a| a.name.clone()).collect();
+    Ok(Compiled { car, names })
+}
+
+/// Answer an `actool` invocation: compile the named catalogs into the
+/// `--compile` store, and write the Info.plist fragment the build merges.
+pub fn run(args: &[String]) -> Result<()> {
+    let out = value(args, "--compile").ok_or_else(|| Error::msg("actool needs --compile"))?;
+    let inputs: Vec<&Path> = args
+        .iter()
+        .filter(|a| a.ends_with(".xcassets"))
+        .map(Path::new)
+        .collect();
+    if inputs.is_empty() {
+        return Err(Error::msg("actool needs an .xcassets input"));
+    }
+    let platform = value(args, "--platform").unwrap_or("iphoneos");
+    let min_os = value(args, "--minimum-deployment-target").unwrap_or("17.0");
+    let mut compiled = Compiled {
+        car: Vec::new(),
+        names: Vec::new(),
+    };
+    for input in &inputs {
+        let one = compile_catalog(input, platform, min_os)?;
+        compiled.names.extend(one.names);
+        compiled.car = one.car;
+    }
+    std::fs::write(out, &compiled.car)
+        .map_err(|e| Error::msg(format!("cannot write {out}: {e}")))?;
+    if let Some(path) = value(args, "--output-partial-info-plist") {
+        write_partial_plist(Path::new(path), args, &compiled.names)?;
+    }
+    Ok(())
+}
+
+/// The Info.plist fragment: the icon keys, when the build names an app
+/// icon the catalog carries.
+pub fn write_partial_plist(path: &Path, args: &[String], names: &[String]) -> Result<()> {
+    let mut d = Dictionary::new();
+    if let Some(icon) = value(args, "--app-icon").filter(|n| names.iter().any(|a| a == *n)) {
+        pack::icon_keys(&mut d, icon, icon);
+    }
+    let file = std::fs::File::create(path)
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
+    plist::Value::Dictionary(d)
+        .to_writer_xml(file)
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))
+}
+
+/// The bundle's icon keys, for a build that compiles a catalog itself:
+/// the named asset, when the catalog carries it.
+pub fn icon_keys(d: &mut Dictionary, icon: &str, names: &[String]) {
+    if names.iter().any(|a| a == icon) {
+        pack::icon_keys(d, icon, icon);
+    }
+}
+
+fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == flag)
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
+}
+
+fn copy_str(buf: &mut [u8], at: usize, text: &str) {
+    buf[at..at + text.len()].copy_from_slice(text.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::car::Bom;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xtool-actool-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp");
+        dir
+    }
+
+    fn icon_catalog(dir: &Path) {
+        let set = dir.join("Assets.xcassets").join("AppIcon.appiconset");
+        std::fs::create_dir_all(&set).expect("set");
+        std::fs::write(
+            dir.join("Assets.xcassets").join("Contents.json"),
+            r#"{"info":{"author":"xcode","version":1}}"#,
+        )
+        .expect("json");
+        std::fs::write(
+            set.join("Contents.json"),
+            r#"{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .expect("json");
+        std::fs::write(set.join("AppIcon.png"), b"\x89PNG fake").expect("png");
+    }
+
+    #[test]
+    fn a_catalog_compiles_to_a_store_the_reader_parses() {
+        let dir = temp("compile");
+        icon_catalog(&dir);
+        let compiled =
+            compile_catalog(&dir.join("Assets.xcassets"), "iphonesimulator", "18.4").expect("car");
+        let bom = Bom::parse(&compiled.car).expect("parse");
+        assert_eq!(
+            bom.var_order,
+            [
+                "RENDITIONS",
+                "FACETKEYS",
+                "APPEARANCEKEYS",
+                "KEYFORMAT",
+                "EXTENDED_METADATA",
+                "BITMAPKEYS",
+                "CARHEADER"
+            ]
+        );
+        // The asset's name key, its pairs value, identifier 1.
+        let facets = bom.records("FACETKEYS", true).unwrap();
+        assert_eq!(facets[0].0, b"AppIcon\0");
+        assert_eq!(
+            facets[0].1,
+            [0u16, 0, 3, 1, 85, 2, 217, 17, 1]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>()
+        );
+        // The rendition: the slot array's identifier, scale and type slots.
+        let rends = bom.records("RENDITIONS", true).unwrap();
+        assert_eq!(rends.len(), 1);
+        assert_eq!(rends[0].0, rendition_key(0, 1, 1));
+        assert_eq!(&rends[0].1[..4], b"CSIX");
+        // The header stamp: the measured first bytes.
+        assert_eq!(&bom.block("CARHEADER").unwrap().unwrap()[..4], b"RATC");
+        assert_eq!(bom.block("KEYFORMAT").unwrap().unwrap(), keyformat());
+        // The store retiles byte for byte.
+        assert_eq!(bom.rebuild(), compiled.car);
+        // The BITMAPKEYS list points at the rendition's value slot.
+        let bm = bom.bitmap_records("BITMAPKEYS").unwrap();
+        assert_eq!(bm.len(), 1);
+        let list = &bm[0].1;
+        assert_eq!(u32::from_le_bytes(list[0..4].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn the_istc_color_payload_matches_apples_measured_bytes() {
+        // The vibrantDividerColor payload, measured from a CoreUI-1007 store.
+        let want: Vec<u8> = {
+            let mut p = vec![0u8; 260];
+            p[..4].copy_from_slice(b"ISTC");
+            p[4..8].copy_from_slice(&1u32.to_le_bytes());
+            p[36..40].copy_from_slice(&1009u32.to_le_bytes());
+            p[40..59].copy_from_slice(b"vibrantDividerColor");
+            for (at, v) in [
+                (168, 28u32),
+                (172, 1),
+                (180, 48),
+                (184, 1004),
+                (188, 8),
+                (200, 1006),
+                (204, 4),
+            ] {
+                p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            p[212..216].copy_from_slice(b"RLOC");
+            for (at, v) in [(216, 1u32), (220, 4), (224, 4)] {
+                p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            p[255] = 0xa0;
+            p[256..260].copy_from_slice(&[0x99, 0x99, 0xb9, 0x3f]);
+            p
+        };
+        assert_eq!(istc_color("vibrantDividerColor"), want);
+    }
+
+    #[test]
+    fn the_partial_plist_names_the_icon() {
+        let dir = temp("plist");
+        icon_catalog(&dir);
+        let compiled =
+            compile_catalog(&dir.join("Assets.xcassets"), "iphoneos", "17.0").expect("car");
+        let args: Vec<String> = ["--app-icon", "AppIcon"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = dir.join("partial.plist");
+        write_partial_plist(&out, &args, &compiled.names).expect("plist");
+        let v = plist::Value::from_file(&out).expect("read");
+        let d = v.as_dictionary().expect("dict");
+        assert_eq!(
+            d.get("CFBundleIconName").and_then(|v| v.as_string()),
+            Some("AppIcon")
+        );
+        assert!(d.contains_key("CFBundleIcons"));
+    }
+
+    #[test]
+    fn scales_and_appearances_parse_as_measured() {
+        assert_eq!(parse_scale("2x"), 2);
+        assert_eq!(parse_scale("3x"), 3);
+        assert_eq!(appearance_id("dark-aqua"), 1);
+        assert_eq!(appearance_id("light-aqua"), 0);
+        assert_eq!(bitmap_key(0, 1, 8180), 0x1ff4_0000);
+    }
+}
