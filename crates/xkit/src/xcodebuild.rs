@@ -223,17 +223,27 @@ fn version_parts(version: &str) -> Vec<u64> {
 /// target's artifact into the build's `artifacts` tree, at a depth the
 /// package's layout decides.
 fn find_xcframeworks(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    let mut all = Vec::new();
+    find_xcframeworks_all(dir, &mut all);
+    out.extend(
+        all.into_iter()
+            .filter(|path| path.file_stem().is_some_and(|s| s == name)),
+    );
+}
+
+/// Every `*.xcframework` under a directory: SwiftPM unpacks a binary
+/// target's artifact into the build's `artifacts` tree, at a depth the
+/// package's layout decides.
+fn find_xcframeworks_all(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
-        if path.extension().is_some_and(|e| e == "xcframework")
-            && path.file_stem().is_some_and(|s| s == name)
-        {
+        if path.extension().is_some_and(|e| e == "xcframework") {
             out.push(path);
         } else {
-            find_xcframeworks(&path, name, out);
+            find_xcframeworks_all(&path, out);
         }
     }
 }
@@ -2088,36 +2098,41 @@ impl<'a> Context<'a> {
             // one app's MediaKit is a remote binary target, and its iOS slice is
             // what a dependent's `import MediaKit` reads. The slice's directory
             // joins the framework search paths, the way Xcode's
-            // XCFrameworkIntermediates answers the link.
-            for name in names {
-                let spelled = format!("{name}.xcframework");
+            // XCFrameworkIntermediates answers the link. A product arrives
+            // with its whole closure, and a binary target answers no product
+            // name - paykit's is LibPayKit, libcore's LibCoreFfi
+            // - so the scan reads every slice the build left.
+            let mut found = Vec::new();
+            find_xcframeworks_all(&scratch.join("artifacts"), &mut found);
+            for catalog in found {
+                let stem = catalog
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let spelled = format!("{stem}.xcframework");
                 if dir.join(&spelled).is_dir()
                     || dir.join("PackageFrameworks").join(&spelled).is_dir()
                 {
                     continue;
                 }
-                let mut found = Vec::new();
-                find_xcframeworks(&scratch.join("artifacts"), name, &mut found);
-                for catalog in found {
-                    match xcframework_slice(&catalog, &self.arch) {
-                        Ok((slice, stem)) => {
-                            let framework = slice.join(format!("{stem}.framework"));
-                            if framework.is_dir() {
-                                self.alias_framework(&framework);
-                            } else {
-                                // The slice can be a bare archive: libcore's
-                                // LibCoreFfi ships `ios-arm64/libcore_ffi.a`
-                                // and no bundle, and Xcode links it through
-                                // the target's library search paths. The link
-                                // here reads it by path, and the archive
-                                // carries the name it ships with.
-                                let archives = slice_archives(&slice, &stem);
-                                flags.archives.extend(archives);
-                            }
-                            flags.framework_dirs.push(slice);
+                match xcframework_slice(&catalog, &self.arch) {
+                    Ok((slice, stem)) => {
+                        let framework = slice.join(format!("{stem}.framework"));
+                        if framework.is_dir() {
+                            self.alias_framework(&framework);
+                        } else {
+                            // The slice can be a bare archive: libcore's
+                            // LibCoreFfi ships `ios-arm64/libcore_ffi.a`
+                            // and no bundle, and Xcode links it through
+                            // the target's library search paths. The link
+                            // here reads it by path, and the archive
+                            // carries the name it ships with.
+                            flags.archives.extend(slice_archives(&slice, &stem));
                         }
-                        Err(e) => self.warn(format!("{catalog:?}: {e}")),
+                        flags.framework_dirs.push(slice);
                     }
+                    Err(e) => self.warn(format!("{catalog:?}: {e}")),
                 }
             }
             // A declared product's objects are already collected above, with
