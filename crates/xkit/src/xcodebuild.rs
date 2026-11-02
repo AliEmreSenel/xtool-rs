@@ -769,6 +769,54 @@ pub fn swift_optimization_flags(level: &str) -> Vec<String> {
     }
 }
 
+/// The modules a Swift source imports: `import M`, with access and
+/// `@_exported` prefixes and `import struct M.T` type forms accepted, the
+/// module taken as the last component of the dotted name.
+fn swift_imports(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim_start();
+        for prefix in [
+            "@_exported ",
+            "public ",
+            "package ",
+            "internal ",
+            "private ",
+            "fileprivate ",
+        ] {
+            if let Some(stripped) = rest.strip_prefix(prefix) {
+                rest = stripped;
+            }
+        }
+        let Some(mut module) = rest.strip_prefix("import ") else {
+            continue;
+        };
+        module = module.trim_start();
+        for keyword in [
+            "struct ",
+            "class ",
+            "enum ",
+            "func ",
+            "protocol ",
+            "typealias ",
+            "var ",
+            "let ",
+        ] {
+            if let Some(stripped) = module.strip_prefix(keyword) {
+                module = stripped.trim_start();
+            }
+        }
+        let path: String = module
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        if let Some(name) = path.split('.').next().filter(|name| !name.is_empty()) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
 /// The Swift module name: the product name made into an identifier.
 pub fn module_name(product: &str) -> String {
     let mut name = String::new();
@@ -4158,6 +4206,84 @@ impl Job<'_> {
         run(&mut cmd, "swiftc")
     }
 
+    /// The overlay modules bridging pairs of imports the target's sources
+    /// declare: an SDK module `M` ships `M.swiftcrossimport/O.swiftoverlay`
+    /// naming the overlays that tie `M` to `O`, and Xcode's compiler imports
+    /// the overlay when a source imports both sides. This compiler's trigger
+    /// stays silent on the bundle's module layout, so the pair's overlays
+    /// ride in as implicit imports: one app's `import PlayerIntents` beside
+    /// `import AppIntents` reaches `AudioSearch`'s retroactive
+    /// `_SystemIntentValue` conformance through `_PlayerIntents_AppIntents`.
+    fn swift_cross_import_overlays(&self, swift: &[PathBuf]) -> Vec<String> {
+        let imports: std::collections::BTreeSet<String> = swift
+            .iter()
+            .filter_map(|source| std::fs::read_to_string(source).ok())
+            .flat_map(|text| swift_imports(&text))
+            .collect();
+        if imports.is_empty() {
+            return Vec::new();
+        }
+        let mut overlays: Vec<String> = Vec::new();
+        for root in [
+            self.sdk.sdk.join("System/Library/Frameworks"),
+            self.sdk
+                .sdk
+                .join("System/iOSSupport/System/Library/Frameworks"),
+            self.sdk.sdk.join("usr/lib/swift"),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                // A framework nests its module's overlays under Modules, the
+                // SDK's stdlib lays its overlay directories in place.
+                let mut overlay_dirs: Vec<(String, PathBuf)> = Vec::new();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(owner) = name.strip_suffix(".swiftcrossimport") {
+                    overlay_dirs.push((owner.to_owned(), entry.path()));
+                }
+                let modules = entry.path().join("Modules");
+                if let Ok(sub) = std::fs::read_dir(&modules) {
+                    for sub in sub.flatten() {
+                        let sub_name = sub.file_name().to_string_lossy().into_owned();
+                        if let Some(owner) = sub_name.strip_suffix(".swiftcrossimport") {
+                            overlay_dirs.push((owner.to_owned(), sub.path()));
+                        }
+                    }
+                }
+                for (owner, dir) in overlay_dirs {
+                    let Ok(files) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for file in files.flatten() {
+                        let file_name = file.file_name().to_string_lossy().into_owned();
+                        let Some(sibling) = file_name.strip_suffix(".swiftoverlay") else {
+                            continue;
+                        };
+                        if !imports.contains(owner.as_str()) || !imports.contains(sibling) {
+                            continue;
+                        }
+                        // The YAML names the modules bridging the pair.
+                        let Ok(text) = std::fs::read_to_string(file.path()) else {
+                            continue;
+                        };
+                        for line in text.lines() {
+                            if let Some(rest) = line.trim().strip_prefix("- name:") {
+                                let overlay = rest.trim();
+                                if !overlay.is_empty()
+                                    && !overlays.iter().any(|seen| seen.as_str() == overlay)
+                                {
+                                    overlays.push(overlay.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        overlays
+    }
+
     /// Compile every Swift source of a module as one object, and write the
     /// Objective-C interface header under `DerivedSources`, where Xcode's
     /// `DERIVED_SOURCES_DIR` puts it and a script phase of a dependent pod
@@ -4199,6 +4325,17 @@ impl Job<'_> {
                 .ok_or_else(|| Error::msg("the generated header has no directory"))?,
         )?;
         cmd.arg("-emit-objc-header-path").arg(&header);
+        // The cross-import overlays Xcode's toolchain loads for a pair of
+        // imports: one app's `import PlayerIntents` beside `import AppIntents`
+        // reaches `AudioSearch`'s retroactive conformances through
+        // `_PlayerIntents_AppIntents`, which the SDK ships as a bridge module
+        // no source imports by hand.
+        for overlay in self.swift_cross_import_overlays(swift) {
+            cmd.arg("-Xfrontend")
+                .arg("-import-module")
+                .arg("-Xfrontend")
+                .arg(overlay);
+        }
         cmd.args(swift);
         cmd.arg("-o").arg(object);
         tracing::debug!("compiling {} Swift sources", swift.len());
@@ -5475,6 +5612,17 @@ mod tests {
     #[test]
     fn triples_name_the_platform_and_deployment_target() {
         assert_eq!(triple("arm64", "17.0"), "arm64-apple-ios17.0");
+    }
+
+    #[test]
+    fn swift_imports_read_modules() {
+        let text = "import AppIntents\n@_exported import MediaIntents\n\
+                    // import Nope\nimport struct Foundation.URL\n\
+                    public import CoreGraphics\nimported = true\n";
+        assert_eq!(
+            swift_imports(text),
+            ["AppIntents", "MediaIntents", "Foundation", "CoreGraphics"]
+        );
     }
 
     #[test]
