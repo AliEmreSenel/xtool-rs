@@ -1773,6 +1773,24 @@ impl<'a> Context<'a> {
                 }
             }
         }
+        // The workspace's member packages join the graph the way its
+        // references do: Xcode hands every target the workspace's whole
+        // package graph. One app's BinaryDependencies is such a member, and
+        // every link that carries libcore's objects reads the C archive
+        // its binary target downloads - the graph's slice scan below feeds
+        // it, spelled as the manifest spells the products.
+        for root in self.workspace_packages.clone() {
+            let products = self.describe_products(&root);
+            if products.is_empty() {
+                continue;
+            }
+            let id = format!(
+                "workspace:{}",
+                root.file_name().unwrap_or_default().to_string_lossy()
+            );
+            self.workspace_roots.insert(id.clone(), root);
+            graph.entry(id).or_default().extend(products);
+        }
         // The unowned products join the graph under the package whose identity
         // their name begins with, spelled the way the manifest spells them:
         // `swift build --product` answers only the real name. The pairs keep
