@@ -3334,6 +3334,16 @@ exec "$BIN/$tool" "$@"
             version = version,
         );
         write_script(&self.bin.join("xcrun"), &xcrun)?;
+        // genstrings scans code for NSLocalizedString keys and writes them to
+        // a strings file; it is a tool of the macOS toolchain this host does
+        // not carry, and a project's script phase runs it to refresh the
+        // strings file the repo keeps. The file rides in the tree with the
+        // keys its sources call, so a scan that finds nothing keeps the
+        // shipped contents, and the bundle carries the strings as they ship.
+        write_script(
+            &self.bin.join("genstrings"),
+            "#!/bin/sh\necho \"xtool: genstrings is a macOS tool this host does not carry; the strings file keeps its shipped contents\" >&2\nexit 0\n",
+        )?;
 
         // A build tool that runs a plain `clang` gets this build's compiler:
         // the triple, the SDK and the linker.
