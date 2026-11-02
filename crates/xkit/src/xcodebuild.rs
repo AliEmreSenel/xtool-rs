@@ -219,9 +219,6 @@ fn version_parts(version: &str) -> Vec<u64> {
         .collect()
 }
 
-/// The module maps a package build generated for its C targets: one per
-/// target, named for it, in the `GeneratedModuleMaps` directory the
-/// swift-build backend writes under the build's intermediates.
 /// Every `<name>.xcframework` under a directory: SwiftPM unpacks a binary
 /// target's artifact into the build's `artifacts` tree, at a depth the
 /// package's layout decides.
@@ -239,6 +236,26 @@ fn find_xcframeworks(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
             find_xcframeworks(&path, name, out);
         }
     }
+}
+
+/// The archives a built slice carries for the link: the one named for the
+/// catalog, and when that is absent every archive in the slice, named as
+/// the slice ships them. libcore's slice carries `libcore_ffi.a`, the
+/// C library's name, not the product's.
+fn slice_archives(slice: &Path, stem: &str) -> Vec<PathBuf> {
+    let named = slice.join(format!("{stem}.a"));
+    if named.is_file() {
+        return vec![named];
+    }
+    std::fs::read_dir(slice)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file() && path.extension().is_some_and(|e| e == "a"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Lift the guard a manifest raises against this host, and the dependency
@@ -2074,11 +2091,10 @@ impl<'a> Context<'a> {
                                 // LibCoreFfi ships `ios-arm64/libcore_ffi.a`
                                 // and no bundle, and Xcode links it through
                                 // the target's library search paths. The link
-                                // here reads it by path.
-                                let archive = slice.join(format!("{stem}.a"));
-                                if archive.is_file() {
-                                    flags.archives.push(archive);
-                                }
+                                // here reads it by path, and the archive
+                                // carries the name it ships with.
+                                let archives = slice_archives(&slice, &stem);
+                                flags.archives.extend(archives);
                             }
                             flags.framework_dirs.push(slice);
                         }
@@ -5816,6 +5832,28 @@ mod tests {
         assert_eq!(
             public_header_dirs(&map),
             vec![root.path().join("Public"), flat]
+        );
+    }
+
+    #[test]
+    fn a_bare_slice_archive_is_linked_under_the_name_it_carries() {
+        let root = tempfile::tempdir().unwrap();
+        // A slice named for its catalog is that archive, and only it.
+        std::fs::write(root.path().join("VLCKit.a"), b"x").unwrap();
+        assert_eq!(
+            slice_archives(root.path(), "VLCKit"),
+            [root.path().join("VLCKit.a")]
+        );
+        // libcore's slice carries the C library's archive, named for
+        // nothing like the product, beside the slice's metadata: the link
+        // reads the archive by the name on disk.
+        std::fs::remove_file(root.path().join("VLCKit.a")).unwrap();
+        std::fs::write(root.path().join("libsignal_ffi.a"), b"x").unwrap();
+        std::fs::write(root.path().join("info.plist"), b"x").unwrap();
+        std::fs::create_dir(root.path().join("swift")).unwrap();
+        assert_eq!(
+            slice_archives(root.path(), "LibSignalFfi"),
+            [root.path().join("libsignal_ffi.a")]
         );
     }
 
