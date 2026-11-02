@@ -1833,7 +1833,14 @@ impl<'a> Context<'a> {
                     if let Some(dir) = map.parent() {
                         flags.includes.push(dir.to_path_buf());
                     }
-                    flags.module_maps.push(map.clone());
+                    // A checkout's own map names a module the checkout builds.
+                    // A template map naming an umbrella the checkout does not
+                    // carry - MediaKit's beside a binary xcframework - hands a
+                    // compile a module it cannot build; the framework bundle's
+                    // own map answers that module from `-F`.
+                    if umbrella_dir(map).is_some() {
+                        flags.module_maps.push(map.clone());
+                    }
                 }
             }
             // A product arrives with the products it needs: the target names
@@ -5392,18 +5399,29 @@ fn set(d: &mut Dictionary, key: &str, value: &str) {
 }
 
 /// The directory a module map's umbrella header sits in: the headers the
-/// map's module carries, which the workspace's sources include by name.
+/// map's module carries, which the workspace's sources include by name. A
+/// path the map names is read from the map's own directory.
+///
+/// A map naming an umbrella the tree does not carry names no module the
+/// checkout builds: MediaKit's template beside a binary xcframework names
+/// `MediaKit.h`, and the framework bundle's own map answers that module from
+/// `-F`. Handing the template to a compile makes clang build the module
+/// from it, find no header, and fail - a map no build reads answers None.
 fn umbrella_dir(map: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(map).ok()?;
+    let base = map.parent()?;
     for line in text.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["umbrella", "header", path] | ["umbrella", path] => {
-                let path = Path::new(path.trim_matches('"'));
-                return Some(match words.len() {
-                    3 => path.parent()?.to_path_buf(),
-                    _ => path.to_path_buf(),
-                });
+                let target = base.join(Path::new(path.trim_matches('"')));
+                return match words.len() {
+                    3 => target
+                        .is_file()
+                        .then(|| target.parent().map(Path::to_path_buf))
+                        .flatten(),
+                    _ => target.is_dir().then_some(target),
+                };
             }
             _ => {}
         }
