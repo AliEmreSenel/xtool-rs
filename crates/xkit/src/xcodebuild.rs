@@ -4812,13 +4812,16 @@ fn collect_objects(dir: &Path, target: Option<&str>, out: &mut BTreeMap<String, 
             .to_string_lossy()
             .into_owned();
         if path.is_dir() {
-            // A test bundle's objects answer no product's link: SwiftBuild
-            // names the bundle's target after the package with a `-t`
-            // suffix, and the tests' references - libcore's tests name
-            // `core_encrypt_base64` - belong to no product. `swift build
-            // --product` builds no test target; one left by a previous
-            // build's test run must not leak into this build's link.
-            if name.ends_with("-t.build") {
+            // A test bundle's objects answer no product's link: the tests'
+            // references - libcore's tests name `core_encrypt_base64` -
+            // belong to no product. SwiftBuild names a manifest's test
+            // target after the manifest spells it, and the test targets
+            // carry the Tests suffix by SwiftPM's convention; the module
+            // targets share the `-t` suffix, so the suffix alone cannot
+            // answer: StoreSwift's code reaches the app's link nowhere
+            // else, and a directory left by a previous build's test run
+            // must not leak into this build's link.
+            if name.ends_with("Tests-t.build") {
                 continue;
             }
             // The directory that names a target owns the objects under it:
@@ -4832,11 +4835,35 @@ fn collect_objects(dir: &Path, target: Option<&str>, out: &mut BTreeMap<String, 
             };
             collect_objects(&path, Some(target), out);
         } else if path.extension().is_some_and(|ext| ext == "o") {
+            // An object that names XCTest is a test's code: it asks the
+            // runtime for a module no app's link carries, and the suffix
+            // above answers only the targets a manifest names as tests.
+            // A manifest can name a test's support target as it likes,
+            // so the object's own bytes answer what it imports.
+            if imports_xctest(&path) {
+                continue;
+            }
             out.entry(target.unwrap_or(&name).to_owned())
                 .or_default()
                 .push(path);
         }
     }
+}
+
+/// True when an object's bytes name the XCTest module: the autolink entry
+/// a compile leaves for an import of it. A test's code is the only code
+/// that asks for the module, and no product's link can answer the
+/// reference - the undefined XCTest symbol, or a test helper's name
+/// standing where a product's own definition should be.
+fn imports_xctest(object: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(object) else {
+        return false;
+    };
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'X')
+        .any(|(start, _)| bytes.get(start..start + b"XCTest".len()) == Some(b"XCTest".as_slice()))
 }
 
 /// One clang flag for the importer. swiftc's `-Xcc` carries a single argument,
@@ -6039,12 +6066,15 @@ mod tests {
         // inside the package's scratch beside the package's own: swift-log's
         // Logging.build answers the Logging product's scratch and
         // paykit's alike, and the merge hands one module's code to a
-        // link.
+        // link. The module target wears the same `-t` suffix and joins the
+        // link; the test target's directory, named with the Tests suffix
+        // the manifest spells, does not.
         let root = tempfile::tempdir().unwrap();
         let intermediates = root.path().join("out/Intermediates.noindex");
         for dir in [
             "swift-log.build/Release-iphoneos-arm64/Logging.build/Objects-normal/arm64",
             "swift-log.build/Release-iphoneos-arm64/Logging-t.build/Objects-normal/arm64",
+            "swift-log.build/Release-iphoneos-arm64/LoggingTests-t.build/Objects-normal/arm64",
         ] {
             let dir = intermediates.join(dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -6054,7 +6084,7 @@ mod tests {
         collect_objects(&intermediates, None, &mut targets);
         assert_eq!(
             targets.keys().cloned().collect::<Vec<_>>(),
-            vec!["Logging.build".to_owned()]
+            vec!["Logging-t.build".to_owned(), "Logging.build".to_owned()]
         );
         assert_eq!(targets["Logging.build"].len(), 1);
     }
@@ -6085,5 +6115,31 @@ mod tests {
             Some("1.1.4")
         );
         assert_eq!(pick_tag(&tags, &Requirement::Branch("main".into())), None);
+    }
+
+    #[test]
+    fn a_test_target_leaves_its_objects_out_of_the_link() {
+        let root = tempfile::tempdir().unwrap();
+        let build = root.path().join("out/Intermediates.noindex");
+        let module = build
+            .join("Realm.build/Release-iphoneos-arm64/RealmSwift-t.build/Objects-normal/arm64");
+        let tests = build
+            .join("Realm.build/Release-iphoneos-arm64/RealmTests-t.build/Objects-normal/arm64");
+        let support = build
+            .join("Realm.build/Release-iphoneos-arm64/TestUtilities-t.build/Objects-normal/arm64");
+        for dir in [&module, &tests, &support] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(module.join("RealmSwift.o"), b"realm code, no test runtime").unwrap();
+        std::fs::write(tests.join("RealmTests.o"), b"import XCTest").unwrap();
+        std::fs::write(
+            support.join("TestUtilities.o"),
+            b"links XCTest for its helpers",
+        )
+        .unwrap();
+        let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        collect_objects(&build, None, &mut targets);
+        let keys: Vec<&str> = targets.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["RealmSwift-t.build"]);
     }
 }
