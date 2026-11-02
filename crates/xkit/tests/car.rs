@@ -55,8 +55,16 @@ fn every_apple_catalog_agrees_with_its_own_header() {
     let mut renditions = 0usize;
     for file in &files {
         let data = std::fs::read(file).unwrap();
-        let bom = Bom::parse(&data)
-            .unwrap_or_else(|e| panic!("{}: not a store: {e}", file.display()));
+        let bom =
+            Bom::parse(&data).unwrap_or_else(|e| panic!("{}: not a store: {e}", file.display()));
+
+        // The reader's fields retile the file: rebuild is byte-identical.
+        assert_eq!(
+            bom.rebuild(),
+            data,
+            "{}: rebuild is not byte-identical",
+            file.display()
+        );
 
         // The header's rendition count is the RENDITIONS tree's record count.
         let mut header = None;
@@ -65,7 +73,8 @@ fn every_apple_catalog_agrees_with_its_own_header() {
                 .unwrap_or_else(|e| panic!("{}: CARHEADER: {e}", file.display()));
             if let Some(tree) = bom.tree("RENDITIONS").unwrap() {
                 assert_eq!(
-                    tree.path_count as usize, h.rendition_count as usize,
+                    tree.path_count as usize,
+                    h.rendition_count as usize,
                     "{}: RENDITIONS tree and CARHEADER disagree",
                     file.display()
                 );
@@ -77,8 +86,7 @@ fn every_apple_catalog_agrees_with_its_own_header() {
             ExtendedMetadata::parse(b).unwrap_or_else(|e| panic!("{}: META: {e}", file.display()));
         }
         if let Some(b) = bom.block("KEYFORMAT").unwrap() {
-            KeyFormat::parse(b)
-                .unwrap_or_else(|e| panic!("{}: KEYFORMAT: {e}", file.display()));
+            KeyFormat::parse(b).unwrap_or_else(|e| panic!("{}: KEYFORMAT: {e}", file.display()));
         }
 
         // Every named tree: complete, and keys ascending.
@@ -96,7 +104,8 @@ fn every_apple_catalog_agrees_with_its_own_header() {
                     .bitmap_records(name)
                     .unwrap_or_else(|e| panic!("{}: {name}: {e}", file.display()));
                 assert_eq!(
-                    rows.len() as u32, tree.path_count,
+                    rows.len() as u32,
+                    tree.path_count,
                     "{}: {name} holds {} of {} records",
                     file.display(),
                     rows.len(),
@@ -107,7 +116,8 @@ fn every_apple_catalog_agrees_with_its_own_header() {
                     .records(name, true)
                     .unwrap_or_else(|e| panic!("{}: {name}: {e}", file.display()));
                 assert_eq!(
-                    rows.len() as u32, tree.path_count,
+                    rows.len() as u32,
+                    tree.path_count,
                     "{}: {name} holds {} of {} records",
                     file.display(),
                     rows.len(),

@@ -13,8 +13,15 @@
 //!                 index_off + index_len == file size, in all 156 files.
 //! index  @index_off: u32 count, then count * {u32 addr, u32 len}; addr 0 is
 //!                    the empty slot, slot 0 is always the header itself.
+//!                    index_len is exactly 4 + 8*count.
 //! vars   @vars_off:  u32 count, then {u32 slot, u8 nameLen, name}* — names
-//!                    in file order; a name length of 0 ends the table.
+//!                    in file order; a 5-byte record with a zero name length
+//!                    ends the table. vars_len counts every byte, terminator
+//!                    included.
+//!
+//! The header past its fields, and every gap between slot extents, is zeros —
+//! measured across all 428 store paths of the SDK — so a writer places slot
+//! bytes at the addrs its index names and pads the rest with zero.
 //! tree   @slot: "tree", u32 version(1), u32 childSlot, u32 nodeSize,
 //!                u32 pathCount, u8 flags, i32 keyLen (-1 variable, 0 none,
 //!                N fixed), u32 zero.
@@ -28,6 +35,9 @@
 //! word as a big-endian u32 and stores no key slot. A non-leaf descends
 //! through its first entry. Keys read in leaf-forward order are strictly
 //! ascending by memcmp, which the reader asserts.
+//!
+//! The key a rendition is filed under is a u16 array, one word per attribute,
+//! at the attribute's position in the `KEYFORMAT` token list.
 //!
 //! The payload decoders here cover the blocks a build reads and writes: the
 //! catalog header, its extended metadata, the rendition key format, the
@@ -405,6 +415,53 @@ impl<'a> Bom<'a> {
         }
         Ok(out)
     }
+
+    /// Write the store back out from its parsed fields: header, slot arena,
+    /// name table, slot index. Every store in the corpus rebuilds byte for
+    /// byte, which is the proof the reader holds the file's whole layout.
+    pub fn rebuild(&self) -> Vec<u8> {
+        let mut out = vec![0u8; (self.index_offset + self.index_length) as usize];
+        out[..MAGIC.len()].copy_from_slice(MAGIC);
+        for (at, v) in [
+            (0x08, self.version),
+            (0x0c, self.slots_used),
+            (0x10, self.index_offset),
+            (0x14, self.index_length),
+            (0x18, self.vars_offset),
+            (0x1c, self.vars_length),
+        ] {
+            out[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        // Slot 0 is the header itself; every other slot's bytes sit at the
+        // address its index entry names.
+        for s in self.index.iter().skip(1) {
+            if s.len == 0 {
+                continue;
+            }
+            let (at, len) = (s.addr as usize, s.len as usize);
+            out[at..at + len].copy_from_slice(&self.data[at..at + len]);
+        }
+        // Name table: its count, its records, the zero-length terminator.
+        let vo = self.vars_offset as usize;
+        out[vo..vo + 4].copy_from_slice(&(self.var_order.len() as u32).to_be_bytes());
+        let mut at = vo + 4;
+        for name in &self.var_order {
+            let slot = self.vars[name];
+            out[at..at + 4].copy_from_slice(&slot.to_be_bytes());
+            out[at + 4] = name.len() as u8;
+            out[at + 5..at + 5 + name.len()].copy_from_slice(name.as_bytes());
+            at += 5 + name.len();
+        }
+        out[at..at + 5].copy_from_slice(&[0u8; 5]);
+        // Slot index, at the end of the file.
+        let io = self.index_offset as usize;
+        out[io..io + 4].copy_from_slice(&(self.index.len() as u32).to_be_bytes());
+        for (i, s) in self.index.iter().enumerate() {
+            out[io + 4 + 8 * i..io + 8 + 8 * i].copy_from_slice(&s.addr.to_be_bytes());
+            out[io + 8 + 8 * i..io + 12 + 8 * i].copy_from_slice(&s.len.to_be_bytes());
+        }
+        out
+    }
 }
 
 /// The catalog's own header, the `CARHEADER` block.
@@ -717,6 +774,34 @@ mod tests {
         assert_eq!(h.rendition_count, 42);
         assert_eq!(h.schema_version, 2);
         assert_eq!(h.key_semantics, 1);
+    }
+
+    #[test]
+    fn a_store_rebuilds_from_its_own_fields() {
+        // header(1024) | one slot of 8 bytes at 512 | names at 2000 | index
+        // at 2028; the file ends where the index ends.
+        let mut data = vec![0u8; 2048];
+        data[..MAGIC.len()].copy_from_slice(MAGIC);
+        data[8..12].copy_from_slice(&1u32.to_be_bytes());
+        data[0x0c..0x10].copy_from_slice(&2u32.to_be_bytes());
+        data[0x10..0x14].copy_from_slice(&2028u32.to_be_bytes());
+        data[0x14..0x18].copy_from_slice(&20u32.to_be_bytes());
+        data[0x18..0x1c].copy_from_slice(&2000u32.to_be_bytes());
+        data[0x1c..0x20].copy_from_slice(&18u32.to_be_bytes());
+        data[512..520].copy_from_slice(b"payload!");
+        data[2000..2004].copy_from_slice(&1u32.to_be_bytes());
+        data[2004..2008].copy_from_slice(&1u32.to_be_bytes());
+        data[2008] = 4;
+        data[2009..2013].copy_from_slice(b"META");
+        data[2028..2032].copy_from_slice(&2u32.to_be_bytes());
+        data[2032..2036].copy_from_slice(&0u32.to_be_bytes());
+        data[2036..2040].copy_from_slice(&1024u32.to_be_bytes());
+        data[2040..2044].copy_from_slice(&512u32.to_be_bytes());
+        data[2044..2048].copy_from_slice(&8u32.to_be_bytes());
+
+        let bom = Bom::parse(&data).unwrap();
+        assert_eq!(bom.var_order, ["META"]);
+        assert_eq!(bom.rebuild(), data);
     }
 
     #[test]
