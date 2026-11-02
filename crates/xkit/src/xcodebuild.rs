@@ -368,6 +368,15 @@ fn module_map_name(map: &Path) -> Option<String> {
 /// directory, one below that; an umbrella directory hangs its name in (or
 /// holds the headers itself) and is the search path.
 fn public_header_dirs(map: &Path) -> Vec<PathBuf> {
+    // A map that names no umbrella the tree carries carries no public
+    // headers, and opens no search path. clang reads the module map in a
+    // `-I` directory as that directory's own: MediaKit's template beside a
+    // binary xcframework declares a module the checkout cannot build, and
+    // shadows the framework bundle's real map. The bundle's map, answered
+    // from `-F`, is the module's only home.
+    if umbrella_dir(map).is_none() {
+        return Vec::new();
+    }
     let Ok(text) = std::fs::read_to_string(map) else {
         return Vec::new();
     };
@@ -1830,17 +1839,19 @@ impl<'a> Context<'a> {
                 // module to an importer. The map's directory answers the
                 // `Name/...` includes its headers make.
                 for map in &done.maps {
+                    // A checkout's own map names a module and headers the
+                    // checkout carries. A template beside a binary
+                    // xcframework - MediaKit's - carries neither: its
+                    // directory joins no search path, its map enters no
+                    // compile, and the framework bundle's own map answers
+                    // that module from `-F`.
+                    if umbrella_dir(map).is_none() {
+                        continue;
+                    }
                     if let Some(dir) = map.parent() {
                         flags.includes.push(dir.to_path_buf());
                     }
-                    // A checkout's own map names a module the checkout builds.
-                    // A template map naming an umbrella the checkout does not
-                    // carry - MediaKit's beside a binary xcframework - hands a
-                    // compile a module it cannot build; the framework bundle's
-                    // own map answers that module from `-F`.
-                    if umbrella_dir(map).is_some() {
-                        flags.module_maps.push(map.clone());
-                    }
+                    flags.module_maps.push(map.clone());
                 }
             }
             // A product arrives with the products it needs: the target names
@@ -1959,16 +1970,18 @@ impl<'a> Context<'a> {
             }
             flags.module_maps.extend(generated);
             for map in &maps {
-                if let Some(parent) = map.parent() {
-                    flags.includes.push(parent.to_path_buf());
-                }
                 // The map of a checkout builds a module only when the
                 // checkout carries its umbrella; a template beside a binary
                 // xcframework - MediaKit's - names a module no compile can
-                // build, and the bundle's own map answers it from `-F`.
-                if umbrella_dir(map).is_some() {
-                    flags.module_maps.push(map.clone());
+                // build, and clang reads a `-I` directory's module map.
+                // The bundle's own map answers that module from `-F`.
+                if umbrella_dir(map).is_none() {
+                    continue;
                 }
+                if let Some(parent) = map.parent() {
+                    flags.includes.push(parent.to_path_buf());
+                }
+                flags.module_maps.push(map.clone());
             }
             for framework in [dir.clone(), dir.join("PackageFrameworks")]
                 .into_iter()
