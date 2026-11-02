@@ -1,0 +1,758 @@
+//! The asset catalog's container, read out of Apple's own Xcode 27.1 outputs.
+//!
+//! A `.car` file is a BOM store: a one-kibibyte header, a table naming the
+//! slots of a flat byte arena, and trees of key/value records laid over those
+//! slots. Every container field is big-endian; every payload inside a slot is
+//! little-endian. The layout below is measured, not documented — all 156
+//! `.car` files of the real SDK parse under it, and the corpus test walks
+//! them (see `tests/car.rs`):
+//!
+//! ```text
+//! header  1024 B: "BOMStore", u32 version, u32 slotsUsed, u32 index_off,
+//!                 u32 index_len, u32 vars_off, u32 vars_len, zeros.
+//!                 index_off + index_len == file size, in all 156 files.
+//! index  @index_off: u32 count, then count * {u32 addr, u32 len}; addr 0 is
+//!                    the empty slot, slot 0 is always the header itself.
+//! vars   @vars_off:  u32 count, then {u32 slot, u8 nameLen, name}* — names
+//!                    in file order; a name length of 0 ends the table.
+//! tree   @slot: "tree", u32 version(1), u32 childSlot, u32 nodeSize,
+//!                u32 pathCount, u8 flags, i32 keyLen (-1 variable, 0 none,
+//!                N fixed), u32 zero.
+//! node   @slot: u16 isLeaf, u16 count, u32 forwardSlot, u32 backwardSlot,
+//!                then count * {u32 valueSlot, u32 keySlot}.
+//! ```
+//!
+//! A leaf entry names the key's slot and the value's slot, and every entry of
+//! every measured file has `valueSlot == keySlot + 1`. A tree whose `flags`
+//! has bit 0 (measured: `BITMAPKEYS`) keeps its key inside the entry's second
+//! word as a big-endian u32 and stores no key slot. A non-leaf descends
+//! through its first entry. Keys read in leaf-forward order are strictly
+//! ascending by memcmp, which the reader asserts.
+//!
+//! The payload decoders here cover the blocks a build reads and writes: the
+//! catalog header, its extended metadata, the rendition key format, the
+//! per-rendition `CSIX` header with its TLV chain, and the facet-key token
+//! list. Attribute ids are carried as numbers on purpose: Apple's own
+//! id-to-name table is not measured yet, and a guessed name is worse than
+//! none.
+
+use std::collections::BTreeMap;
+
+use crate::{Error, Result};
+
+/// The container's magic, at offset 0.
+const MAGIC: &[u8] = b"BOMStore";
+/// The header's size: it always runs to offset 1024.
+const HEADER_SIZE: usize = 1024;
+/// `CSIX` rendition headers are exactly this long, name included.
+pub const CSI_HEADER_SIZE: usize = 184;
+
+/// Decode a big-endian u32 field as a C four-char code (`CTAR`, `CSIX`).
+pub fn tag(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .rev()
+        .map(|b| char::from(*b))
+        .collect::<String>()
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+fn be_u32(d: &[u8], at: usize) -> Result<u32> {
+    let w = span(d, at, 4)?;
+    Ok(u32::from_be_bytes(w.try_into().expect("span of 4 bytes")))
+}
+
+fn le_u32(d: &[u8], at: usize) -> Result<u32> {
+    let w = span(d, at, 4)?;
+    Ok(u32::from_le_bytes(w.try_into().expect("span of 4 bytes")))
+}
+
+fn span(d: &[u8], at: usize, len: usize) -> Result<&[u8]> {
+    d.get(at..at + len)
+        .ok_or_else(|| Error::msg(format!("bom: span at {at}+{len} is past the end")))
+}
+
+/// A NUL-terminated C string inside a fixed field.
+fn cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+/// One slot of the arena: where its bytes start, and how long they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    /// Byte offset in the file; 0 marks an unused slot.
+    pub addr: u32,
+    /// Length in bytes.
+    pub len: u32,
+}
+
+/// A tree header, the bytes a named slot starts with.
+#[derive(Debug, Clone, Copy)]
+pub struct Tree {
+    /// Header version; measured as 1.
+    pub version: u32,
+    /// Slot of the tree's first node.
+    pub child: u32,
+    /// Size of one node, in bytes.
+    pub node_size: u32,
+    /// Records in the tree.
+    pub path_count: u32,
+    /// Bit 0: keys live inside the entries, not in slots.
+    pub flags: u8,
+    /// Key length: -1 variable, 0 empty, N fixed.
+    pub key_len: i32,
+    /// Always 0 across the corpus.
+    pub field24: u32,
+}
+
+/// One node of a tree.
+#[derive(Debug, Clone)]
+pub struct Node {
+    /// The node's own slot.
+    pub slot: u32,
+    /// 1 for a leaf.
+    pub is_leaf: bool,
+    /// Next leaf's node, 0 at the end of the chain.
+    pub forward: u32,
+    /// Previous leaf's node.
+    pub backward: u32,
+    /// `{valueSlot, keySlot}` pairs, in file order. For a tree with inline
+    /// keys the second word is the key itself, big-endian.
+    pub entries: Vec<(u32, u32)>,
+}
+
+/// The store: header, slot table, names.
+#[derive(Debug)]
+pub struct Bom<'a> {
+    /// The whole file.
+    pub data: &'a [u8],
+    /// Container version; measured as 1.
+    pub version: u32,
+    /// Header field at 0x0c: slots in use.
+    pub slots_used: u32,
+    /// Offset of the slot table.
+    pub index_offset: u32,
+    /// Size of the slot table.
+    pub index_length: u32,
+    /// Offset of the name table.
+    pub vars_offset: u32,
+    /// Size of the name table.
+    pub vars_length: u32,
+    /// The slot table, by index.
+    pub index: Vec<Slot>,
+    /// Name to slot, sorted by name.
+    pub vars: BTreeMap<String, u32>,
+    /// The same names in file order — the order a writer must keep.
+    pub var_order: Vec<String>,
+}
+
+impl<'a> Bom<'a> {
+    /// Read a store, checking the invariants the whole corpus obeys.
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
+        if data.len() < HEADER_SIZE {
+            return Err(Error::msg("bom: shorter than the 1024-byte header"));
+        }
+        if &data[..MAGIC.len()] != MAGIC {
+            return Err(Error::msg(format!("bom: bad magic {:?}", &data[..8])));
+        }
+        let version = be_u32(data, 8)?;
+        let slots_used = be_u32(data, 0x0c)?;
+        let index_offset = be_u32(data, 0x10)?;
+        let index_length = be_u32(data, 0x14)?;
+        let vars_offset = be_u32(data, 0x18)?;
+        let vars_length = be_u32(data, 0x1c)?;
+        if index_offset + index_length != data.len() as u32 {
+            return Err(Error::msg(
+                "bom: index_off + index_len does not reach the end of the file",
+            ));
+        }
+        let io = index_offset as usize;
+        let count = be_u32(data, io)? as usize;
+        let mut index = Vec::with_capacity(count.min(data.len() / 8));
+        for i in 0..count {
+            let addr = be_u32(data, io + 4 + 8 * i)?;
+            let len = be_u32(data, io + 8 + 8 * i)?;
+            index.push(Slot { addr, len });
+        }
+        let vo = vars_offset as usize;
+        let mut vars = BTreeMap::new();
+        let mut var_order = Vec::new();
+        let mut at = vo + 4;
+        let end = vo + vars_length as usize;
+        while at < end {
+            let slot = be_u32(data, at)?;
+            let nlen = *data
+                .get(at + 4)
+                .ok_or_else(|| Error::msg("bom: name table runs past the end"))?;
+            at += 5;
+            if nlen == 0 {
+                break;
+            }
+            let name = cstr(span(data, at, nlen as usize)?);
+            at += nlen as usize;
+            vars.insert(name.clone(), slot);
+            var_order.push(name);
+        }
+        Ok(Self {
+            data,
+            version,
+            slots_used,
+            index_offset,
+            index_length,
+            vars_offset,
+            vars_length,
+            index,
+            vars,
+            var_order,
+        })
+    }
+
+    /// A slot's bytes.
+    pub fn slot(&self, slot: u32) -> Result<&'a [u8]> {
+        let s = self
+            .index
+            .get(slot as usize)
+            .ok_or_else(|| Error::msg(format!("bom: no slot {slot}")))?;
+        span(self.data, s.addr as usize, s.len as usize)
+    }
+
+    /// A slot's length.
+    pub fn slot_len(&self, slot: u32) -> Result<u32> {
+        self.index
+            .get(slot as usize)
+            .map(|s| s.len)
+            .ok_or_else(|| Error::msg(format!("bom: no slot {slot}")))
+    }
+
+    /// The bytes a named slot holds, if the name is present.
+    pub fn block(&self, name: &str) -> Result<Option<&'a [u8]>> {
+        match self.vars.get(name) {
+            None => Ok(None),
+            Some(slot) => self.slot(*slot).map(Some),
+        }
+    }
+
+    /// The tree header of a named slot, if it is a tree.
+    pub fn tree(&self, name: &str) -> Result<Option<Tree>> {
+        let Some(b) = self.block(name)? else {
+            return Ok(None);
+        };
+        if &b[..4] != b"tree" {
+            return Err(Error::msg(format!(
+                "bom: {name} is not a tree ({})",
+                tag(&b[..4])
+            )));
+        }
+        Ok(Some(Tree {
+            version: be_u32(b, 4)?,
+            child: be_u32(b, 8)?,
+            node_size: be_u32(b, 12)?,
+            path_count: be_u32(b, 16)?,
+            flags: *b
+                .get(20)
+                .ok_or_else(|| Error::msg("bom: short tree header"))?,
+            key_len: i32::from_be_bytes(
+                b.get(21..25)
+                    .ok_or_else(|| Error::msg("bom: short tree header"))?
+                    .try_into()
+                    .expect("4 bytes"),
+            ),
+            field24: be_u32(b, 25)?,
+        }))
+    }
+
+    /// A node at a slot.
+    pub fn node(&self, slot: u32) -> Result<Node> {
+        let base = self
+            .index
+            .get(slot as usize)
+            .ok_or_else(|| Error::msg(format!("bom: no slot {slot}")))?
+            .addr as usize;
+        let d = self.data;
+        let is_leaf = u16::from_be_bytes(
+            d.get(base..base + 2)
+                .ok_or_else(|| Error::msg("bom: node past the end"))?
+                .try_into()
+                .expect("2 bytes"),
+        ) == 1;
+        let count = u16::from_be_bytes(
+            d.get(base + 2..base + 4)
+                .ok_or_else(|| Error::msg("bom: node past the end"))?
+                .try_into()
+                .expect("2 bytes"),
+        ) as usize;
+        let forward = be_u32(d, base + 4)?;
+        let backward = be_u32(d, base + 8)?;
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let v = be_u32(d, base + 12 + 8 * i)?;
+            let k = be_u32(d, base + 16 + 8 * i)?;
+            entries.push((v, k));
+        }
+        Ok(Node {
+            slot,
+            is_leaf,
+            forward,
+            backward,
+            entries,
+        })
+    }
+
+    /// Every leaf node of a tree, in leaf-forward order.
+    pub fn leaves(&self, name: &str) -> Result<Vec<Node>> {
+        let Some(t) = self.tree(name)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut slot = t.child;
+        // A forward chain that never ends is a corrupt file, not a deep tree.
+        let budget = self.index.len() as u64 + 1;
+        let mut steps = 0u64;
+        loop {
+            steps += 1;
+            if steps > budget {
+                return Err(Error::msg(format!("bom: {name} descends in a loop")));
+            }
+            let node = self.node(slot)?;
+            if !node.is_leaf {
+                if node.entries.is_empty() {
+                    return Ok(out);
+                }
+                slot = node.entries[0].0;
+                continue;
+            }
+            let next = node.forward;
+            out.push(node);
+            if next == 0 {
+                return Ok(out);
+            }
+            slot = next;
+        }
+    }
+
+    /// Every record of a tree whose keys live in slots, in tree order.
+    ///
+    /// `check_sorted` asserts what the corpus shows: keys strictly ascend by
+    /// memcmp as leaves are walked. A tree with inline keys (bit 0 of its
+    /// flags, measured: `BITMAPKEYS`) is not this shape; use
+    /// [`Bom::bitmap_records`].
+    pub fn records(&self, name: &str, check_sorted: bool) -> Result<Vec<(&'a [u8], &'a [u8])>> {
+        let tree = self
+            .tree(name)?
+            .ok_or_else(|| Error::msg(format!("bom: no tree {name}")))?;
+        if tree.flags & 1 != 0 {
+            return Err(Error::msg(format!(
+                "bom: {name} carries its keys inside the entries; read it with bitmap_records"
+            )));
+        }
+        let mut out = Vec::with_capacity(tree.path_count as usize);
+        let mut prev: Option<&[u8]> = None;
+        for node in self.leaves(name)? {
+            for (value, key) in &node.entries {
+                if *value != key + 1 {
+                    return Err(Error::msg(format!(
+                        "bom: {name} entry ({value},{key}) is not (key+1,key)"
+                    )));
+                }
+                let k = self.slot(*key)?;
+                if check_sorted {
+                    if let Some(p) = prev {
+                        if k <= p {
+                            return Err(Error::msg(format!(
+                                "bom: {name} keys are not strictly ascending at node {}",
+                                node.slot
+                            )));
+                        }
+                    }
+                    prev = Some(k);
+                }
+                out.push((k, self.slot(*value)?));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every record of a tree that carries its key inside the entry, as the
+    /// big-endian u32 the entry's second word holds. Measured: `BITMAPKEYS`,
+    /// where the value is a 64-byte decoded rendition key and the key is the
+    /// name's 16-bit identifier, so keys ascend numerically.
+    pub fn bitmap_records(&self, name: &str) -> Result<Vec<(u32, &'a [u8])>> {
+        let tree = self
+            .tree(name)?
+            .ok_or_else(|| Error::msg(format!("bom: no tree {name}")))?;
+        if tree.flags & 1 == 0 {
+            return Err(Error::msg(format!(
+                "bom: {name} keeps its keys in slots; read it with records"
+            )));
+        }
+        let mut out = Vec::with_capacity(tree.path_count as usize);
+        let mut prev: Option<u32> = None;
+        for node in self.leaves(name)? {
+            for (value, key) in &node.entries {
+                if let Some(p) = prev {
+                    if key <= &p {
+                        return Err(Error::msg(format!(
+                            "bom: {name} keys are not strictly ascending at node {}",
+                            node.slot
+                        )));
+                    }
+                }
+                prev = Some(*key);
+                out.push((*key, self.slot(*value)?));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The catalog's own header, the `CARHEADER` block.
+#[derive(Debug, Clone, Default)]
+pub struct CarHeader {
+    /// CoreUI's version that wrote the file (measured: 1007, 1010, 865).
+    pub coreui_version: u32,
+    /// Storage version (measured: 17).
+    pub storage_version: u32,
+    /// Build timestamp; 0 for every actool-built catalog.
+    pub timestamp: u32,
+    /// Renditions the catalog carries.
+    pub rendition_count: u32,
+    /// The first version string field: CoreUI's own banner.
+    pub main_version: String,
+    /// The tool that wrote the file, e.g. `Xcode 27.1 (27A9272) via AssetCatalogAgent-AssetRuntime`.
+    pub version_string: String,
+    /// 16 bytes; all zero for actool-built catalogs.
+    pub uuid: [u8; 16],
+    /// Zero for actool-built catalogs.
+    pub associated_checksum: u32,
+    /// Key schema (measured: 2 for actool, 5 for distill-built catalogs).
+    pub schema_version: u32,
+    /// Color space id (measured: 1).
+    pub color_space_id: u32,
+    /// Key semantics (measured: 1).
+    pub key_semantics: u32,
+}
+
+impl CarHeader {
+    /// Decode a 436-byte `CARHEADER` block.
+    pub fn parse(s: &[u8]) -> Result<Self> {
+        if s.len() != 436 {
+            return Err(Error::msg(format!("carheader: size {} not 436", s.len())));
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&s[404..420]);
+        Ok(Self {
+            coreui_version: le_u32(s, 4)?,
+            storage_version: le_u32(s, 8)?,
+            timestamp: le_u32(s, 12)?,
+            rendition_count: le_u32(s, 16)?,
+            main_version: cstr(&s[20..148]),
+            version_string: cstr(&s[148..404]),
+            uuid,
+            associated_checksum: le_u32(s, 420)?,
+            schema_version: le_u32(s, 424)?,
+            color_space_id: le_u32(s, 428)?,
+            key_semantics: le_u32(s, 432)?,
+        })
+    }
+}
+
+/// The `META` block: four 256-byte fields after the tag.
+#[derive(Debug, Clone, Default)]
+pub struct ExtendedMetadata {
+    /// The build's thinning arguments.
+    pub thinning_arguments: String,
+    /// The target's OS version, e.g. `26.0`.
+    pub platform_version: String,
+    /// The platform name, e.g. `macosx`.
+    pub platform: String,
+    /// The tool banner, e.g. `Xcode 27.1 (27A927x) via ...`.
+    pub authoring_tool: String,
+}
+
+impl ExtendedMetadata {
+    /// Decode a 1028-byte `META` block.
+    pub fn parse(s: &[u8]) -> Result<Self> {
+        if s.len() != 1028 {
+            return Err(Error::msg(format!("meta: size {} not 1028", s.len())));
+        }
+        let field = |i: usize| cstr(&s[4 + 256 * i..4 + 256 * (i + 1)]);
+        Ok(Self {
+            thinning_arguments: field(0),
+            platform_version: field(1),
+            platform: field(2),
+            authoring_tool: field(3),
+        })
+    }
+}
+
+/// The `KEYFORMAT` block: the attribute ids the rendition keys carry, in the
+/// order the keys list them. A rendition key is one little-endian u16 per
+/// token, in this order.
+#[derive(Debug, Clone, Default)]
+pub struct KeyFormat {
+    /// Block version (measured: 1).
+    pub version: u32,
+    /// Attribute ids, in key order.
+    pub tokens: Vec<u32>,
+}
+
+impl KeyFormat {
+    /// Decode a `KEYFORMAT` block.
+    pub fn parse(s: &[u8]) -> Result<Self> {
+        let version = le_u32(s, 4)?;
+        let count = le_u32(s, 8)? as usize;
+        let mut tokens = Vec::with_capacity(count);
+        for i in 0..count {
+            tokens.push(le_u32(s, 12 + 4 * i)?);
+        }
+        Ok(Self { version, tokens })
+    }
+}
+
+/// One rendition's `CSIX` header: the 184 bytes a rendition payload starts
+/// with, before its TLV chain and its pixel data.
+#[derive(Debug, Clone, Default)]
+pub struct CsiHeader {
+    /// Header version (measured: 4, 5, 6...).
+    pub version: u32,
+    /// Rendition flags.
+    pub flags: u32,
+    /// Pixels across.
+    pub width: u32,
+    /// Pixels down.
+    pub height: u32,
+    /// Scale factor: 1 for 1x, 2 for 2x, 3 for 3x.
+    pub scale: u32,
+    /// Pixel format, as the four-char code (`BGRA`, `GA8 `, `SVG `, `PDF `).
+    pub pixel_format: String,
+    /// Color space, the low nibble of the raw field.
+    pub color_space: u32,
+    /// The raw color space word.
+    pub color_space_raw: u32,
+    /// Source file mtime, seconds.
+    pub mod_time: u32,
+    /// Layout id, see [`layout_name`].
+    pub layout: u16,
+    /// The rendition's name: `<asset>` or `<asset>/<subasset>`.
+    pub name: String,
+    /// Bytes of TLV chain that follow the header.
+    pub tlv_length: u32,
+    /// Always 0 across the corpus.
+    pub tlv_unknown: u32,
+    /// Bytes of the rendition payload after the TLV chain.
+    pub rend_len: u32,
+}
+
+impl CsiHeader {
+    /// Decode the first 184 bytes of a rendition payload.
+    pub fn parse(s: &[u8]) -> Result<Self> {
+        if s.len() < CSI_HEADER_SIZE {
+            return Err(Error::msg("csix: payload shorter than 184 bytes"));
+        }
+        Ok(Self {
+            version: le_u32(s, 4)?,
+            flags: le_u32(s, 8)?,
+            width: le_u32(s, 12)?,
+            height: le_u32(s, 16)?,
+            scale: le_u32(s, 20)?,
+            pixel_format: tag(&s[24..28]),
+            color_space_raw: le_u32(s, 28)?,
+            color_space: le_u32(s, 28)? & 0xF,
+            mod_time: le_u32(s, 32)?,
+            layout: u16::from_le_bytes([s[36], s[37]]),
+            name: cstr(&s[40..168]),
+            tlv_length: le_u32(s, 168)?,
+            tlv_unknown: le_u32(s, 172)?,
+            rend_len: le_u32(s, 176)?,
+        })
+    }
+}
+
+/// One TLV of the chain between a rendition's header and its payload.
+#[derive(Debug, Clone, Copy)]
+pub struct Tlv<'a> {
+    /// Tag id, see [`tlv_name`].
+    pub tag: u32,
+    /// The value's bytes.
+    pub value: &'a [u8],
+}
+
+/// Walk a rendition's TLV chain: `{u32 tag, u32 len, bytes}*`.
+pub fn tlvs(s: &[u8], from: usize, to: usize) -> Result<Vec<Tlv<'_>>> {
+    let mut out = Vec::new();
+    let mut at = from;
+    while at + 8 <= to {
+        let tag = le_u32(s, at)?;
+        let len = le_u32(s, at + 4)? as usize;
+        let value = span(s, at + 8, len)?;
+        out.push(Tlv { tag, value });
+        at += 8 + len;
+    }
+    Ok(out)
+}
+
+/// The `renditionkeytoken` block a `FACETKEYS` record carries: a hotspot and
+/// the attribute id/value list that names one rendition of one asset.
+#[derive(Debug, Clone, Default)]
+pub struct KeyToken {
+    /// Hotspot, x then y.
+    pub hotspot: (u16, u16),
+    /// `{attribute id, value}` pairs, in file order.
+    pub attrs: Vec<(u16, u16)>,
+}
+
+impl KeyToken {
+    /// Decode a facet-key token block.
+    pub fn parse(s: &[u8]) -> Result<Self> {
+        if s.len() < 6 {
+            return Err(Error::msg("keytoken: shorter than its header"));
+        }
+        let n = u16::from_le_bytes([s[4], s[5]]) as usize;
+        let mut attrs = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = u16::from_le_bytes(
+                s.get(6 + 4 * i..8 + 4 * i)
+                    .ok_or_else(|| Error::msg("keytoken: attribute past the end"))?
+                    .try_into()
+                    .expect("2 bytes"),
+            );
+            let v = u16::from_le_bytes(
+                s.get(8 + 4 * i..10 + 4 * i)
+                    .ok_or_else(|| Error::msg("keytoken: attribute past the end"))?
+                    .try_into()
+                    .expect("2 bytes"),
+            );
+            attrs.push((a, v));
+        }
+        Ok(Self {
+            hotspot: (
+                u16::from_le_bytes([s[0], s[1]]),
+                u16::from_le_bytes([s[2], s[3]]),
+            ),
+            attrs,
+        })
+    }
+}
+
+/// Name a rendition layout id. The ids and their names are measured from the
+/// corpus: every id named here carries a payload of the matching kind.
+pub fn layout_name(layout: u16) -> Option<&'static str> {
+    Some(match layout {
+        0x007 => "TextEffect",
+        0x009 => "Vector",
+        0x3E8 => "Data",
+        0x3E9 => "ExternalLink",
+        0x3EA => "LayerStack",
+        0x3EB => "InternalReference",
+        0x3EC => "PackedImage",
+        0x3ED => "NameList",
+        0x3EE => "UnknownAddObject",
+        0x3EF => "Texture",
+        0x3F0 => "TextureImage",
+        0x3F1 => "Color",
+        0x3F2 => "MultisizeImage",
+        0x3F4 => "LayerReference",
+        0x3F5 => "ContentRendition",
+        0x3F6 => "RecognitionObject",
+        _ => return None,
+    })
+}
+
+/// Name a rendition TLV id.
+pub fn tlv_name(tag: u32) -> Option<&'static str> {
+    Some(match tag {
+        0x3E9 => "Slices",
+        0x3EB => "Metrics",
+        0x3EC => "BlendModeAndOpacity",
+        0x3ED => "UTI",
+        0x3EE => "EXIFOrientation",
+        0x3F0 => "ExternalTags",
+        0x3F1 => "Frame",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_bytes() -> Vec<u8> {
+        let mut v = vec![0u8; HEADER_SIZE];
+        v[..8].copy_from_slice(MAGIC);
+        v
+    }
+
+    #[test]
+    fn a_short_file_is_not_a_store() {
+        assert!(Bom::parse(&[0u8; 16]).is_err());
+        let mut v = header_bytes();
+        // Index must reach the end of the file: a 1 KiB file with a zero
+        // index does not, so the reader says so.
+        v[8..12].copy_from_slice(&1u32.to_be_bytes());
+        assert!(Bom::parse(&v).is_err());
+    }
+
+    #[test]
+    fn four_char_codes_are_big_endian() {
+        assert_eq!(tag(b"RAWD"), "DWAR");
+        assert_eq!(tag(b"CTFX"), "XFTC");
+    }
+
+    #[test]
+    fn a_carheader_round_trips_its_fields() {
+        let mut s = vec![0u8; 436];
+        s[..4].copy_from_slice(b"CTAR");
+        s[4..8].copy_from_slice(&1007u32.to_le_bytes());
+        s[8..12].copy_from_slice(&17u32.to_le_bytes());
+        s[16..20].copy_from_slice(&42u32.to_le_bytes());
+        s[20..24].copy_from_slice(b"@(#)");
+        s[148..152].copy_from_slice(b"Xcod");
+        s[424..428].copy_from_slice(&2u32.to_le_bytes());
+        s[432..436].copy_from_slice(&1u32.to_le_bytes());
+        let h = CarHeader::parse(&s).unwrap();
+        assert_eq!(h.coreui_version, 1007);
+        assert_eq!(h.storage_version, 17);
+        assert_eq!(h.rendition_count, 42);
+        assert_eq!(h.schema_version, 2);
+        assert_eq!(h.key_semantics, 1);
+    }
+
+    #[test]
+    fn a_bad_carheader_size_is_refused() {
+        assert!(CarHeader::parse(&[0u8; 435]).is_err());
+    }
+
+    #[test]
+    fn a_keyformat_lists_its_tokens() {
+        let mut s = vec![0u8; 20];
+        s[..4].copy_from_slice(b"CTFX");
+        s[4..8].copy_from_slice(&1u32.to_le_bytes());
+        s[8..12].copy_from_slice(&2u32.to_le_bytes());
+        s[12..16].copy_from_slice(&1u32.to_le_bytes());
+        s[16..20].copy_from_slice(&17u32.to_le_bytes());
+        let kf = KeyFormat::parse(&s).unwrap();
+        assert_eq!(kf.tokens, vec![1, 17]);
+    }
+
+    #[test]
+    fn a_csi_header_reads_its_measured_fields() {
+        let mut s = vec![0u8; CSI_HEADER_SIZE];
+        s[..4].copy_from_slice(b"XISC");
+        s[4..8].copy_from_slice(&4u32.to_le_bytes());
+        s[12..16].copy_from_slice(&64u32.to_le_bytes());
+        s[16..20].copy_from_slice(&64u32.to_le_bytes());
+        s[20..24].copy_from_slice(&2u32.to_le_bytes());
+        s[24..28].copy_from_slice(b"BGRA");
+        s[36..38].copy_from_slice(&0x3ECu16.to_le_bytes());
+        s[40..47].copy_from_slice(b"AppIcon");
+        let h = CsiHeader::parse(&s).unwrap();
+        assert_eq!(h.width, 64);
+        assert_eq!(h.scale, 2);
+        assert_eq!(h.pixel_format, "ARGB");
+        assert_eq!(h.layout, 0x3EC);
+        assert_eq!(h.name, "AppIcon");
+        assert_eq!(layout_name(h.layout), Some("PackedImage"));
+    }
+}

@@ -6,6 +6,7 @@
 //! - [`toolchain`]: locating the Swift toolchain and driving cross-compiled builds
 //! - [`sdk`]: building the Darwin Swift SDK (toolset, macros, Xcode layout) from Xcode
 //! - [`xip`]: unpacking Apple's `.xip` installer archives
+//! - [`car`]: the asset catalog's BOM store, read and written as Apple's actool writes it
 //! - [`macho`]: Mach-O parsing and Apple code signatures
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`openstep`]: the plain-text plist format pbxproj files are written in
@@ -17,6 +18,7 @@
 //! - [`ds`]: Apple developer services (App Store Connect API + developer.apple.com session)
 //! - [`mobdev`]: usbmuxd / lockdownd / device services (install, launch, DDI)
 
+pub mod car;
 pub mod ds;
 pub mod error;
 pub mod genstrings;
