@@ -1305,6 +1305,16 @@ fn builtin_vars(
             vars.insert(key.to_owned(), value.to_owned());
         }
     }
+    // The bundle's folder within the products directory: the wrapper's own
+    // name. A CopyFiles phase names its destination through it — the watch
+    // app embed writes `$(CONTENTS_FOLDER_PATH)/Watch` — and an expansion
+    // that answers nothing turns that into a path at the filesystem root.
+    if map.str("CONTENTS_FOLDER_PATH").is_none() {
+        let wrapper = target
+            .product_file_name()
+            .unwrap_or_else(|| format!("{}.app", target.product_name()));
+        vars.insert("CONTENTS_FOLDER_PATH".to_owned(), wrapper);
+    }
     vars
 }
 

@@ -3586,7 +3586,25 @@ fi
             {
                 self.build_target_in(&owner.0, &owner.1, Some(settings.configuration()))?;
             }
-            let base = dir.join(&directory);
+            // A product of a target this build does not build — the watchOS
+            // app of an SDK that is not installed — is warned over, the way
+            // a missing resource is, and the app builds without it.
+            if !file.exists() {
+                self.warn(format!("copied file not found: {}", file.display()));
+                continue;
+            }
+            // The products-directory spec joins `dstPath` against the build
+            // directory, where `$(CONTENTS_FOLDER_PATH)` is the bundle's own
+            // name: "My App.app/Watch" is the bundle's `Watch`, not a
+            // directory named for the bundle nested inside the bundle.
+            let base = match directory.split_once('/') {
+                Some((head, rest))
+                    if head == dir.file_name().unwrap_or_default().to_string_lossy() =>
+                {
+                    dir.join(rest)
+                }
+                _ => dir.join(&directory),
+            };
             std::fs::create_dir_all(&base)?;
             copy_into(&file, &base)?;
         }
