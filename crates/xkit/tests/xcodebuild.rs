@@ -84,6 +84,8 @@ fn builds_a_swift_app_for_the_device() {
         sdk: &paths,
         out_dir: out.path(),
         tools: &tools,
+        // The library test runs the tools in process.
+        tool_program: None,
     })
     .expect("build");
 

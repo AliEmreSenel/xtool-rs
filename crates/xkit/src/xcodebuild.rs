@@ -17,14 +17,17 @@
 //! an `xcrun` that answers for it — which is what lets a project's own scripts
 //! run unmodified.
 //!
-//! Three Xcode build tools have no Linux equivalent, and a target that needs
-//! one fails its build with an error naming the tool: an asset catalog cannot
-//! be compiled without `actool`, a storyboard without `ibtool`, and a `.metal`
-//! source without the Metal compiler. Nothing is faked in their place - a
-//! build that needs them stops rather than shipping an empty product. String
-//! catalogs are a different case: `xcstringstool` and `genstrings` are
-//! implemented here for real, so a `.xcstrings` catalog and a
-//! `NSLocalizedString` scan compile from the project's own sources.
+//! The build's tools are the frontends xtool answers at each tool's own
+//! name: an asset catalog is compiled by spawning `actool`, a Metal source
+//! by spawning `metal`, the modules `metallib` links into the bundle's
+//! `.metallib`, an interface file by spawning `ibtool`. A step is a spawn of
+//! the tool, not a handler of its own, so the wall a tool carries - `ibtool`
+//! compiles no interface on this host - reaches the build as the tool's own
+//! answer, and any program can run the same tool from a shell. Nothing is
+//! faked: a build that needs a tool the host does not carry stops rather
+//! than shipping an empty product. `actool`, `metal`, `metallib`,
+//! `xcstringstool` and `genstrings` are implemented here for real, from
+//! measured bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -494,6 +497,156 @@ pub struct Request<'a> {
     pub sdk: &'a SdkPaths,
     pub out_dir: &'a Path,
     pub tools: &'a Tools,
+    /// The program the build's tool frontends spawn as: `xtool actool`,
+    /// `xtool metal`, `xtool metallib`, `xtool ibtool`. Absent runs the
+    /// same tool code in process, which is what a library user does.
+    pub tool_program: Option<PathBuf>,
+}
+
+/// The flags `xcodebuild` takes a value after. A flag the frontend does not
+/// carry is consumed with its value, so the action is not mistaken for one.
+const XCODEBUILD_FLAGS: [&str; 16] = [
+    "-project",
+    "-workspace",
+    "-target",
+    "-scheme",
+    "-configuration",
+    "-sdk",
+    "-arch",
+    "-derivedDataPath",
+    "-destination",
+    "-archivePath",
+    "-jobs",
+    "-xcconfig",
+    "-toolchain",
+    "-resultBundlePath",
+    "-authenticationKeyPath",
+    "-authenticationKeyID",
+];
+
+/// What an `xcodebuild` command line asks for: the frontend's parsing,
+/// where the tests reach it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct XcodebuildPlan {
+    /// The action the command names; `build` when it names none.
+    pub action: XcodebuildAction,
+    /// The project `-project` names; the one in this directory when absent.
+    pub project: Option<PathBuf>,
+    /// The target `-target` names, falling back to `-scheme`.
+    pub target: Option<String>,
+    /// The configuration `-configuration` names.
+    pub configuration: Option<String>,
+    /// Where the products go: `-derivedDataPath`'s `Build/Products`.
+    pub out: PathBuf,
+}
+
+/// The action an `xcodebuild` command names.
+#[derive(Debug, PartialEq, Eq)]
+pub enum XcodebuildAction {
+    /// `build`, and `archive`: a build that zips the bundle as an .ipa too.
+    Build {
+        /// `archive` packages the bundle as an .ipa.
+        ipa: bool,
+        /// `-allowProvisioningUpdates` signs.
+        sign: bool,
+    },
+    /// `clean`: the products the build wrote are removed.
+    Clean,
+    /// `list`: the project's targets.
+    List,
+    /// `showBuildSettings`: one target's settings.
+    ShowSettings,
+}
+
+/// Read `xcodebuild`'s command line: Xcode's flags, xtool's build. A flag
+/// this host cannot honor - a workspace, a simulator SDK, a setting
+/// override, a test action - fails the command by name, so a script learns
+/// what the build does not do instead of watching it pretend.
+pub fn xcodebuild_plan(args: &[String]) -> Result<XcodebuildPlan> {
+    let flag = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .map(String::as_str)
+    };
+    if let Some(workspace) = flag("-workspace") {
+        return Err(Error::msg(format!(
+            "xcodebuild: -workspace {workspace} is not carried: a project's \
+             .xcodeproj is what builds"
+        )));
+    }
+    if let Some(setting) = args
+        .iter()
+        .find(|arg| !arg.starts_with('-') && arg.contains('='))
+    {
+        return Err(Error::msg(format!(
+            "xcodebuild: the setting override {setting} is not carried: \
+             the build reads the project's settings alone"
+        )));
+    }
+    let sdk = flag("-sdk").unwrap_or("iphoneos");
+    if !sdk.starts_with("iphoneos") {
+        return Err(Error::msg(format!(
+            "xcodebuild: -sdk {sdk} is not carried: this host builds iPhoneOS apps"
+        )));
+    }
+    for arch in args
+        .windows(2)
+        .filter(|pair| pair[0] == "-arch")
+        .map(|pair| pair[1].as_str())
+    {
+        if arch != "arm64" {
+            return Err(Error::msg(format!(
+                "xcodebuild: -arch {arch} is not carried: this host builds arm64"
+            )));
+        }
+    }
+    // The action is the command's first word that is no flag and no flag's
+    // value; xcodebuild builds when it names none.
+    let mut action: Option<&str> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        if arg == "-list" {
+            action = Some("list");
+            continue;
+        }
+        if arg.starts_with('-') {
+            if XCODEBUILD_FLAGS.contains(&arg.as_str()) {
+                index += 1;
+            }
+            continue;
+        }
+        if arg.contains('=') || action.is_some() {
+            continue;
+        }
+        action = Some(arg);
+    }
+    let sign = args.iter().any(|arg| arg == "-allowProvisioningUpdates");
+    let action = match action.unwrap_or("build") {
+        "build" => XcodebuildAction::Build { ipa: false, sign },
+        "archive" => XcodebuildAction::Build { ipa: true, sign },
+        "clean" => XcodebuildAction::Clean,
+        "list" => XcodebuildAction::List,
+        "showBuildSettings" => XcodebuildAction::ShowSettings,
+        other => {
+            return Err(Error::msg(format!(
+                "xcodebuild: the action {other} is not carried: this host \
+                 builds, archives, cleans, lists and shows settings"
+            )))
+        }
+    };
+    Ok(XcodebuildPlan {
+        action,
+        project: flag("-project").map(PathBuf::from),
+        target: flag("-target").or(flag("-scheme")).map(str::to_owned),
+        configuration: flag("-configuration").map(str::to_owned),
+        out: match flag("-derivedDataPath") {
+            Some(dir) => Path::new(dir).join("Build").join("Products"),
+            None => PathBuf::from("xtool"),
+        },
+    })
 }
 
 /// One build's result.
@@ -1134,6 +1287,13 @@ struct Context<'a> {
     /// The app icon actool compiled from the target's asset catalog, which
     /// keys the bundle's `CFBundleIcons`.
     asset_icon: Option<String>,
+    /// The program the build spawns its tool frontends as - the xtool
+    /// binary. A library user with no program runs the same tool code in
+    /// process.
+    tool_program: Option<PathBuf>,
+    /// The AIR modules this target's Metal sources compiled: metallib's
+    /// inputs, and the bundle's metallib's contents.
+    air: Vec<PathBuf>,
     /// `BUILT_PRODUCTS_DIR`: every target's product lands here, the way Xcode's
     /// `Release-iphoneos` directory holds the whole build's.
     products: PathBuf,
@@ -1237,6 +1397,8 @@ impl<'a> Context<'a> {
             projects: BTreeMap::new(),
             producers: Producers::new(),
             asset_icon: None,
+            tool_program: request.tool_program.clone(),
+            air: Vec::new(),
             products,
             work,
             bin: out.join("bin"),
@@ -1440,6 +1602,23 @@ impl<'a> Context<'a> {
     /// Build one target by project path and id. A nested project is taken out
     /// of the registry for the duration, so the target built here does not
     /// borrow the build it runs on.
+    /// Run one of the build's tools at its own name: `xtool actool ...`,
+    /// `xtool metal ...`. A step is a spawn of the tool Xcode spawns, so no
+    /// step carries a handler of its own, and the wall a tool carries -
+    /// metal compiles no Metal source on this host - reaches the build as
+    /// the tool's own answer. A library user with no program runs the same
+    /// tool code in process.
+    fn spawn_tool(&self, name: &str, args: &[String]) -> Result<()> {
+        match &self.tool_program {
+            Some(program) => {
+                let mut cmd = Command::new(program);
+                cmd.arg(name).args(args);
+                run(&mut cmd, name)
+            }
+            None => resourcetools::run(name, args),
+        }
+    }
+
     fn build_target_in(
         &mut self,
         path: &Path,
@@ -2880,11 +3059,23 @@ impl<'a> Context<'a> {
                             // Swift, and the Swift an intent definition
                             // generated, compiled above.
                             FileType::Swift | FileType::IntentDefinition => {}
+                            // metal compiles the source to an AIR
+                            // module; metallib links the modules into the
+                            // bundle's metallib below. The tool answers
+                            // for the compiler this host does not carry.
                             FileType::Metal => {
-                                return Err(Error::msg(format!(
-                                    "{} is a Metal source: compiling it needs the Metal compiler, which this host does not carry",
-                                    source.path.display()
-                                )))
+                                let air =
+                                    work.join(object_name(&source.path).replace(".o", ".air"));
+                                self.spawn_tool(
+                                    "metal",
+                                    &[
+                                        "-c".to_owned(),
+                                        source.path.display().to_string(),
+                                        "-o".to_owned(),
+                                        air.display().to_string(),
+                                    ],
+                                )?;
+                                self.air.push(air);
                             }
                             _ => objects
                                 .extend(self.compile_source(target, &source, settings, work)?),
@@ -2894,7 +3085,7 @@ impl<'a> Context<'a> {
                 // The links were collected, and their producers built,
                 // before anything compiled.
                 Phase::Frameworks { .. } => {}
-                Phase::Resources { .. } => self.copy_resources(target, settings, &dir)?,
+                Phase::Resources { .. } => self.copy_resources(target, settings, &dir, work)?,
                 Phase::CopyFiles { .. } => self.copy_files(target, settings, &dir)?,
                 Phase::ShellScript {
                     name,
@@ -2919,6 +3110,19 @@ impl<'a> Context<'a> {
                 Phase::Headers { .. } | Phase::Other { .. } => {}
             }
         }
+
+        // The Metal sources compiled to AIR modules above; metallib links
+        // them into the bundle's metallib, the library makeDefaultLibrary
+        // reads.
+        if !self.air.is_empty() {
+            let mut args: Vec<String> = self.air.iter().map(|p| p.display().to_string()).collect();
+            args.extend([
+                "-o".to_owned(),
+                dir.join("default.metallib").display().to_string(),
+            ]);
+            self.spawn_tool("metallib", &args)?;
+        }
+        self.air.clear();
 
         let binary = dir.join(&executable);
         // A framework's binary is a dynamic library, entered through the path
@@ -3031,11 +3235,19 @@ impl<'a> Context<'a> {
                 // Swift, and the Swift an intent definition generated,
                 // compiled before the sources ran.
                 FileType::Swift | FileType::IntentDefinition => {}
+                // The compiler's own answer: a library links no metallib,
+                // and a source this host cannot compile stops the build.
                 FileType::Metal => {
-                    return Err(Error::msg(format!(
-                        "{} is a Metal source: compiling it needs the Metal compiler, which this host does not carry",
-                        source.path.display()
-                    )))
+                    let air = work.join(object_name(&source.path).replace(".o", ".air"));
+                    self.spawn_tool(
+                        "metal",
+                        &[
+                            "-c".to_owned(),
+                            source.path.display().to_string(),
+                            "-o".to_owned(),
+                            air.display().to_string(),
+                        ],
+                    )?;
                 }
                 _ => objects.extend(self.compile_source(target, &source, settings, work)?),
             }
@@ -3565,6 +3777,17 @@ exec "$BIN/$tool" "$@"
             let exe = quote(&exe);
             let script = format!("#!/bin/sh\nexec {exe} mig \"$@\"\n", exe = exe);
             write_script(&self.bin.join("mig"), &script)?;
+            // The build's own tools stand on a script phase's PATH as
+            // well: a script that runs actool, metal, metallib,
+            // xcstringstool or xcodebuild by name runs this build's
+            // frontends.
+            for tool in resourcetools::TOOLS
+                .iter()
+                .chain(std::iter::once(&"xcodebuild"))
+            {
+                let script = format!("#!/bin/sh\nexec {exe} {tool} \"$@\"\n", exe = exe);
+                write_script(&self.bin.join(tool), &script)?;
+            }
         }
         // CocoaPods' script phases copy a pod's generated compatibility
         // header, its module map and its umbrella header with `ditto`, and the
@@ -3599,18 +3822,36 @@ fi
     /// which this host does not carry, so a target with one fails its build
     /// naming the tool and the file, instead of shipping a bundle whose
     /// resources are missing.
-    fn copy_resources(&mut self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
+    fn copy_resources(
+        &mut self,
+        target: &Target,
+        settings: &Settings,
+        dir: &Path,
+        work: &Path,
+    ) -> Result<()> {
         let mut catalogs: Vec<PathBuf> = Vec::new();
         for resource in target.resources(settings) {
             match resource.kind {
                 FileType::AssetCatalog => catalogs.push(resource.path.clone()),
-                // A storyboard needs ibtool; copying the source in would ship
-                // a file the app cannot read.
+                // A storyboard needs ibtool; copying the source in would
+                // ship a file the app cannot read. ibtool answers for the
+                // interface compiler this host does not carry.
                 FileType::Other if is_storyboard(&resource.path) => {
-                    return Err(Error::msg(format!(
-                        "{} is an interface file: compiling it needs ibtool, which this host does not carry",
-                        resource.path.display()
-                    )));
+                    let out = dir.join(
+                        resource
+                            .path
+                            .with_extension("nib")
+                            .file_name()
+                            .unwrap_or_default(),
+                    );
+                    self.spawn_tool(
+                        "ibtool",
+                        &[
+                            "--compile".to_owned(),
+                            out.display().to_string(),
+                            resource.path.display().to_string(),
+                        ],
+                    )?;
                 }
                 // A product reference is a build's output, not an input.
                 FileType::Product => {}
@@ -3636,41 +3877,69 @@ fi
         }
         // Every catalog of the target compiles into one car.
         if !catalogs.is_empty() {
-            self.compile_catalogs(&catalogs, dir, settings)?;
+            self.compile_catalogs(&catalogs, dir, work, settings)?;
         }
         Ok(())
     }
 
-    /// Compile the target's asset catalogs into the bundle's `Assets.car`,
-    /// from the facts measured in Apple's own catalogs (see [`crate::actool`]),
-    /// and name the app icon the build asks for, when a catalog carries it.
+    /// Compile the target's asset catalogs into the bundle's `Assets.car`:
+    /// actool runs as the frontend it is, with the flags Xcode hands it, and
+    /// the partial Info.plist it writes names the app icon. The keys are the
+    /// tool's, not a handler's, and the same answer reaches a person who
+    /// runs `xtool actool` from a shell.
     fn compile_catalogs(
         &mut self,
         inputs: &[PathBuf],
         dir: &Path,
+        work: &Path,
         settings: &Settings,
     ) -> Result<()> {
+        // Xcode warns about a missing resource and builds on.
+        let mut kept: Vec<&PathBuf> = Vec::new();
+        for input in inputs {
+            if input.is_dir() {
+                kept.push(input);
+            } else {
+                self.warn(format!("resource not found: {}", input.display()));
+            }
+        }
+        if kept.is_empty() {
+            return Ok(());
+        }
         let platform = settings
             .get("SDKROOT")
             .map(|s| s.to_string())
             .unwrap_or_else(|| "iphoneos".to_owned());
         let min_os = app_defaults(settings)?.min_os;
+        let mut args: Vec<String> = vec![
+            "--compile".to_owned(),
+            dir.join("Assets.car").display().to_string(),
+            "--platform".to_owned(),
+            platform,
+            "--minimum-deployment-target".to_owned(),
+            min_os,
+        ];
         let icon = settings
             .get("ASSETCATALOG_COMPILER_APPICON_NAME")
             .map(|s| s.to_string())
             .filter(|name| !name.is_empty());
-        let mut names: Vec<String> = Vec::new();
-        for input in inputs {
-            if !input.is_dir() {
-                self.warn(format!("resource not found: {}", input.display()));
-                continue;
-            }
-            let compiled = crate::actool::compile_catalog(input, &platform, &min_os)?;
-            std::fs::write(dir.join("Assets.car"), &compiled.car)?;
-            names.extend(compiled.names);
+        if let Some(name) = &icon {
+            args.extend(["--app-icon".to_owned(), name.clone()]);
         }
-        if let Some(icon) = icon.filter(|name| names.iter().any(|a| a == name)) {
-            self.asset_icon = Some(icon);
+        let partial = work.join("actool-info.plist");
+        args.extend([
+            "--output-partial-info-plist".to_owned(),
+            partial.display().to_string(),
+        ]);
+        args.extend(kept.iter().map(|p| p.display().to_string()));
+        self.spawn_tool("actool", &args)?;
+        // The partial plist carries the icon keys when a catalog carries
+        // the icon the build names.
+        if icon.is_some() {
+            let plist = read_plist_file(&partial)?;
+            if let Some(name) = plist.get("CFBundleIconName").and_then(Value::as_string) {
+                self.asset_icon = Some(name.to_owned());
+            }
         }
         Ok(())
     }
@@ -5385,6 +5654,85 @@ mod tests {
     use super::*;
     use crate::pbxproj::copy_destination;
     use crate::plistx::dict_of;
+
+    #[test]
+    fn an_xcodebuild_command_plans_a_project_build() {
+        let plan = xcodebuild_plan(&[
+            "-project".to_owned(),
+            "App.xcodeproj".to_owned(),
+            "-scheme".to_owned(),
+            "App".to_owned(),
+            "-configuration".to_owned(),
+            "Release".to_owned(),
+            "-sdk".to_owned(),
+            "iphoneos".to_owned(),
+            "-derivedDataPath".to_owned(),
+            "/dd".to_owned(),
+            "build".to_owned(),
+        ])
+        .expect("the command plans");
+        assert_eq!(plan.project, Some(PathBuf::from("App.xcodeproj")));
+        assert_eq!(plan.target.as_deref(), Some("App"));
+        assert_eq!(plan.configuration.as_deref(), Some("Release"));
+        assert_eq!(plan.out, PathBuf::from("/dd/Build/Products"));
+        assert_eq!(
+            plan.action,
+            XcodebuildAction::Build {
+                ipa: false,
+                sign: false
+            }
+        );
+    }
+
+    #[test]
+    fn an_xcodebuild_action_names_its_build() {
+        assert_eq!(
+            xcodebuild_plan(&["archive".to_owned()])
+                .expect("archive")
+                .action,
+            XcodebuildAction::Build {
+                ipa: true,
+                sign: false
+            }
+        );
+        assert_eq!(
+            xcodebuild_plan(&["build".to_owned(), "-allowProvisioningUpdates".to_owned()])
+                .expect("signed")
+                .action,
+            XcodebuildAction::Build {
+                ipa: false,
+                sign: true
+            }
+        );
+        assert_eq!(
+            xcodebuild_plan(&[
+                "-project".to_owned(),
+                "A.xcodeproj".to_owned(),
+                "clean".to_owned()
+            ])
+            .expect("clean")
+            .action,
+            XcodebuildAction::Clean
+        );
+        assert_eq!(
+            xcodebuild_plan(&["-list".to_owned()]).expect("list").action,
+            XcodebuildAction::List
+        );
+    }
+
+    #[test]
+    fn what_xcodebuild_cannot_do_fails_by_name() {
+        for args in [
+            vec!["-workspace".to_owned(), "A.xcworkspace".to_owned()],
+            vec!["CODE_SIGNING_ALLOWED=NO".to_owned(), "build".to_owned()],
+            vec!["-sdk".to_owned(), "iphonesimulator".to_owned()],
+            vec!["-arch".to_owned(), "x86_64".to_owned()],
+            vec!["test".to_owned()],
+        ] {
+            let error = xcodebuild_plan(&args).unwrap_err().to_string();
+            assert!(error.starts_with("xcodebuild:"), "{error}");
+        }
+    }
 
     #[test]
     fn triples_name_the_platform_and_deployment_target() {

@@ -12,9 +12,11 @@
 //!
 //! An asset catalog is compiled by `actool`, which stands here as the real
 //! tool from the bytes measured in Apple's own catalogs; the compiler lives
-//! in [`crate::actool`]. Interface files stay Apple's `ibtool`'s own: a
-//! build that needs one fails, naming the tool and the file, and the bundle
-//! stays unbuilt rather than false.
+//! in [`crate::actool`]. Metal sources are compiled by `metal` and the
+//! results linked into a `.metallib` by `metallib`, from the archive layout
+//! measured in Apple's own metallibs ([`crate::metal`]). Interface files
+//! stay Apple's `ibtool`'s own: a build that needs one fails, naming the
+//! tool and the file, and the bundle stays unbuilt rather than false.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -22,9 +24,14 @@ use std::path::Path;
 
 use crate::{Error, Result};
 
-/// The tool SwiftBuild spawns by bare name for a package's resources, and
-/// xtool compiles for real.
-pub const TOOLS: [&str; 2] = ["xcstringstool", "actool"];
+/// The tools SwiftBuild spawns by bare name for a package's resources, and
+/// xtool answers at the same name. Every tool the build pipeline runs has a
+/// frontend here: a script in the package root execs the build's own program
+/// under the tool's name, so any program — SwiftBuild, a shell, a person at
+/// a terminal — can run the tool from the command line, and the build has no
+/// per-step special handler. The tool that carries no real compiler
+/// (`ibtool`) stands in no root: no stub lies where it would stand.
+pub const TOOLS: [&str; 4] = ["xcstringstool", "actool", "metal", "metallib"];
 
 /// The compiler's own version, as the probe prints it.
 const VERSION: &str = "xcstringstool version xtool-1.0\n";
@@ -48,10 +55,7 @@ pub fn install(root: &Path, program: &Path) -> Result<()> {
         }
         std::fs::write(
             &file,
-            format!(
-                "#!/bin/sh\nexec {} __resource-tool {tool} \"$@\"\n",
-                program.display()
-            ),
+            format!("#!/bin/sh\nexec {} {tool} \"$@\"\n", program.display()),
         )?;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
     }
@@ -75,7 +79,9 @@ pub fn install_all(checkouts: &Path, program: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Answer one tool's invocation: `xtool __resource-tool xcstringstool ...`.
+/// Answer one tool's invocation: `xtool <tool> ...`. Every tool has its own
+/// frontend; a name that carries no compiler answers that it does not, and
+/// the build that needed it fails naming the tool.
 pub fn run(tool: &str, args: &[String]) -> Result<()> {
     match tool {
         "actool" => {
@@ -84,6 +90,26 @@ pub fn run(tool: &str, args: &[String]) -> Result<()> {
                 return Ok(());
             }
             return crate::actool::run(args);
+        }
+        "metal" => {
+            if args.iter().any(|arg| arg == "--version") {
+                print!("{}", crate::metal::METAL_VERSION);
+                return Ok(());
+            }
+            return crate::metal::run(args);
+        }
+        "metallib" => {
+            if args.iter().any(|arg| arg == "--version") {
+                print!("{}", crate::metal::METALLIB_VERSION);
+                return Ok(());
+            }
+            return crate::metal::run_link(args);
+        }
+        "ibtool" => {
+            return Err(Error::msg(
+                "ibtool: this host carries no interface compiler: a \
+                 storyboard is compiled by ibtool alone",
+            ));
         }
         "xcstringstool" => {}
         _ => {
@@ -523,11 +549,36 @@ mod tests {
         assert!(file.is_file());
         let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
         assert_eq!(mode & 0o111, 0o111, "executable");
-        // The asset compiler stands beside the string compiler; the
-        // interface compiler is not carried, and no stub lies where it
-        // would stand.
+        // The asset compiler and the Metal tools stand beside the string
+        // compiler; the interface compiler is not carried, and no stub
+        // lies where it would stand.
         assert!(root.join("actool").is_file());
+        assert!(root.join("metal").is_file());
+        assert!(root.join("metallib").is_file());
         assert!(!root.join("ibtool").exists());
+    }
+
+    #[test]
+    fn every_carried_tool_answers_its_version() {
+        for tool in TOOLS {
+            run(tool, &["--version".to_owned()]).expect("the tool answers");
+        }
+    }
+
+    #[test]
+    fn a_tool_the_host_carries_nothing_for_answers_that_it_carries_nothing() {
+        let error = run(
+            "ibtool",
+            &[
+                "--compile".to_owned(),
+                "Main.nib".to_owned(),
+                "Main.storyboard".to_owned(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("ibtool"), "{error}");
+        assert!(error.contains("interface compiler"), "{error}");
     }
 
     #[test]

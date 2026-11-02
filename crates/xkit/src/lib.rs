@@ -8,6 +8,8 @@
 //! - [`xip`]: unpacking Apple's `.xip` installer archives
 //! - [`car`]: the asset catalog's BOM store, read and written as Apple's actool writes it
 //! - [`macho`]: Mach-O parsing and Apple code signatures
+//! - [`metal`]: the Metal archive metallib links, from measured bytes, and the
+//!   Metal tool frontends
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`openstep`]: the plain-text plist format pbxproj files are written in
 //! - [`pbxproj`]: reading a real `.xcodeproj` — targets, phases, files, settings
@@ -27,6 +29,7 @@ pub mod gs;
 pub mod intents;
 pub mod lsp;
 pub mod macho;
+pub mod metal;
 pub mod mig;
 pub mod mobdev;
 pub mod model;

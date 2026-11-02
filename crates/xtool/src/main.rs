@@ -63,6 +63,49 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Compile an asset catalog to Assets.car, as actool does
+    #[command(name = "actool", disable_help_flag = true)]
+    Actool {
+        /// actool's own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Compile a Metal source to an AIR module, as metal does
+    #[command(name = "metal", disable_help_flag = true)]
+    Metal {
+        /// metal's own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Link AIR modules into a .metallib, as metallib does
+    #[command(name = "metallib", disable_help_flag = true)]
+    Metallib {
+        /// metallib's own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Compile .xcstrings catalogs to .strings, as xcstringstool does
+    #[command(name = "xcstringstool", disable_help_flag = true)]
+    Xcstringstool {
+        /// xcstringstool's own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Compile a storyboard or xib, as ibtool does
+    #[command(name = "ibtool", disable_help_flag = true)]
+    Ibtool {
+        /// ibtool's own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Build an Xcode project, as xcodebuild does
+    #[command(name = "xcodebuild", disable_help_flag = true)]
+    Xcodebuild {
+        /// xcodebuild's own arguments: -project, -target, -scheme,
+        /// -configuration, -sdk, -arch, -derivedDataPath, and the action
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     #[command(name = "__resource-tool", hide = true)]
     ResourceTool {
         /// The tool's own name, as it was spawned
@@ -464,6 +507,12 @@ async fn main() -> Result<()> {
         }
         Command::Project { cmd } => project(cmd.unwrap_or(ProjectCmd::List { path: None })).await,
         Command::Mig { args } => mig(&args),
+        Command::Actool { args } => resource_tool("actool", &args),
+        Command::Metal { args } => resource_tool("metal", &args),
+        Command::Metallib { args } => resource_tool("metallib", &args),
+        Command::Xcstringstool { args } => resource_tool("xcstringstool", &args),
+        Command::Ibtool { args } => resource_tool("ibtool", &args),
+        Command::Xcodebuild { args } => xcodebuild_cmd(&args).await,
         Command::ResourceTool { tool, args } => resource_tool(&tool, &args),
         Command::Genstrings { args } => xkit::genstrings::run(&args).map_err(anyhow::Error::from),
         Command::Ds { cmd } => ds(cmd).await,
@@ -1359,6 +1408,48 @@ fn resource_tool(tool: &str, args: &[String]) -> Result<()> {
     xkit::resourcetools::run(tool, args).map_err(anyhow::Error::from)
 }
 
+/// Answer xcodebuild's command line: Xcode's flags, xtool's build. The
+/// parsing is xkit's, where the tests reach it; what the plan names is
+/// built, archived, cleaned, listed or shown here.
+async fn xcodebuild_cmd(args: &[String]) -> Result<()> {
+    let plan = xcodebuild::xcodebuild_plan(args).map_err(anyhow::Error::from)?;
+    match plan.action {
+        xcodebuild::XcodebuildAction::Build { ipa, sign } => {
+            project(ProjectCmd::Build {
+                path: plan.project,
+                target: plan.target,
+                configuration: plan.configuration,
+                out: plan.out,
+                ipa,
+                sign,
+                install: false,
+                conn: Connection::default(),
+            })
+            .await
+        }
+        xcodebuild::XcodebuildAction::Clean => {
+            // A clean removes the products the build wrote.
+            match std::fs::remove_dir_all(&plan.out) {
+                Ok(()) => println!("cleaned {}", plan.out.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            Ok(())
+        }
+        xcodebuild::XcodebuildAction::List => {
+            project(ProjectCmd::List { path: plan.project }).await
+        }
+        xcodebuild::XcodebuildAction::ShowSettings => {
+            project(ProjectCmd::Info {
+                path: plan.project,
+                target: plan.target,
+                configuration: plan.configuration,
+            })
+            .await
+        }
+    }
+}
+
 async fn project(cmd: ProjectCmd) -> Result<()> {
     match cmd {
         ProjectCmd::List { path } => {
@@ -1493,6 +1584,9 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 sdk: &paths,
                 out_dir: &out,
                 tools: &tools,
+                // The build's tool steps spawn this binary at each tool's
+                // own name: the same frontends a person runs from a shell.
+                tool_program: std::env::current_exe().ok(),
             })?;
 
             // An app extension is built to live inside an app, so signing,
