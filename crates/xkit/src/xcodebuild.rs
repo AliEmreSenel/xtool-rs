@@ -24,6 +24,7 @@
 //! compiled.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -3733,6 +3734,21 @@ fi
     }
 }
 
+/// The unwinding stub Rust builds into every binary's C runtime, under
+/// the name the Mach-O symbol table gives it.
+const RUST_EH_PERSONALITY: &str = "_rust_eh_personality";
+
+/// A name for one archive's link-time cache entries: its path and size.
+fn archive_key(archive: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    archive.hash(&mut hasher);
+    if let Ok(meta) = std::fs::metadata(archive) {
+        meta.len().hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
 /// Everything one compile, link or archive step reads.
 struct Job<'a> {
     tools: &'a Tools,
@@ -4302,8 +4318,130 @@ impl Job<'_> {
         }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
+        // One strong `rust_eh_personality` to the link: the Rust archives
+        // this target links each define the unwinding stub, and Xcode's
+        // linker lets the copies coexist. ld64.lld does not, so every
+        // carrier after the first keeps its copy under a private name.
+        let mut cmd = self.rust_eh_personality_hygiene(cmd)?;
         tracing::debug!("linking {}", binary.display());
         run(&mut cmd, "swiftc")
+    }
+
+    /// Keep the link to one global `rust_eh_personality`. Rust archives
+    /// define the unwinding stub strongly, each by its own rustc's build;
+    /// paykit's, libcore's and rtccore's reach one app binary,
+    /// and Xcode's linker lets the copies coexist. ld64.lld reports every
+    /// copy after the first as a duplicate - and its dead-strip tolerance
+    /// cannot help, because live code references the stub and keeps every
+    /// copy out of the strip's reach. The first carrier keeps the name;
+    /// every carrier after it keeps its copy under a private name, in a
+    /// cached copy of the archive. A Mach-O object reaches its symbols
+    /// through its symbol table, so the rename carries the definition's
+    /// own references with it, and the references the rest of the link
+    /// carries bind to the definition that kept the name.
+    fn rust_eh_personality_hygiene(&self, cmd: Command) -> Result<Command> {
+        let toolset = &self.sdk.tools_dir;
+        let objdump = toolset.join("llvm-objdump");
+        let objcopy = toolset.join("llvm-objcopy");
+        let cache = self
+            .products
+            .parent()
+            .unwrap_or(self.products)
+            .join("rust-eh");
+        std::fs::create_dir_all(&cache)?;
+        let mut args: Vec<OsString> = cmd.get_args().map(OsString::from).collect();
+        let scan = args.clone();
+        let mut keeper = false;
+        let mut renamed = 0;
+        for (index, arg) in scan.iter().enumerate() {
+            let path = Path::new(arg);
+            if path.extension() != Some(OsStr::new("a"))
+                || !path.is_file()
+                || !self.defines_rust_eh_personality(&objdump, path, &cache)?
+            {
+                continue;
+            }
+            if keeper {
+                renamed += 1;
+                args[index] = self
+                    .private_rust_eh_personality(&objcopy, &cache, path, renamed)?
+                    .into_os_string();
+            } else {
+                keeper = true;
+            }
+        }
+        if renamed == 0 {
+            return Ok(cmd);
+        }
+        let mut fresh = Command::new(cmd.get_program());
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(value) => {
+                    fresh.env(key, value);
+                }
+                None => {
+                    fresh.env_remove(key);
+                }
+            }
+        }
+        fresh.args(&args);
+        Ok(fresh)
+    }
+
+    /// True when the archive defines the stub: llvm-objdump's global
+    /// symbol-table entry, asked once per archive and kept as a marker
+    /// file - llvm-nm hides some of the definitions, rtccore's among them.
+    fn defines_rust_eh_personality(
+        &self,
+        objdump: &Path,
+        archive: &Path,
+        cache: &Path,
+    ) -> Result<bool> {
+        let marker = cache.join(archive_key(archive));
+        if let Ok(text) = std::fs::read_to_string(&marker) {
+            return Ok(text == "def");
+        }
+        let output = Command::new(objdump).arg("--syms").arg(archive).output()?;
+        let defines = String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            matches!(&fields[..], [_, "g", _, _, name] if *name == RUST_EH_PERSONALITY)
+        });
+        std::fs::write(&marker, if defines { "def" } else { "nodef" })?;
+        Ok(defines)
+    }
+
+    /// The archive with its copy renamed, in a cached copy: the link reads
+    /// the renamed archive, and the defining object's own references
+    /// travel with its definition through the symbol table.
+    fn private_rust_eh_personality(
+        &self,
+        objcopy: &Path,
+        cache: &Path,
+        archive: &Path,
+        n: usize,
+    ) -> Result<PathBuf> {
+        let key = archive_key(archive);
+        let renamed = cache.join(format!("{key}-{n}.a"));
+        if !renamed.is_file() {
+            let names = cache.join(format!("{key}-{n}.syms"));
+            std::fs::write(
+                &names,
+                format!("{RUST_EH_PERSONALITY} {RUST_EH_PERSONALITY}_x{n}\n"),
+            )?;
+            let status = Command::new(objcopy)
+                .arg("--redefine-syms")
+                .arg(&names)
+                .arg(archive)
+                .arg(&renamed)
+                .status()?;
+            if !status.success() {
+                return Err(Error::msg(format!(
+                    "the archivist could not rename the unwinding stub in {}",
+                    archive.display()
+                )));
+            }
+        }
+        Ok(renamed)
     }
 
     /// The overlay modules bridging pairs of imports the target's sources
@@ -4555,6 +4693,11 @@ impl Job<'_> {
         }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
+        // The Rust archives this target links each define the unwinding
+        // stub, and Xcode's linker lets the copies coexist. ld64.lld does
+        // not, so every carrier after the first keeps its copy under a
+        // private name.
+        let mut cmd = self.rust_eh_personality_hygiene(cmd)?;
         tracing::debug!("linking {}", binary.display());
         run(&mut cmd, "clang (link)")
     }
