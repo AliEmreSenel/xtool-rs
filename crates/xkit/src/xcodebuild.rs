@@ -3677,7 +3677,17 @@ impl Job<'_> {
             .work
             .join("DerivedSources")
             .join(format!("{}-Swift.h", self.swift_module()));
-        if matches!(source.kind, FileType::ObjC | FileType::ObjCxx) && header.is_file() {
+        // An Objective-C compile answers its failures in turn: the generated
+        // header of a mixed target grows a declaration the source calls with
+        // no visible one, a type the header cannot name is repaired, and a
+        // header the source asks for by a spelling the filesystem does not
+        // carry is linked to the file that exists - the ways this build
+        // answers what a macOS build's filesystem answers by itself.
+        if matches!(source.kind, FileType::ObjC | FileType::ObjCxx) {
+            // The case fixture: where a header's requested spelling is
+            // linked to the file the filesystem carries, for a quoted
+            // include that names no path to fall back to.
+            cmd.arg("-I").arg(self.work.join("CaseFix"));
             tracing::debug!("clang: {cmd:?}");
             // The module's whole-module object carries the runtime names Swift
             // gives its classes; a class the header must declare borrows one.
@@ -3690,9 +3700,13 @@ impl Job<'_> {
                     return Ok(object);
                 }
                 text = String::from_utf8_lossy(&output.stderr).into_owned();
-                let grew = declare_missing(&header, &text, &module, &module_object)?;
-                let typed = repair_types(&header, &text)?;
-                if !(grew || typed) {
+                let mut grew = false;
+                if header.is_file() {
+                    grew = declare_missing(&header, &text, &module, &module_object)?;
+                    grew = repair_types(&header, &text)? || grew;
+                }
+                let linked = self.repair_case(source, &text)?;
+                if !(grew || linked) {
                     break;
                 }
             }
@@ -3703,6 +3717,66 @@ impl Job<'_> {
         }
         run(&mut cmd, "clang")?;
         Ok(object)
+    }
+
+    /// A header an Objective-C source asks for by a spelling the filesystem
+    /// does not carry. Xcode builds on a case-insensitive filesystem: a
+    /// source imports `BOXItemPickerTableViewCell.h` for the header the tree
+    /// carries as `BoxItemPickerTableViewCell.h`, and macOS answers the
+    /// spelling the source wrote. A case-sensitive filesystem answers "file
+    /// not found". The requested spelling is linked to the file that exists,
+    /// in a directory the compile searches, and the source is compiled
+    /// again - the file the source sees is the file the tree has.
+    fn repair_case(&self, source: &Source, text: &str) -> Result<bool> {
+        let dir = self.work.join("CaseFix");
+        let mut roots: Vec<PathBuf> = self
+            .search(self.settings.header_search_paths())
+            .into_iter()
+            .chain(self.header_dirs())
+            .collect();
+        if let Some(parent) = source.path.parent() {
+            roots.insert(0, parent.to_path_buf());
+        }
+        let mut fixed = false;
+        for line in text.lines().filter(|line| line.ends_with("file not found")) {
+            let Some(name) = line.split('\'').nth(1) else {
+                continue;
+            };
+            let requested = Path::new(name);
+            let stem = match requested.file_name() {
+                Some(stem) => stem,
+                None => continue,
+            };
+            let link = dir.join(requested);
+            if link.symlink_metadata().is_ok() {
+                continue;
+            }
+            // The file the filesystem carries under a spelling of its own:
+            // the same name read without regard to case, the rule macOS's
+            // filesystem answers by.
+            let found = roots
+                .iter()
+                .flat_map(|root| std::fs::read_dir(root).ok().into_iter())
+                .flat_map(|entries| entries.filter_map(|entry| entry.ok()))
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.is_file()
+                        && path.file_name().is_some_and(|leaf| {
+                            leaf != stem
+                                && leaf
+                                    .to_string_lossy()
+                                    .eq_ignore_ascii_case(&stem.to_string_lossy())
+                        })
+                });
+            let Some(found) = found else { continue };
+            if let Some(parent) = link.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::os::unix::fs::symlink(&found, &link)?;
+            tracing::debug!("linking {name} to {}", found.display());
+            fixed = true;
+        }
+        Ok(fixed)
     }
 
     /// Whether the target's Swift sources compile against the clang module
