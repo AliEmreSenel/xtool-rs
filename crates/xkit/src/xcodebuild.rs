@@ -1173,8 +1173,16 @@ impl<'a> Context<'a> {
     fn new(request: &'a Request) -> Result<Context<'a>> {
         let configuration = request.configuration.as_deref();
         let name = configuration.unwrap_or("Release").to_ascii_lowercase();
-        let products = request.out_dir.join(format!("{name}-iphoneos"));
-        let work = request.out_dir.join("Intermediates");
+        // The build runs its children in their own directories - `swift
+        // build` in the package's root, a script phase in the project's
+        // source root - and a path relative to this process's cwd
+        // answers a different file there. The whole out directory is
+        // spelled absolute once, the way Xcode's DerivedData is, and
+        // every directory the build hands a child keeps its meaning.
+        let out = std::path::absolute(request.out_dir)
+            .map_err(|e| Error::msg(format!("cannot name {}: {e}", request.out_dir.display())))?;
+        let products = out.join(format!("{name}-iphoneos"));
+        let work = out.join("Intermediates");
         std::fs::create_dir_all(&products)?;
         std::fs::create_dir_all(&work)?;
         let developer = request.sdk.bundle.join("Developer");
@@ -1197,7 +1205,7 @@ impl<'a> Context<'a> {
             if alias == name {
                 continue;
             }
-            let alias = request.out_dir.join(&alias);
+            let alias = out.join(&alias);
             if std::fs::symlink_metadata(&alias).is_err() {
                 std::os::unix::fs::symlink(&products, &alias)?;
             }
@@ -1227,12 +1235,12 @@ impl<'a> Context<'a> {
             producers: Producers::new(),
             products,
             work,
-            bin: request.out_dir.join("bin"),
+            bin: out.join("bin"),
             developer,
             triple,
             arch,
             sdk_version,
-            packages: request.out_dir.join("SourcePackages"),
+            packages: out.join("SourcePackages"),
             pins: load_pins(request.target.project()),
             pin_states: BTreeMap::new(),
             pins_loaded: false,
@@ -1667,7 +1675,7 @@ impl<'a> Context<'a> {
         // The packages a target imports are built, and their flags are what
         // this target's compiles and links read. A dependency built above ran
         // with the outer target's flags, and restores them when it returns.
-        let pkgs = self.package_flags(target, &settings, configuration);
+        let pkgs = self.package_flags(target, &settings, configuration)?;
         let outer = std::mem::replace(&mut self.pkgs, pkgs);
         // A package's headers answer the project's bare includes too, and its
         // module maps are known only now that the packages are built: the
@@ -1736,14 +1744,14 @@ impl<'a> Context<'a> {
     }
 
     /// The flags one target reads for its Swift packages, building every
-    /// package it imports first. A package that fails to build is named as a
-    /// warning and left out; a product the link then misses is named there.
+    /// package it imports first. A package that fails to build stops the
+    /// build, naming the package and the compiler's own reason.
     fn package_flags(
         &mut self,
         target: &Target,
         settings: &Settings,
         configuration: Option<&str>,
-    ) -> PackageFlags {
+    ) -> Result<PackageFlags> {
         let mut flags = PackageFlags::default();
         // The targets whose objects this link has taken, so a module built
         // into two scratches enters this link's line once.
@@ -1907,13 +1915,13 @@ impl<'a> Context<'a> {
         // reads, and the declared loop below archives it.
         let mut declared: BTreeSet<String> = BTreeSet::new();
         for (id, names) in wanted {
-            let dir = match self.build_package(&id, &names, configuration) {
-                Ok(dir) => dir,
-                Err(e) => {
-                    self.warn(format!("package {id}: {e}"));
-                    continue;
-                }
-            };
+            // A declared package is a dependency of this target's link.
+            // Its build's failure is the build's failure, named by the
+            // package and the reason - not a `no such module` in a
+            // compile two targets from here.
+            let dir = self
+                .build_package(&id, &names, configuration)
+                .map_err(|e| Error::msg(format!("package {id}: {e}")))?;
             declared.insert(id.clone());
             // The swift-build backend writes `.swiftmodule` files into the
             // product directory itself, and one module map per C target,
@@ -2053,10 +2061,11 @@ impl<'a> Context<'a> {
             }
         }
         for (id, names) in &graph {
-            if let Err(e) = self.build_package(id, names, configuration) {
-                self.warn(format!("package {id}: {e}"));
-                continue;
-            }
+            // The workspace's package graph joins every target's link:
+            // the same rule - a package that does not build stops the
+            // build, naming itself and the reason.
+            self.build_package(id, names, configuration)
+                .map_err(|e| Error::msg(format!("package {id}: {e}")))?;
             let (dir, scratch, maps) = match self.package_builds.get(id) {
                 Some(done) => (done.dir.clone(), done.scratch.clone(), done.maps.clone()),
                 None => continue,
@@ -2239,7 +2248,7 @@ impl<'a> Context<'a> {
                 .unwrap_or_default();
             code.insert((module, name))
         });
-        flags
+        Ok(flags)
     }
 
     /// The modules one package's build makes visible to an importer: links
@@ -2393,6 +2402,12 @@ impl<'a> Context<'a> {
             Some(root) => root.clone(),
             None => self.package_root(id)?,
         };
+        // swift build runs in the package's own directory and resolves
+        // every path it is given from there: the root goes absolute, so
+        // `--package-path` names this package and not a directory the
+        // checkout carries inside itself.
+        let root = std::path::absolute(&root)
+            .map_err(|e| Error::msg(format!("cannot name {}: {e}", root.display())))?;
         if let Some(done) = self.package_builds.get(id) {
             if names.is_subset(&done.products) {
                 return Ok(done.dir.clone());
@@ -2424,10 +2439,12 @@ impl<'a> Context<'a> {
             Some(done) => names.union(&done.products).cloned().collect(),
             None => names.clone(),
         };
-        let scratch = self
-            .packages
-            .join("build")
-            .join(root.file_name().unwrap_or_default());
+        let scratch = std::path::absolute(
+            self.packages
+                .join("build")
+                .join(root.file_name().unwrap_or_default()),
+        )
+        .map_err(|e| Error::msg(format!("cannot name the build directory: {e}")))?;
         // A checkout under SourcePackages belongs to the build, and its
         // dependencies resolve as the workspace resolved them; a path
         // package is the project's own directory, whose manifest and
@@ -3329,6 +3346,11 @@ impl<'a> Context<'a> {
         let file = dir.join(format!("{}-{}.sh", self.scripts, module_name(name)));
         std::fs::write(&file, script)
             .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
+        // The script runs in the project's own source root, so its file
+        // is named by an absolute path: the shell resolves it from that
+        // directory, not from the build's.
+        let file = std::path::absolute(&file)
+            .map_err(|e| Error::msg(format!("cannot name {}: {e}", file.display())))?;
         // Xcode creates the script's `DERIVED_FILE_DIR` before it runs, and
         // CocoaPods' Check prebuild copies its checksum there.
         std::fs::create_dir_all(work.join("Generated"))?;
