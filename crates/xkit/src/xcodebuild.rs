@@ -1888,11 +1888,15 @@ impl<'a> Context<'a> {
                 for map in &done.maps {
                     // A checkout's own map names a module and headers the
                     // checkout carries. A template beside a binary
-                    // xcframework - MediaKit's - carries neither: its
-                    // directory joins no search path, its map enters no
-                    // compile, and the framework bundle's own map answers
-                    // that module from `-F`.
-                    if umbrella_dir(map).is_none() {
+                    // xcframework - MediaKit's - declares an umbrella the
+                    // checkout does not carry: its directory joins no
+                    // search path, its map enters no compile, and the
+                    // framework bundle's own map answers that module from
+                    // `-F`. A map that declares no umbrella at all -
+                    // DBSQLite's `header "shim.h"` - builds its module
+                    // from the headers beside the map, and the app target
+                    // that imports it reads the module from there.
+                    if declares_missing_umbrella(map) {
                         continue;
                     }
                     if let Some(dir) = map.parent() {
@@ -2017,12 +2021,15 @@ impl<'a> Context<'a> {
             }
             flags.module_maps.extend(generated);
             for map in &maps {
-                // The map of a checkout builds a module only when the
-                // checkout carries its umbrella; a template beside a binary
-                // xcframework - MediaKit's - names a module no compile can
-                // build, and clang reads a `-I` directory's module map.
-                // The bundle's own map answers that module from `-F`.
-                if umbrella_dir(map).is_none() {
+                // The map of a checkout builds a module when the checkout
+                // carries what its map declares: an umbrella the tree has,
+                // or no umbrella at all, the headers riding beside the map.
+                // A template beside a binary xcframework - MediaKit's -
+                // declares an umbrella the checkout does not carry: no
+                // compile can build that module, and clang reads a `-I`
+                // directory's module map as that directory's own. The
+                // bundle's own map answers that module from `-F`.
+                if declares_missing_umbrella(map) {
                     continue;
                 }
                 if let Some(parent) = map.parent() {
@@ -5637,6 +5644,28 @@ fn umbrella_dir(map: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether a map declares an umbrella the tree does not carry. The template
+/// beside a binary xcframework - MediaKit's - declares a module no checkout
+/// can build, and clang reads a `-I` directory's module map as that
+/// directory's own, so the template shadows the framework bundle's real
+/// map. A map that declares no umbrella at all is header-style - DBSQLite
+/// builds its module from `shim.h` beside the map, one pod's CoreOnly map
+/// from `Kit.h` - and the headers ride in the checkout, so the tree
+/// builds that module and the app that imports it reads it from there.
+fn declares_missing_umbrella(map: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(map) else {
+        return false;
+    };
+    let declared = text.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        matches!(
+            words.as_slice(),
+            ["umbrella", "header", _] | ["umbrella", _]
+        )
+    });
+    declared && umbrella_dir(map).is_none()
+}
+
 /// The headers of one directory tree: what a module's umbrella carries.
 fn headers_under(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -5788,6 +5817,32 @@ mod tests {
             public_header_dirs(&map),
             vec![root.path().join("Public"), flat]
         );
+    }
+
+    #[test]
+    fn a_header_style_map_still_defines_its_module() {
+        let root = tempfile::tempdir().unwrap();
+        // DBSQLite's map: a header beside the map, no umbrella anywhere.
+        // The checkout carries the module, and the app that imports that package
+        // needs it: only a declared umbrella can be missing.
+        let map = root.path().join("module.modulemap");
+        std::fs::write(
+            &map,
+            "module GRDBSQLite [system] {\n    header \"shim.h\"\n    export *\n}\n",
+        )
+        .unwrap();
+        assert!(!declares_missing_umbrella(&map));
+        // A template naming an umbrella the tree does not carry - MediaKit's
+        // beside a binary xcframework - names no module a compile can build.
+        std::fs::write(
+            &map,
+            "module VLCKit {\n    umbrella header \"VLCKit.h\"\n}\n",
+        )
+        .unwrap();
+        assert!(declares_missing_umbrella(&map));
+        // The tree carrying the umbrella answers the module.
+        std::fs::write(root.path().join("VLCKit.h"), "").unwrap();
+        assert!(!declares_missing_umbrella(&map));
     }
 
     #[test]
