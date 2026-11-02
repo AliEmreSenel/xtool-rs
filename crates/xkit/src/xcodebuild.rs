@@ -1273,6 +1273,32 @@ impl<'a> Context<'a> {
                 ))
             })?;
         }
+        // A SwiftPM package's headers answer the same bare includes the
+        // project's do: Xcode's headermap spans the workspace, so the app's
+        // VLCSlider.h reads `#import "OBSlider.h"` from the package. Each
+        // module map names its umbrella header, and the directory beside it
+        // carries the module's headers - a name the project's own headers
+        // took stays the project's.
+        for map in &self.pkgs.module_maps {
+            let Some(umbrella) = umbrella_dir(map) else {
+                continue;
+            };
+            let mut headers = Vec::new();
+            headers_under(&umbrella, &mut headers);
+            for header in headers {
+                let name = header.file_name().unwrap_or_default();
+                if system.join(name).exists() {
+                    continue;
+                }
+                let link = dir.join(name);
+                if std::fs::symlink_metadata(&link).is_ok() {
+                    continue;
+                }
+                // Two packages answering one name is the tree's own, and the
+                // first answer stands: no build reads the second.
+                let _ = std::os::unix::fs::symlink(&header, &link);
+            }
+        }
         // A framework's module-style include — ServiceKit's prefix
         // header writes `#import <ServiceKit/Asserts.h>` — answers
         // from the framework's own bundle, whose module map makes the header
@@ -5358,6 +5384,44 @@ fn set(d: &mut Dictionary, key: &str, value: &str) {
         .is_some_and(|v| v.as_string().is_some_and(|s| !s.is_empty()));
     if !filled {
         d.insert(key.to_owned(), Value::from(value));
+    }
+}
+
+/// The directory a module map's umbrella header sits in: the headers the
+/// map's module carries, which the workspace's sources include by name.
+fn umbrella_dir(map: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(map).ok()?;
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["umbrella", "header", path] | ["umbrella", path] => {
+                let path = Path::new(path.trim_matches('"'));
+                return Some(match words.len() {
+                    3 => path.parent()?.to_path_buf(),
+                    _ => path.to_path_buf(),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The headers of one directory tree: what a module's umbrella carries.
+fn headers_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            headers_under(&path, out);
+        } else if path.extension().is_some_and(|e| e == "h") {
+            out.push(path);
+        }
     }
 }
 
