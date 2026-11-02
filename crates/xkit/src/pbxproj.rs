@@ -757,16 +757,20 @@ impl<'a> Target<'a> {
         let project_xcconfig = file(project_config)?;
         let target_xcconfig = file(target_config)?;
 
-        // An xcconfig sits under the settings that name it and the project
-        // under the target, which is the order a build reads them in: the
-        // project's file, the target's file, the project, the target. A
-        // project that keeps shared settings in the project's own xcconfig —
-        // where `MESON_BUILD_DIR` and friends live — is invisible without the
+        // The layers a build reads from, lowest first: the project's file,
+        // the project's settings, the target's file, the target's settings.
+        // A target's base configuration sits above the project's own
+        // settings, which is how CocoaPods works untouched: the app's
+        // project-level `OTHER_LDFLAGS = "-ObjC"` shadows nothing, and the
+        // Pods xcconfig above it adds every pod's `-fmodule-map-file` to the
+        // app target's compiles and every pod's `-l` to its link. A project
+        // that keeps shared settings in the project's own xcconfig — where
+        // `MESON_BUILD_DIR` and friends live — is invisible without the
         // first layer.
         let map = merge_layers([
             &project_xcconfig,
-            &target_xcconfig,
             &project_settings,
+            &target_xcconfig,
             &target_settings,
         ]);
 
