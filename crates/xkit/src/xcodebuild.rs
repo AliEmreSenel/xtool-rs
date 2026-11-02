@@ -1115,6 +1115,9 @@ struct Context<'a> {
     sdk: &'a SdkPaths,
     /// The project the requested target belongs to.
     root: &'a Project,
+    /// The configuration the request named. Xcode's Release builds set
+    /// `DEAD_CODE_STRIPPING=YES`, and the link's dead-strip follows it.
+    configuration: Option<String>,
     /// Nested `.xcodeproj` files the build has opened, keyed by path.
     projects: BTreeMap<PathBuf, Rc<Project>>,
     /// Every target's product file name, so a linked file finds its producer.
@@ -1231,6 +1234,7 @@ impl<'a> Context<'a> {
             warnings: Vec::new(),
             built: Built::new(),
             scripts: 0,
+            configuration: request.configuration.clone(),
         };
         context.register(request.target.project());
         // A build runs inside a workspace, and Xcode resolves implicit
@@ -1505,6 +1509,7 @@ impl<'a> Context<'a> {
             settings,
             target,
             sdk: self.sdk,
+            configuration: self.configuration.clone(),
             triple: triple(&arch, &deployment),
             arch,
             work,
@@ -3736,6 +3741,9 @@ struct Job<'a> {
     /// a framework's own Swift sources read the clang module that carries.
     target: &'a Target<'a>,
     sdk: &'a SdkPaths,
+    /// The configuration the request named: the Release link dead-strips,
+    /// as Xcode's per-configuration setting says.
+    configuration: Option<String>,
     triple: String,
     arch: String,
     work: &'a Path,
@@ -4281,6 +4289,17 @@ impl Job<'_> {
         if let Some(runtime) = &self.sdk.runtime {
             cmd.arg("-Xlinker").arg(runtime);
         }
+        // Xcode's Release builds dead-strip every link - the setting's name
+        // says so - and its linker checks duplicate symbols after the
+        // strip. Two Rust archives can reach one binary, libcore's and
+        // paykit's, and each carries a strong `rust_eh_personality`;
+        // Xcode links both, and the strip removes the loser. The ld64.lld
+        // port defaults to the pre-strip check, so the tolerance is spelled
+        // out beside the strip.
+        if self.configuration.as_deref() == Some("Release") {
+            cmd.arg("-Xlinker").arg("-dead_strip");
+            cmd.arg("-Xlinker").arg("--dead-strip-duplicates");
+        }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
         tracing::debug!("linking {}", binary.display());
@@ -4525,6 +4544,14 @@ impl Job<'_> {
         // toolchain bundle's copy is linked as an ordinary input file.
         if let Some(runtime) = &self.sdk.runtime {
             cmd.arg(runtime);
+        }
+        // The Release link dead-strips, as Xcode's Release setting says, and
+        // the linker tolerates the duplicates the strip removes: two Rust
+        // archives in one binary each carry `rust_eh_personality`, and
+        // Xcode's linker checks them after the strip.
+        if self.configuration.as_deref() == Some("Release") {
+            cmd.arg("-Xlinker").arg("-dead_strip");
+            cmd.arg("-Xlinker").arg("--dead-strip-duplicates");
         }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
