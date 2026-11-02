@@ -1113,9 +1113,6 @@ struct Context<'a> {
     /// the first time a package's own resolution is unified with them.
     pin_states: BTreeMap<String, serde_json::Value>,
     pins_loaded: bool,
-    /// The package targets whose objects joined a link's line: one module's
-    /// code enters a link once, from the first scratch that built it.
-    built_targets: BTreeSet<String>,
     /// The directories a workspace lists as members that are Swift packages:
     /// their manifests own the products no reference of the project names -
     /// one app's LibCoreFfi is a product of the workspace's
@@ -1200,7 +1197,6 @@ impl<'a> Context<'a> {
             pins: load_pins(request.target.project()),
             pin_states: BTreeMap::new(),
             pins_loaded: false,
-            built_targets: BTreeSet::new(),
             workspace_packages: Vec::new(),
             workspace_roots: BTreeMap::new(),
             package_builds: BTreeMap::new(),
@@ -1708,6 +1704,9 @@ impl<'a> Context<'a> {
         configuration: Option<&str>,
     ) -> PackageFlags {
         let mut flags = PackageFlags::default();
+        // The targets whose objects this link has taken, so a module built
+        // into two scratches enters this link's line once.
+        let mut built: BTreeSet<String> = BTreeSet::new();
         let products = target.product_dependencies();
         let configuration = match configuration {
             Some(name) if name.eq_ignore_ascii_case("debug") => toolchain::Configuration::Debug,
@@ -1987,7 +1986,7 @@ impl<'a> Context<'a> {
             // ids, so no object enters the link twice.
             if let Some(done) = self.package_builds.get(&id) {
                 let scratch = done.scratch.clone();
-                self.merge_objects(&scratch, &mut flags.objects);
+                self.merge_objects(&scratch, &mut built, &mut flags.objects);
             }
         }
         for (id, names) in &graph {
@@ -2084,7 +2083,7 @@ impl<'a> Context<'a> {
             // its link flags; here only the packages this target's phases do
             // not name, so no object enters the link twice.
             if !declared.contains(id) {
-                self.merge_objects(&scratch, &mut flags.objects);
+                self.merge_objects(&scratch, &mut built, &mut flags.objects);
             }
         }
         // Linux reads module names case-sensitively: a source's
@@ -2278,17 +2277,25 @@ impl<'a> Context<'a> {
     }
 
     /// The objects of a package's build, minus the targets an earlier
-    /// package build already compiled. A package builds the targets of its
-    /// dependencies into its own intermediates - swift-log's Logging.build
-    /// sits inside paykit's scratch, beside the SwiftProtobuf.build of
-    /// the vendored copy - and one module's objects enter a link's line
-    /// once: loose objects are always linked, and two copies of a module
-    /// define its symbols twice. Xcode's one graph builds each target once,
-    /// and the build keeps that answer by giving every target name to the
-    /// first scratch that compiled it. The unified pins give the merge its
+    /// package build of this link already compiled. A package builds the
+    /// targets of its dependencies into its own intermediates - swift-log's
+    /// Logging.build sits inside paykit's scratch, beside the
+    /// SwiftProtobuf.build of the vendored copy - and one module's objects
+    /// enter one link's line once: loose objects are always linked, and two
+    /// copies of a module define its symbols twice. Xcode's one graph builds
+    /// each target once, and the build keeps that answer per link: every
+    /// binary statically links the package code it imports, the same as
+    /// Xcode's app links its frameworks' code, and an archive's members are
+    /// read on demand, so a target that wants two products sharing a module
+    /// takes the objects once. The unified pins give the merge its
     /// safety: a dependency's copy in two scratches is built from one
     /// source, so any scratch's answer is the same code.
-    fn merge_objects(&mut self, scratch: &Path, out: &mut Vec<PathBuf>) {
+    fn merge_objects(
+        &mut self,
+        scratch: &Path,
+        built: &mut BTreeSet<String>,
+        out: &mut Vec<PathBuf>,
+    ) {
         let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         collect_objects(
             &scratch.join("out/Intermediates.noindex"),
@@ -2296,7 +2303,7 @@ impl<'a> Context<'a> {
             &mut targets,
         );
         for (target, objects) in targets {
-            if self.built_targets.insert(target) {
+            if built.insert(target) {
                 out.extend(objects);
             }
         }
