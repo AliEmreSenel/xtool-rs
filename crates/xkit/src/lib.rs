@@ -21,6 +21,7 @@
 //! - [`mobdev`]: usbmuxd / lockdownd / device services (install, launch, DDI)
 
 pub mod actool;
+pub mod air;
 pub mod car;
 pub mod ds;
 pub mod error;
