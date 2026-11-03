@@ -1955,13 +1955,12 @@ impl<'a> Context<'a> {
                         self.build_target(&sub_target, configuration)?;
                         Ok(())
                     }
-                    None => {
-                        self.warn(format!(
-                            "{} has no target {target}",
-                            project.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                        Ok(())
-                    }
+                    // A nested project's target the build cannot find is
+                    // a dependency that builds nothing: the build stops.
+                    None => Err(Error::msg(format!(
+                        "{} has no target {target}",
+                        project.file_name().unwrap_or_default().to_string_lossy()
+                    ))),
                 }
             }
         }
@@ -2108,12 +2107,12 @@ impl<'a> Context<'a> {
                     break;
                 }
             }
+            // A package product that resolves to no package is a link
+            // the build cannot perform: the dependency's code enters the
+            // app in no shape, so the build stops naming it.
             let (package, real) = match owner {
                 Some(pair) => pair,
-                None => {
-                    self.warn(format!("product {name} names no package"));
-                    continue;
-                }
+                None => return Err(Error::msg(format!("product {name} names no package"))),
             };
             graph
                 .entry(package.clone())
@@ -2272,8 +2271,13 @@ impl<'a> Context<'a> {
                         find_xcframeworks(&done.scratch.join("artifacts"), name, &mut catalogs);
                         !catalogs.is_empty()
                     });
+                    // A declared product no package build produced
+                    // leaves the app's link missing a dependency's code:
+                    // the build stops naming the product.
                     if !artifact {
-                        self.warn(format!("the package build has no product named {name}"));
+                        return Err(Error::msg(format!(
+                            "the package build has no product named {name}"
+                        )));
                     }
                 }
             }
@@ -2386,7 +2390,9 @@ impl<'a> Context<'a> {
                         }
                         flags.framework_dirs.push(slice);
                     }
-                    Err(e) => self.warn(format!("{catalog:?}: {e}")),
+                    // A catalog that fails to scan is a dependency's
+                    // code the link cannot read: the build stops.
+                    Err(e) => return Err(Error::msg(format!("{catalog:?}: {e}"))),
                 }
             }
             // A declared product's objects are already collected above, with
@@ -3148,13 +3154,22 @@ impl<'a> Context<'a> {
                     let extra = script_phase_env(settings, &derived, &input_files, &output_files);
                     self.run_script(&name, &script, settings, &layout, work, &extra)?;
                 }
-                // A framework publishes its public headers and module map; an
-                // app build installs none, and a phase kind that is not
-                // modelled has nothing to run.
+                // A framework publishes its public headers and module map.
                 Phase::Headers { .. } if package == PackageType::Framework => {
                     self.framework_headers(target, settings, &dir)?;
                 }
-                Phase::Headers { .. } | Phase::Other { .. } => {}
+                // An app build installs no headers outside a framework.
+                Phase::Headers { .. } => {}
+                // A phase kind this build does not model runs no code: a
+                // build that quietly drops one ships a product whose
+                // phase never ran, so the kind is named and the build
+                // stops.
+                Phase::Other { isa } => {
+                    return Err(Error::msg(format!(
+                        "{} carries a {isa} phase this build does not model",
+                        target.name()
+                    )));
+                }
             }
         }
 
@@ -3322,9 +3337,11 @@ impl<'a> Context<'a> {
 
     /// Run the external tool a legacy target names, in the directory it names.
     fn run_tool(&mut self, target: &Target, settings: &Settings, work: &Path) -> Result<Product> {
+        // A legacy target whose build tool resolves to nothing builds no
+        // product: its consumers link nothing and consume no output, so
+        // the build stops naming the target.
         let Some(tool) = target.build_tool(settings) else {
-            self.warn(format!("{} names no build tool", target.name()));
-            return Ok(Product::Nothing);
+            return Err(Error::msg(format!("{} names no build tool", target.name())));
         };
         if !tool.program.is_file() {
             return Err(Error::msg(format!(
@@ -3887,10 +3904,16 @@ fi
                 // A product reference is a build's output, not an input.
                 FileType::Product => {}
                 _ => {
-                    // Xcode warns about a missing resource and builds on.
+                    // A missing resource is a missing build input: Xcode
+                    // fails the build ("Build input file cannot be
+                    // found"), and an app that ships without the file
+                    // crashes reading it at runtime. The build stops,
+                    // naming the file.
                     if !resource.path.exists() {
-                        self.warn(format!("resource not found: {}", resource.path.display()));
-                        continue;
+                        return Err(Error::msg(format!(
+                            "resource not found: {}",
+                            resource.path.display()
+                        )));
                     }
                     // A variant group's file lands in the bundle's locale
                     // directory, under the resource's name.
@@ -3926,10 +3949,13 @@ fi
         dir: &Path,
         work: &Path,
     ) -> Result<()> {
-        // Xcode warns about a missing resource and builds on.
+        // An interface the build cannot find is a missing build input:
+        // the bundle ships no nib for it, so the build stops.
         if !resource.path.exists() {
-            self.warn(format!("resource not found: {}", resource.path.display()));
-            return Ok(());
+            return Err(Error::msg(format!(
+                "resource not found: {}",
+                resource.path.display()
+            )));
         }
         let dir = match &resource.locale {
             Some(locale) => {
@@ -4010,17 +4036,14 @@ fi
         work: &Path,
         settings: &Settings,
     ) -> Result<()> {
-        // Xcode warns about a missing resource and builds on.
-        let mut kept: Vec<&PathBuf> = Vec::new();
+        // A catalog the build cannot find is a missing build input.
         for input in inputs {
-            if input.is_dir() {
-                kept.push(input);
-            } else {
-                self.warn(format!("resource not found: {}", input.display()));
+            if !input.is_dir() {
+                return Err(Error::msg(format!(
+                    "resource not found: {}",
+                    input.display()
+                )));
             }
-        }
-        if kept.is_empty() {
-            return Ok(());
         }
         let platform = settings
             .get("SDKROOT")
@@ -4047,7 +4070,7 @@ fi
             "--output-partial-info-plist".to_owned(),
             partial.display().to_string(),
         ]);
-        args.extend(kept.iter().map(|p| p.display().to_string()));
+        args.extend(inputs.iter().map(|p| p.display().to_string()));
         self.spawn_tool("actool", &args)?;
         // The partial plist carries the icon keys when a catalog carries
         // the icon the build names.
@@ -4075,11 +4098,17 @@ fi
             {
                 self.build_target_in(&owner.0, &owner.1, Some(settings.configuration()))?;
             }
-            // A product of a target this build does not build — the watchOS
-            // app of an SDK that is not installed — is warned over, the way
-            // a missing resource is, and the app builds without it.
+            // A product of a target this build does not build — the
+            // watchOS app of an SDK that is not installed, built for
+            // xros alone — is skipped naming the file: this build
+            // produces iphoneos code, and the file's producer names no
+            // product it builds. Every copy whose producer this build
+            // builds is built above, and its file exists.
             if !file.exists() {
-                self.warn(format!("copied file not found: {}", file.display()));
+                self.warn(format!(
+                    "copied file not found: {}: its producer builds no product this build produces",
+                    file.display()
+                ));
                 continue;
             }
             // The products-directory spec joins `dstPath` against the build
