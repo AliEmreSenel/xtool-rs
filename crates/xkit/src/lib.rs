@@ -12,6 +12,8 @@
 //! - [`metal`]: the Metal archive metallib links, from measured bytes, and the
 //!   Metal tool frontends
 //! - [`nib`]: the NIBArchive container ibtool compiles an interface into
+//! - [`ibtool`]: the interface compiler: a xib to a `.nib`, a storyboard to a
+//!   `.storyboardc`
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`openstep`]: the plain-text plist format pbxproj files are written in
 //! - [`pbxproj`]: reading a real `.xcodeproj` — targets, phases, files, settings
@@ -30,6 +32,7 @@ pub mod ds;
 pub mod error;
 pub mod genstrings;
 pub mod gs;
+pub mod ibtool;
 pub mod intents;
 pub mod lsp;
 pub mod macho;
