@@ -280,9 +280,20 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
         json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]
             .as_array()
             .unwrap()
-            .contains(&serde_json::json!("xtool-package")),
-        "the swift-build backend plan needs the package name too: a package
-         dependency's package-access sources fail to compile"
+            .windows(4)
+            .any(|window| {
+                window
+                    == [
+                        serde_json::json!("-Xfrontend"),
+                        serde_json::json!("-package-name"),
+                        serde_json::json!("-Xfrontend"),
+                        serde_json::json!("xtool-package"),
+                    ]
+            }),
+        "swift-build's swiftC tasks run swift-frontend, which reads the
+         package name as its own flag: a name spelled for a driver is
+         dropped on the way to the compile, and a package's `package`-access
+         sources fail"
     );
     assert!(
         !json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]

@@ -597,11 +597,6 @@ const TOOLSET_JSON: &str = r#"{
     }
 }"#;
 
-/// The same toolset for the swift-build system, which resolves `-use-ld`
-/// itself (and gets it wrong before Swift 6.4). The plan carries the package
-/// name the sibling toolset carries: a package dependency's `package`-access
-/// sources - swift-collections, behind swift-nio-ssl - fail to compile
-/// without it.
 /// Apple's SDK headers use the Apple-clang built-in keywords `__int8_t` …
 /// `__uint64_t` — plain identifiers for the open-source clang, which then fails
 /// to compile those headers. The shim carries these typedefs, and the builder
@@ -633,6 +628,13 @@ typedef unsigned long long __uint64_t;
 #endif
 "#;
 
+/// The same toolset for the swift-build system, which resolves `-use-ld`
+/// itself (and gets it wrong before Swift 6.4). The plan carries the package
+/// name as a swift-frontend flag: swift-build's swiftC tasks run
+/// swift-frontend directly, and the extras reach it only as `-Xfrontend`
+/// payloads - a name spelled for a driver is dropped on the way, and
+/// swift-collections, behind swift-nio-ssl, fails with "requires a package
+/// name".
 const TOOLSET_SWB_JSON: &str = r#"{
     "schemaVersion": "1.0",
     "rootPath": "toolset/bin",
@@ -647,7 +649,7 @@ const TOOLSET_SWB_JSON: &str = r#"{
         "path": "swiftc",
         "extraCLIOptions": [
             "-Xfrontend", "-enable-cross-import-overlays",
-            "-package-name", "xtool-package",
+            "-Xfrontend", "-package-name", "-Xfrontend", "xtool-package",
             {XLINKER_LIBS}
         ]
     }
