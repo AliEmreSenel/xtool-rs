@@ -11,6 +11,7 @@
 //! - [`airc`]: the MSL subset compiler that turns `.metal` sources into AIR modules
 //! - [`metal`]: the Metal archive metallib links, from measured bytes, and the
 //!   Metal tool frontends
+//! - [`nib`]: the NIBArchive container ibtool compiles an interface into
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
 //! - [`openstep`]: the plain-text plist format pbxproj files are written in
 //! - [`pbxproj`]: reading a real `.xcodeproj` — targets, phases, files, settings
@@ -36,6 +37,7 @@ pub mod metal;
 pub mod mig;
 pub mod mobdev;
 pub mod model;
+pub mod nib;
 pub mod openstep;
 pub mod pack;
 pub mod paths;
