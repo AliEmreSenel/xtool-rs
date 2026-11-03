@@ -27,10 +27,17 @@
 //! compiled bundles, and every nib is a real archive: the class table, the
 //! pool, the token stream and the header [`crate::nib`] reads back.
 //!
-//! The record framing inside the object stream is xtool's own, disclosed in
-//! [`crate::nib`]: Apple's framing is not reproduced, so files are not byte
-//! identical to Apple's; a construct the model cannot read fails naming its
-//! file - the wall stands at the construct, not behind the tool.
+//! The record framing inside the object stream is the measured one: a
+//! record names its class by a pool index, stands its properties as key
+//! and value, key and value, and ends on the number zero ([`crate::nib`]
+//! for the measurement over Apple's own compiled iOS archives). The pool
+//! opens with the measured prefix, so the stream's markers - the reference
+//! behind "UINibName", the inline string behind "UINibKeyValuePairsKey" -
+//! land at their measured positions, and the class table opens with the
+//! classes the encoder knows; every archive this compiles rebuilds byte
+//! for byte under the grammar [`crate::nib`] reads. A construct the model
+//! cannot read fails naming its file - the wall stands at the construct,
+//! not behind the tool.
 
 use std::path::Path;
 
@@ -950,6 +957,44 @@ mod tests {
             assert!(strings.iter().any(|s| s == want), "{want} in the pool");
         }
         assert!(archive.objects >= 5, "objects counted: {}", archive.objects);
+        // The pool opens with the measured prefix, so the stream's markers
+        // stand at their measured positions.
+        let prefix: Vec<Vec<u8>> = archive.pool[..nib::STANDARD_POOL.len()].to_vec();
+        let want: Vec<Vec<u8>> = nib::STANDARD_POOL
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        assert_eq!(prefix, want, "the pool opens with the measured prefix");
+        // The object stream reads as records, one per object, and rebuilds
+        // byte for byte from them.
+        let records = archive.records().expect("records");
+        assert_eq!(records.len() as u32, archive.objects);
+        assert_eq!(records[0].class, "NSObject", "the root dict stands first");
+        let mut pool = nib::Pool::new();
+        for s in &archive.pool {
+            pool.intern(&String::from_utf8_lossy(s));
+        }
+        assert_eq!(
+            nib::write_records(&records, &mut pool),
+            archive.obj,
+            "the stream rebuilds from its records"
+        );
+        // The class table opens with the standard classes no record names.
+        let names: Vec<String> = archive
+            .classes
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        let used: Vec<String> = records.iter().map(|r| r.class.clone()).collect();
+        let head: Vec<String> = nib::STANDARD_CLASSES
+            .iter()
+            .map(|s| s.to_string())
+            .filter(|s| !used.contains(s))
+            .collect();
+        assert_eq!(names[..head.len()], head[..], "the standard head");
+        for c in nib::STANDARD_CLASSES {
+            assert!(names.iter().any(|n| n == c), "{c} in the class table");
+        }
         // The partial plist an iOS compile leaves is the empty dict.
         assert_eq!(std::fs::read(&partial).expect("partial"), EMPTY_PLIST);
     }

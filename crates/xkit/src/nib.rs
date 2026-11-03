@@ -32,17 +32,32 @@
 //! the C string "LNE" bare - "ENL" on AppKit files - with no length and no
 //! form.
 //!
-//! The object stream is a token stream: a pool index is a string, 0x0a with a
-//! little-endian u32 is a reference to an object, 0x05 0x08 with a varint
-//! length and bytes is a string stored inline, and a number too big for a
-//! pool index is a number. The rest of the record grammar - how a key and its
-//! value stand in a stream - is xtool's own: an object is its class name, its
-//! properties as key and value, and the number zero; the numbers carry a bias
-//! that keeps them clear of the pool's indices. Apple's record framing is not
-//! reproduced, and files are not byte-identical to Apple's; they are real
-//! archives of the same container, the same pool and class table, the same
-//! objects, classes, keys, connections and labels, and every one of them
-//! parses with the reader here and with the RE decoder it mirrors.
+//! The object stream is a stream of records, measured on the 24 iOS payloads
+//! Apple's ibtool compiled for the apps xtool builds: a record names its
+//! class by a pool index, stands its properties as key and value, key and
+//! value, and ends on the number zero. A value takes one of four forms. A
+//! string is a pool index. A number is a varint biased by 2^40, which keeps
+//! it clear of the pool's indices. A reference is a little-endian u32 - the
+//! object's id, whose place in the record list is its id - standing behind
+//! the pool index of "UINibName": no fixed byte, the index of that key in
+//! the file's own pool, measured at 10 on all 24 files, whose pools open
+//! with the root object's class and its eleven keys. An inline string stands
+//! behind the pool index of "UINibKeyValuePairsKey" - index 5 by the same
+//! interning - as a raw 0x08 that states UTF-8, a varint length, and the
+//! bytes. The writer interns that standard prefix first, in the measured
+//! order, so its markers land at the measured positions; the reader takes
+//! the indices from the file's pool, so a stream that interns the keys
+//! elsewhere still reads. The class table opens with the classes the encoder
+//! always knows - UIProxyObject, NSString, UIClassSwapper, NSDictionary,
+//! UIRuntimeOutletConnection, measured at the head in that order, each one
+//! skipped where a record's class takes it into the pool's order - and then
+//! names the classes the records carry, in the pool's order; stream A counts
+//! the records per class in the table's order. Every record stream of the 24
+//! rebuilds byte for byte from the records this module reads, and every
+//! archive this writer emits parses under the same grammar. The AppKit
+//! archives under the SDK carry a record encoding of their own inside the
+//! same container: the grammar here reads every iOS stream, and AppKit
+//! streams parse as tokens, not as records.
 
 use std::collections::BTreeMap;
 
@@ -59,14 +74,66 @@ pub const HEADER: usize = 50;
 pub const ENDIAN: &[u8; 4] = b"LNE\0";
 /// The marker's AppKit form, as the SDK's own archives end their tables.
 pub const ENDIAN_BE: &[u8; 4] = b"ENL\0";
-/// The token that starts a reference to an object.
-pub const REF: u64 = 0x0a;
-/// The token that starts a string stored inline.
-pub const INLINE: u64 = 0x05;
+/// The key whose pool index marks a reference: the object's id, a
+/// little-endian u32, stands behind it. Measured at pool index 10 on every
+/// iOS archive - where the root object's keys intern it - and read from a
+/// file's pool when it interns the key elsewhere.
+pub const REF_KEY: &str = "UINibName";
+/// The key whose pool index opens a string stored inline, measured at pool
+/// index 5 by the same interning.
+pub const INLINE_KEY: &str = "UINibKeyValuePairsKey";
+/// The measured pool position of [`REF_KEY`].
+pub const REF: u64 = 10;
+/// The measured pool position of [`INLINE_KEY`].
+pub const INLINE: u64 = 5;
 /// The encoding form an inline string carries: UTF-8.
 pub const UTF8: u64 = 0x08;
 /// The bias a number carries, so it is never read as a pool index.
 pub const NUMBER_BIAS: u64 = 1 << 40;
+/// The pool's measured prefix: the root object's class and its eleven keys,
+/// in the order every iOS archive's pool carries them. The markers are pool
+/// indices, so this prefix is what puts them at 10 and 5; `build` interns it
+/// before any record.
+pub const STANDARD_POOL: [&str; 12] = [
+    "NSObject",
+    "UINibTopLevelObjectsKey",
+    "UINibVisibleWindowsKey",
+    "UINibConnectionsKey",
+    "UINibObjectsKey",
+    "UINibKeyValuePairsKey",
+    "UINibAccessibilityConfigurationsKey",
+    "UINibTraitStorageListsKey",
+    "UINibEncoderEmptyKey",
+    "UIExternalObjectsTableForViewLoading",
+    "UINibName",
+    "IBUINibLNEVersionKey",
+];
+/// The classes the encoder always knows, in the measured order: the class
+/// table opens with those no record names, and the records' classes follow
+/// in the pool's order. Measured at the head of every iOS table, each one
+/// skipped where a record's class carries it into the pool's order.
+pub const STANDARD_CLASSES: [&str; 5] = [
+    "UIProxyObject",
+    "NSString",
+    "UIClassSwapper",
+    "NSDictionary",
+    "UIRuntimeOutletConnection",
+];
+
+/// The stream's markers: the pool's positions of the keys that state a
+/// reference and an inline string - 10 and 5 on iOS archives, read from the
+/// file's pool when it interns the keys elsewhere, and the measured
+/// positions when its pool names them not at all, as AppKit's does not.
+fn markers(pool: &[Vec<u8>]) -> (u64, u64) {
+    (
+        pool.iter()
+            .position(|s| s == REF_KEY.as_bytes())
+            .map_or(REF, |i| i as u64),
+        pool.iter()
+            .position(|s| s == INLINE_KEY.as_bytes())
+            .map_or(INLINE, |i| i as u64),
+    )
+}
 
 /// One token of the object stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,14 +149,14 @@ pub enum Token {
 }
 
 /// One archived object: its class, and its properties as key and value.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
     pub class: String,
     pub properties: Vec<(String, Value)>,
 }
 
 /// One property's value.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     String(String),
     Inline(String),
@@ -275,7 +342,7 @@ impl Archive {
         // buffer runs past the region's end - the stream's last token reads
         // into the class table's first bytes - and the bytes are kept, the
         // tokens read from them on demand.
-        let tokens = read_tokens(&data[obj.start..], obj.len(), pool_list.len())?;
+        let tokens = read_tokens(&data[obj.start..], obj.len(), &pool_list)?;
         let _ = tokens;
         Ok(Archive {
             objects,
@@ -292,7 +359,14 @@ impl Archive {
     /// from a number. The stream's last token's varint reads into the bytes
     /// behind it, so the tokens parse from the tail, bounded by the stream.
     pub fn tokens(&self) -> Result<Vec<Token>> {
-        read_tokens(&self.tail, self.obj.len(), self.pool.len())
+        read_tokens(&self.tail, self.obj.len(), &self.pool)
+    }
+
+    /// The object stream's records, read with the file's own pool: each
+    /// record names its class, stands its properties key by key, and ends
+    /// on the number zero.
+    pub fn records(&self) -> Result<Vec<Object>> {
+        read_records(&self.tail, self.obj.len(), &self.pool)
     }
 }
 
@@ -302,17 +376,19 @@ impl Archive {
 /// read past it - measured on Apple's files, the stream's last token's
 /// bytes land in the class table - so the buffer runs to the end of the
 /// file and only the token loop respects `hi`.
-pub fn read_tokens(buf: &[u8], hi: usize, pool_len: usize) -> Result<Vec<Token>> {
+pub fn read_tokens(buf: &[u8], hi: usize, pool: &[Vec<u8>]) -> Result<Vec<Token>> {
+    let (ref_at, inline_at) = markers(pool);
+    let pool_len = pool.len();
     let mut out = Vec::new();
     let mut at = 0;
     while at < hi {
         let v = read_varint(buf, &mut at)?;
-        if v == REF && at + 4 <= hi {
+        if v == ref_at && at + 4 <= hi {
             out.push(Token::Reference(u32::from_le_bytes(
                 buf[at..at + 4].try_into().unwrap(),
             )));
             at += 4;
-        } else if v == INLINE && buf.get(at) == Some(&(UTF8 as u8)) {
+        } else if v == inline_at && buf.get(at) == Some(&(UTF8 as u8)) {
             at += 1;
             let len = read_varint(buf, &mut at)? as usize;
             if at + len > buf.len() {
@@ -333,18 +409,20 @@ pub fn read_tokens(buf: &[u8], hi: usize, pool_len: usize) -> Result<Vec<Token>>
     Ok(out)
 }
 
-/// Write tokens into an object stream's bytes.
-pub fn write_tokens(tokens: &[Token]) -> Vec<u8> {
+/// Write tokens into an object stream's bytes, with the pool that gives the
+/// markers their indices.
+pub fn write_tokens(tokens: &[Token], pool: &[Vec<u8>]) -> Vec<u8> {
+    let (ref_at, inline_at) = markers(pool);
     let mut out = Vec::new();
     for t in tokens {
         match t {
             Token::String(i) => out.extend_from_slice(&varint(*i as u64)),
             Token::Reference(oid) => {
-                out.extend_from_slice(&varint(REF));
+                out.extend_from_slice(&varint(ref_at));
                 out.extend_from_slice(&oid.to_le_bytes());
             }
             Token::Inline(s) => {
-                out.extend_from_slice(&varint(INLINE));
+                out.extend_from_slice(&varint(inline_at));
                 // The form byte stands bare: measured, 0x05 opens the
                 // token and one raw 0x08 states UTF-8 - varint(8) would
                 // write 0x88, which no Apple stream carries inside.
@@ -354,6 +432,79 @@ pub fn write_tokens(tokens: &[Token]) -> Vec<u8> {
             }
             Token::Number(v) => out.extend_from_slice(&varint(v + NUMBER_BIAS)),
         }
+    }
+    out
+}
+
+/// The object stream's records, in order, under the measured grammar: a
+/// record names its class by a pool index, stands its properties as key and
+/// value, key and value, and ends on the number zero. A key is a pool index;
+/// a value is one of the four measured forms. A stream whose key is not a
+/// pool index - an AppKit stream's - fails naming the key, which is how the
+/// two grammars are told apart.
+pub fn read_records(buf: &[u8], hi: usize, pool: &[Vec<u8>]) -> Result<Vec<Object>> {
+    let (ref_at, inline_at) = markers(pool);
+    let name = |i: u64, what: &str| -> Result<String> {
+        if i >= pool.len() as u64 {
+            return Err(Error::msg(format!("a {what} {i} that is not a pool index")));
+        }
+        String::from_utf8(pool[i as usize].clone())
+            .map_err(|_| Error::msg(format!("a {what} that is not UTF-8")))
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < hi {
+        let class = name(read_varint(buf, &mut at)?, "class")?;
+        let mut properties = Vec::new();
+        loop {
+            let key = read_varint(buf, &mut at)?;
+            if key == NUMBER_BIAS {
+                // The number zero: the record's end.
+                break;
+            }
+            let key = name(key, "key")?;
+            let v = read_varint(buf, &mut at)?;
+            let value = if v == ref_at {
+                if at + 4 > buf.len() {
+                    return Err(Error::msg("a reference with no id behind it"));
+                }
+                let oid = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+                at += 4;
+                Value::Reference(oid)
+            } else if v == inline_at {
+                if buf.get(at) != Some(&(UTF8 as u8)) {
+                    return Err(Error::msg("an inline string with no UTF-8 form"));
+                }
+                at += 1;
+                let len = read_varint(buf, &mut at)? as usize;
+                if at + len > buf.len() {
+                    return Err(Error::msg("an inline string runs off the end"));
+                }
+                let s = String::from_utf8(buf[at..at + len].to_vec())
+                    .map_err(|_| Error::msg("an inline string that is not UTF-8"))?;
+                at += len;
+                Value::Inline(s)
+            } else if v >= NUMBER_BIAS {
+                Value::Number(v - NUMBER_BIAS)
+            } else {
+                Value::String(name(v, "string")?)
+            };
+            properties.push((key, value));
+        }
+        out.push(Object { class, properties });
+    }
+    Ok(out)
+}
+
+/// Write records as an object stream: the very tokens [`read_records`]
+/// reads, through the pool that interns them. `build` writes through this,
+/// and every Apple iOS stream measured on this host rebuilds byte for byte
+/// from the records read by it.
+pub fn write_records(records: &[Object], pool: &mut Pool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in records {
+        let tokens = r.tokens(pool);
+        out.extend_from_slice(&write_tokens(&tokens, pool.strings()));
     }
     out
 }
@@ -407,36 +558,32 @@ impl Pool {
     }
 }
 
-/// Build one archive from objects: the class table names every class the
-/// objects carry, and stream A counts the records that name each class.
+/// Build one archive from objects: the pool opens with the measured prefix,
+/// so the stream's markers land at their measured positions; the class
+/// table opens with the standard classes no record names, names the
+/// records' classes in the pool's order, and stream A counts the records
+/// per class.
 pub fn build(objects: &[Object]) -> Archive {
     let mut pool = Pool::new();
+    for s in STANDARD_POOL {
+        pool.intern(s);
+    }
     let mut obj = Vec::new();
     for o in objects {
-        obj.extend_from_slice(&write_tokens(&o.tokens(&mut pool)));
+        obj.extend_from_slice(&write_tokens(&o.tokens(&mut pool), pool.strings()));
     }
-    let mut classes: Vec<Vec<u8>> = pool
+    let used: Vec<Vec<u8>> = pool
         .strings()
         .iter()
         .filter(|s| objects.iter().any(|o| o.class.as_bytes() == **s))
         .cloned()
         .collect();
-    // The runtime classes Apple's table opens with, in the order measured.
-    let runtime: Vec<Vec<u8>> = [
-        "NSObject",
-        "NSArray",
-        "UIProxyObject",
-        "NSString",
-        "UIClassSwapper",
-        "NSDictionary",
-        "UIRuntimeOutletConnection",
-    ]
-    .iter()
-    .map(|s| s.as_bytes().to_vec())
-    .filter(|s| !classes.contains(s))
-    .chain(classes.iter().cloned())
-    .collect();
-    classes = runtime;
+    let classes: Vec<Vec<u8>> = STANDARD_CLASSES
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .filter(|s| !used.contains(s))
+        .chain(used.iter().cloned())
+        .collect();
     let a: Vec<u64> = classes
         .iter()
         .map(|c| {
@@ -557,5 +704,146 @@ mod tests {
     fn a_file_that_is_not_an_archive_is_named() {
         let error = Archive::read(b"not an archive at all, not even close").unwrap_err();
         assert!(error.to_string().contains("NIBArchive"), "{error}");
+    }
+
+    #[test]
+    fn the_standard_prefix_lands_the_markers_at_their_measured_positions() {
+        let archive = build(&sample());
+        let pool = &archive.pool;
+        assert_eq!(pool[0], b"NSObject");
+        assert_eq!(pool[5], INLINE_KEY.as_bytes());
+        assert_eq!(pool[10], REF_KEY.as_bytes());
+        assert_eq!(pool[11], b"IBUINibLNEVersionKey");
+        // A reference is the key's index and the id little-endian; an
+        // inline string is the key's index, a raw 0x08, the length, bytes.
+        assert!(
+            archive.obj.windows(5).any(|w| w == [0x8a, 1, 0, 0, 0]),
+            "a reference stands behind varint(10)"
+        );
+        let hello = [&varint(5)[..], &[0x08], &varint(5)[..], b"Hello"].concat();
+        assert!(
+            archive.obj.windows(hello.len()).any(|w| w == hello),
+            "an inline string opens with varint(5) and a raw form byte"
+        );
+    }
+
+    #[test]
+    fn the_class_table_opens_with_the_classes_the_encoder_knows() {
+        let archive = build(&sample());
+        let names: Vec<String> = archive
+            .classes
+            .iter()
+            .map(|c| String::from_utf8(c.clone()).expect("a class name"))
+            .collect();
+        // The standard classes no record names, then the records' classes
+        // in the pool's order - NSDictionary is a record's class, so it
+        // joins the records' order, not the head.
+        assert_eq!(
+            names,
+            [
+                "UIProxyObject",
+                "NSString",
+                "UIClassSwapper",
+                "UIRuntimeOutletConnection",
+                "NSDictionary",
+                "UIView",
+                "UILabel"
+            ]
+        );
+        assert_eq!(archive.a, vec![0, 0, 0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn records_round_trip_through_the_stream() {
+        let archive = build(&sample());
+        let records = archive.records().expect("records");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1].class, "UIView");
+        assert!(
+            matches!(&records[0].properties[0].1, Value::Inline(s) if s == "Launch Screen"),
+            "the dict's name is an inline string"
+        );
+        assert!(matches!(records[0].properties[1].1, Value::Number(100000)));
+        assert!(matches!(records[0].properties[2].1, Value::Reference(1)));
+        assert!(matches!(&records[2].properties[0].1, Value::Inline(s) if s == "Hello"));
+        let mut pool = Pool::new();
+        for s in &archive.pool {
+            pool.intern(&String::from_utf8_lossy(s));
+        }
+        let stream = write_records(&records, &mut pool);
+        assert_eq!(stream, archive.obj, "the stream rebuilds from its records");
+        assert_eq!(
+            read_records(&stream, stream.len(), pool.strings()).expect("re-read"),
+            records
+        );
+    }
+
+    /// Apple's own iOS archives: the payloads of apps built by Apple's
+    /// toolchain, named by `XTOOL_GT_NIBS` as a directory to walk.
+    fn ground_truth_nibs() -> Vec<std::path::PathBuf> {
+        let Ok(root) = std::env::var("XTOOL_GT_NIBS") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(root)];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "nib") {
+                    out.push(path);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn an_apple_ios_stream_rebuilds_byte_for_byte_from_its_records() {
+        let paths = ground_truth_nibs();
+        if paths.len() < 20 {
+            return; // no ground truth on this host
+        }
+        for path in &paths {
+            let data = std::fs::read(path).expect("payload");
+            let archive = Archive::read(&data).expect("Apple's payload reads");
+            let records = archive
+                .records()
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(
+                records.len() as u32,
+                archive.objects,
+                "one record per object: {}",
+                path.display()
+            );
+            let mut pool = Pool::new();
+            for s in &archive.pool {
+                pool.intern(&String::from_utf8_lossy(s));
+            }
+            assert_eq!(
+                write_records(&records, &mut pool),
+                archive.obj,
+                "the stream rebuilds from its records: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn an_appkit_stream_is_not_the_ios_record_grammar() {
+        let Some(bytes) = apple_archive() else {
+            return; // no SDK on this host
+        };
+        let archive = Archive::read(&bytes).expect("Apple's archive reads");
+        assert!(!archive.tokens().expect("tokens parse").is_empty());
+        let error = archive
+            .records()
+            .expect_err("AppKit's stream is not the iOS record grammar");
+        assert!(error.to_string().contains("pool index"), "{error}");
     }
 }
