@@ -24,6 +24,10 @@
 //! name-to-identifier hash is unmeasured, its ids read by CoreUI from the
 //! CAR's own FACETKEYS, so this compiler interns ids self-consistently
 //! (sorted names, 1-based).
+//!
+//! A build's catalogs merge into one store: the first catalog's asset
+//! wins a name a later catalog carries too, the priority order Apple's
+//! actool reads its `--compile` inputs in.
 
 use std::path::{Path, PathBuf};
 
@@ -485,19 +489,26 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let platform = value(args, "--platform").unwrap_or("iphoneos");
     let min_os = value(args, "--minimum-deployment-target").unwrap_or("17.0");
-    let mut compiled = Compiled {
-        car: Vec::new(),
-        names: Vec::new(),
-    };
+    // A build's catalogs merge into one store: the first catalog's asset
+    // wins a name a later catalog carries too, the priority order Apple's
+    // actool reads its --compile inputs in. Compiling each catalog to its
+    // own store and keeping the last would leave the earlier assets' code
+    // reading names the store lost.
+    let mut assets: Vec<Asset> = Vec::new();
     for input in &inputs {
-        let one = compile_catalog(input, platform, min_os)?;
-        compiled.names.extend(one.names);
-        compiled.car = one.car;
+        for asset in walk(input)? {
+            if !assets.iter().any(|a| a.name == asset.name) {
+                assets.push(asset);
+            }
+        }
     }
-    std::fs::write(out, &compiled.car)
-        .map_err(|e| Error::msg(format!("cannot write {out}: {e}")))?;
+    let mut names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    let car = build_store(&assets, platform, min_os)?;
+    std::fs::write(out, &car).map_err(|e| Error::msg(format!("cannot write {out}: {e}")))?;
     if let Some(path) = value(args, "--output-partial-info-plist") {
-        write_partial_plist(Path::new(path), args, &compiled.names)?;
+        write_partial_plist(Path::new(path), args, &names)?;
     }
     Ok(())
 }
@@ -561,6 +572,66 @@ mod tests {
         )
         .expect("json");
         std::fs::write(set.join("AppIcon.png"), b"\x89PNG fake").expect("png");
+    }
+
+    #[test]
+    fn every_catalog_of_a_build_compiles_into_one_store() {
+        let dir = temp("merge");
+        let one = dir.join("A.xcassets");
+        let two = dir.join("B.xcassets");
+        for (catalog, sets) in [(&one, ["Shared", "First"]), (&two, ["Shared", "Second"])] {
+            std::fs::create_dir_all(catalog).expect("catalog");
+            std::fs::write(
+                catalog.join("Contents.json"),
+                r#"{"info":{"author":"xcode","version":1}}"#,
+            )
+            .expect("json");
+            for set in sets {
+                let set = catalog.join(format!("{set}.imageset"));
+                std::fs::create_dir_all(&set).expect("set");
+                std::fs::write(
+                    set.join("Contents.json"),
+                    r#"{"images":[{"filename":"p.png","idiom":"universal","scale":"1x"}],"info":{"author":"xcode","version":1}}"#,
+                )
+                .expect("json");
+                // The payload's first byte marks the catalog the asset
+                // was read from: the merge keeps the first catalog's.
+                let marker = if catalog == &one { b'A' } else { b'B' };
+                std::fs::write(set.join("p.png"), [marker, b'P', b'N', b'G']).expect("png");
+            }
+        }
+        let out = dir.join("Assets.car");
+        run(&[
+            "--compile".to_owned(),
+            out.display().to_string(),
+            one.display().to_string(),
+            two.display().to_string(),
+        ])
+        .expect("both catalogs compile into one store");
+        let bytes = std::fs::read(&out).expect("the store");
+        let bom = Bom::parse(&bytes).expect("the store reads");
+        // Every asset of both catalogs is in the store: no catalog's
+        // store overwrote the last.
+        let facets: Vec<Vec<u8>> = bom
+            .records("FACETKEYS", true)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k.to_vec())
+            .collect();
+        for name in ["First", "Second", "Shared"] {
+            let mut key = name.as_bytes().to_vec();
+            key.push(0);
+            assert!(facets.contains(&key), "{name} names no facet: {facets:?}");
+        }
+        // The first catalog's asset wins the shared name: "Shared" is
+        // identifier 3 of the sorted names, and its rendition carries
+        // catalog A's payload behind the CSIX header.
+        let renditions = bom.records("RENDITIONS", true).unwrap();
+        let shared = renditions
+            .iter()
+            .find(|(key, _)| u16::from_le_bytes([key[6], key[7]]) == 3)
+            .expect("the shared name's rendition");
+        assert!(shared.1.ends_with(b"APNG"), "the first catalog wins");
     }
 
     #[test]
