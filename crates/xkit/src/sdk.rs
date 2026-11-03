@@ -23,7 +23,7 @@ use crate::{Error, Result};
 
 /// Bumped whenever the builder's layout changes, so an installed SDK knows it
 /// has to be rebuilt.
-pub const SDK_EPOCH: u32 = 17;
+pub const SDK_EPOCH: u32 = 18;
 /// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
 pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
 /// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
@@ -556,11 +556,24 @@ fn link_options(xlinker: bool) -> String {
         .replace("-Xlinker, ", "\"-Xlinker\", ")
 }
 
+/// The package name every module of a package build carries. `package`-scoped
+/// code — swift-protobuf's `FieldTag`, swift-collections' internals — compiles
+/// only when the compiler knows the package the module belongs to. The name
+/// rides the `swift build` command line as `-Xswiftc` flags (xcodebuild's
+/// package build): swift-build's job builder drops a toolset's
+/// `-Xfrontend -package-name` payload before the compile, measured on the
+/// swift-build backend, so the toolset is not the channel. Every package
+/// carries one name: a SwiftPM build sees only the package it builds, so the
+/// name answers package scope inside a package and never across a boundary
+/// that real code respects.
+pub const SWIFT_PACKAGE_NAME: &str = "xtool-package";
+
 /// The toolset for the SwiftPM build, with the Swift libraries expanded.
 fn toolset_json() -> String {
     TOOLSET_JSON
         .replace("{LINK_LIBS}", &link_options(false))
         .replace("{XLINKER_LIBS}", &link_options(true))
+        .replace("{PACKAGE_NAME}", SWIFT_PACKAGE_NAME)
 }
 
 /// The toolset for the swift-build backend.
@@ -590,7 +603,7 @@ const TOOLSET_JSON: &str = r#"{
         "path": "swiftc",
         "extraCLIOptions": [
             "-Xfrontend", "-enable-cross-import-overlays",
-            "-package-name", "xtool-package",
+            "-package-name", "{PACKAGE_NAME}",
             "-use-ld=lld",
             {XLINKER_LIBS}
         ]
@@ -629,12 +642,13 @@ typedef unsigned long long __uint64_t;
 "#;
 
 /// The same toolset for the swift-build system, which resolves `-use-ld`
-/// itself (and gets it wrong before Swift 6.4). The plan carries the package
-/// name as a swift-frontend flag: swift-build's swiftC tasks run
-/// swift-frontend directly, and the extras reach it only as `-Xfrontend`
-/// payloads - a name spelled for a driver is dropped on the way, and
-/// swift-collections, behind swift-nio-ssl, fails with "requires a package
-/// name".
+/// itself (and gets it wrong before Swift 6.4). It carries no package name.
+/// The extras reach the swift-frontend command as `-Xfrontend` payloads
+/// (measured: `-enable-cross-import-overlays` arrives), and swift-build's
+/// job builder drops a payload naming a value-taking flag -
+/// `-Xfrontend -package-name -Xfrontend xtool-package` was measured absent
+/// from the compile's command. The name rides the `swift build` command
+/// line as `-Xswiftc` flags instead; see [`SWIFT_PACKAGE_NAME`].
 const TOOLSET_SWB_JSON: &str = r#"{
     "schemaVersion": "1.0",
     "rootPath": "toolset/bin",
@@ -649,7 +663,6 @@ const TOOLSET_SWB_JSON: &str = r#"{
         "path": "swiftc",
         "extraCLIOptions": [
             "-Xfrontend", "-enable-cross-import-overlays",
-            "-Xfrontend", "-package-name", "-Xfrontend", "xtool-package",
             {XLINKER_LIBS}
         ]
     }

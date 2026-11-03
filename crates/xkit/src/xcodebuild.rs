@@ -675,6 +675,25 @@ fn swift_target_stem(triple: &str) -> String {
         .to_owned()
 }
 
+/// The arguments that name the package on a `swift build`: SwiftPM hands
+/// `-Xswiftc` flags to every target's compiler, and swift-build's swiftC
+/// tasks run them on the frontend, where a package's `package`-scoped
+/// sources - swift-protobuf's `FieldTag`, swift-collections' internals -
+/// compile. The name cannot ride the swift-build toolset: its job builder
+/// drops the `-Xfrontend -package-name` payload before the command (measured
+/// on the swift-build backend), so a package's build reaches the compiler
+/// unnamed and its `package`-scoped code fails.
+fn swift_package_args() -> Vec<String> {
+    [
+        "-Xswiftc",
+        "-package-name",
+        "-Xswiftc",
+        crate::sdk::SWIFT_PACKAGE_NAME,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 /// `SWIFT_VERSION` names a language version; swiftc wants the major form:
 /// "5.0" and "6.0" both name Swift 5 and 6, "4.2" stays 4.2. Xcode folds
 /// every 5.x and 6.x mode onto its major version the same way, so a pod
@@ -2669,7 +2688,7 @@ impl<'a> Context<'a> {
                 &root,
                 toolchain::IOS_TRIPLE,
                 configuration,
-                &[],
+                &swift_package_args(),
             ));
             cmd.arg("--scratch-path")
                 .arg(&scratch)
@@ -5865,6 +5884,22 @@ mod tests {
         assert_eq!(
             swift_target_stem("x86_64-apple-ios17.5"),
             "x86_64-apple-ios"
+        );
+    }
+
+    #[test]
+    fn a_package_build_names_its_package_on_the_command_line() {
+        // swift-build's job builder drops a toolset's -Xfrontend -package-name
+        // payload before the compile (measured on the swift-build backend),
+        // so the name rides the swift build command line: without it, a
+        // package's `package`-scoped sources - swift-protobuf's FieldTag,
+        // swift-collections' internals - fail to compile.
+        let args = swift_package_args();
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["-Xswiftc", "-package-name", "-Xswiftc", "xtool-package"],
+            "the package name reaches every target's compiler as -Xswiftc
+             flags, which the swift-build backend forwards to the frontend"
         );
     }
 

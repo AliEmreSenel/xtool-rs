@@ -16,7 +16,7 @@ use xkit::sdk;
 fn the_version_string_names_the_epoch_and_pinned_releases() {
     assert_eq!(
         sdk::current_sdk_version(),
-        "epoch=17,darwinTools=1.1.0,oam=1.4.1"
+        "epoch=18,darwinTools=1.1.0,oam=1.4.1"
     );
 }
 
@@ -277,23 +277,14 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
          `package`-access sources fail to compile"
     );
     assert!(
-        json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]
+        !json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]
             .as_array()
             .unwrap()
-            .windows(4)
-            .any(|window| {
-                window
-                    == [
-                        serde_json::json!("-Xfrontend"),
-                        serde_json::json!("-package-name"),
-                        serde_json::json!("-Xfrontend"),
-                        serde_json::json!("xtool-package"),
-                    ]
-            }),
-        "swift-build's swiftC tasks run swift-frontend, which reads the
-         package name as its own flag: a name spelled for a driver is
-         dropped on the way to the compile, and a package's `package`-access
-         sources fail"
+            .contains(&serde_json::json!("-package-name")),
+        "swift-build's job builder drops a toolset's -Xfrontend -package-name
+         payload before the compile (measured on the swift-build backend), so
+         the name rides the swift build command line (xcodebuild's package
+         build): the pair here is dead weight, and its absence is the point"
     );
     assert!(
         !json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]
