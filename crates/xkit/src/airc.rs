@@ -81,10 +81,17 @@
 //! construction, texture writes, atomics, switches, do-while, templates,
 //! typedefs, namespaces, user functions, `&&`/`||`, ternaries, address-of,
 //! double arithmetic, matrix constructors and arithmetic, `vector<...>`,
-//! `#include`, threadgroup memory and double builtins stand at the wall.
+//! threadgroup memory and double builtins stand at the wall.
+//!
+//! `#include` and `#import` are textual: a quoted header is inlined from
+//! the includer's own directory and the `-I` search paths, and an angle
+//! include answers a module the compiler carries (`metal_stdlib`,
+//! `simd/simd.h` and friends, whose semantics the compiler holds
+//! natively). An include nothing answers fails naming its header, so no
+//! source compiles missing the declarations it opened.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::air::{
     binop, cast, fcmp, flags, icmp, ins, insn, linkage, Const, Function, Global, Instr, Module, Op,
@@ -107,7 +114,14 @@ const TEX_READ: u8 = 2;
 /// Compile MSL text to an AIR module. `file` names the source in every
 /// message: an unsupported construct fails naming itself and its file.
 pub fn compile(text: &str, file: &str) -> Result<Module> {
-    let toks = lex(text, file)?;
+    compile_with(text, file, &[])
+}
+
+/// Compile with the driver's include search paths: `#include` and
+/// `#import` are expanded textually before the lexer sees the source.
+pub fn compile_with(text: &str, file: &str, dirs: &[PathBuf]) -> Result<Module> {
+    let text = expand_includes(text, Path::new(file), dirs, 0)?;
+    let toks = lex(&text, file)?;
     let stem = Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -115,6 +129,94 @@ pub fn compile(text: &str, file: &str) -> Result<Module> {
     let mut cg = Cg::new(toks, file, stem);
     cg.program()?;
     cg.finish()
+}
+
+/// The modules whose semantics the compiler carries: their types,
+/// builtins and samplers are the compiler's own declarations, so the
+/// include line reads as the module's name and its text stays unread.
+const BUILT_IN_MODULES: [&str; 6] = [
+    "metal_stdlib",
+    "metal_graphics",
+    "metal_performance",
+    "metal_arena",
+    "metal_standard",
+    "simd/simd.h",
+];
+
+/// One textual pass of inclusion. A quoted header is read from the
+/// includer's own directory, then from each search path, and its text
+/// joins the source; an angle include answers only a carried module.
+/// A header nothing answers, an include with no name and a nest past
+/// 16 files all fail naming the header, never a source that compiles
+/// with the declarations it opened gone missing.
+fn expand_includes(text: &str, file: &Path, dirs: &[PathBuf], depth: usize) -> Result<String> {
+    let name = file.display();
+    if depth > 16 {
+        return Err(Error::msg(format!(
+            "{name}: an include nests past 16 files, a cycle"
+        )));
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix('#') else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let d = rest.trim_start();
+        let word: String = d.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        if word != "include" && word != "import" {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let spec = d[word.len()..].trim();
+        let (header, quoted) = match spec
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .map(|inner| (inner.trim().to_owned(), false))
+            .or_else(|| {
+                spec.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(|inner| (inner.trim().to_owned(), true))
+            }) {
+            Some(pair) => pair,
+            None => {
+                return Err(Error::msg(format!(
+                    "{name}: an include with no header name stands at the wall"
+                )))
+            }
+        };
+        if !quoted {
+            if BUILT_IN_MODULES.contains(&header.as_str()) {
+                continue;
+            }
+            return Err(Error::msg(format!(
+                "{name}: an #include of <{header}> names a module the Metal compiler does not carry"
+            )));
+        }
+        let mut found = file
+            .parent()
+            .map(|dir| dir.join(&header))
+            .filter(|p| p.is_file());
+        if found.is_none() {
+            found = dirs
+                .iter()
+                .map(|dir| dir.join(&header))
+                .find(|p| p.is_file());
+        }
+        let path = found.ok_or_else(|| {
+            Error::msg(format!(
+                "{name}: an #include of \"{header}\" that the source's directory and no -I path answers"
+            ))
+        })?;
+        let inner = std::fs::read_to_string(&path)
+            .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+        out.push_str(&expand_includes(&inner, &path, dirs, depth + 1)?);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 // ===== types =====

@@ -519,13 +519,31 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let text = std::fs::read_to_string(source)
         .map_err(|e| Error::msg(format!("cannot read {source}: {e}")))?;
-    let module = crate::airc::compile(&text, source)?;
+    let module = crate::airc::compile_with(&text, source, &include_dirs(args))?;
     let out = value(args, "-o")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(source).with_extension("air"));
     std::fs::write(&out, crate::air::write(&module))
         .map_err(|e| Error::msg(format!("cannot write {}: {e}", out.display())))?;
     Ok(())
+}
+
+/// The include search paths, as the Metal driver names them: `-I dir`
+/// and `-I<dir>`, in order.
+fn include_dirs(args: &[String]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut next = false;
+    for arg in args {
+        if next {
+            dirs.push(PathBuf::from(arg));
+            next = false;
+        } else if arg == "-I" {
+            next = true;
+        } else if let Some(rest) = arg.strip_prefix("-I") {
+            dirs.push(PathBuf::from(rest));
+        }
+    }
+    dirs
 }
 
 /// Answer `metallib`'s command line: the AIR modules named by the build,
@@ -693,6 +711,54 @@ mod tests {
             crate::air::module_names(&bytes).expect("the module reads"),
             ["fillKernel"]
         );
+    }
+
+    #[test]
+    fn a_quoted_include_joins_the_source_the_driver_would_read_it_from() {
+        let dir = work_dir();
+        std::fs::write(dir.join("S.h"), "struct S { float4 v; };\n").expect("the header writes");
+        std::fs::write(
+            dir.join("Inc.metal"),
+            "#include <metal_stdlib>\n#include \"S.h\"\n\
+             kernel void incKernel(device S *a [[buffer(0)]], device S *b [[buffer(1)]]) {\n    a[0] = b[0];\n}",
+        )
+        .expect("the source writes");
+        let air = dir.join("Inc.air");
+        run(&[
+            "-c".to_owned(),
+            dir.join("Inc.metal").display().to_string(),
+            "-o".to_owned(),
+            air.display().to_string(),
+            "-I".to_owned(),
+            dir.display().to_string(),
+        ])
+        .expect("the include is inlined and the kernel compiles");
+        let bytes = std::fs::read(&air).expect("the module is written");
+        assert_eq!(
+            crate::air::module_names(&bytes).expect("the module reads"),
+            ["incKernel"]
+        );
+    }
+
+    #[test]
+    fn an_include_nothing_answers_names_the_header() {
+        let dir = work_dir();
+        std::fs::write(
+            dir.join("Lost.metal"),
+            "#include \"Missing.h\"\nkernel void lostKernel(device float *o [[buffer(0)]]) { *o = 1.0; }",
+        )
+        .expect("the source writes");
+        let error = run(&[
+            "-c".to_owned(),
+            dir.join("Lost.metal").display().to_string(),
+            "-o".to_owned(),
+            dir.join("Lost.air").display().to_string(),
+            "-I".to_owned(),
+            dir.join("headers").display().to_string(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Missing.h"), "{error}");
     }
 
     #[test]
