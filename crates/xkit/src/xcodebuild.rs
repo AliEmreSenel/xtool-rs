@@ -675,23 +675,41 @@ fn swift_target_stem(triple: &str) -> String {
         .to_owned()
 }
 
-/// The arguments that name the package on a `swift build`: SwiftPM hands
-/// `-Xswiftc` flags to every target's compiler, and swift-build's swiftC
-/// tasks run them on the frontend, where a package's `package`-scoped
-/// sources - swift-protobuf's `FieldTag`, swift-collections' internals -
-/// compile. The name cannot ride the swift-build toolset: its job builder
-/// drops the `-Xfrontend -package-name` payload before the command (measured
-/// on the swift-build backend), so a package's build reaches the compiler
-/// unnamed and its `package`-scoped code fails.
+/// The arguments a package's build carries beyond the product it names: the
+/// name of its package, and the Swift runtime libraries its links need.
+///
+/// The name: SwiftPM hands `-Xswiftc` flags to every target's compiler, and
+/// swift-build's swiftC tasks run them on the frontend, where a package's
+/// `package`-scoped sources - swift-protobuf's `FieldTag`, swift-collections'
+/// internals - compile. The name cannot ride the swift-build toolset: its job
+/// builder drops the `-Xfrontend -package-name` payload before the command
+/// (measured on the swift-build backend), so a package's build reaches the
+/// compiler unnamed and its `package`-scoped code fails.
+///
+/// The libraries: a package's Ld task runs the driver, and a driver links no
+/// Swift runtime of its own - the toolset's `-Xlinker -l…` payload is filtered
+/// on the way to that command the same way the name was (measured: a package's
+/// dynamic product links with `-package-name`, the toolset's one
+/// `-Xfrontend -enable-cross-import-overlays` pair, and no `-lswiftCore` at
+/// all). Its Swift objects then pull the toolchain's compatibility archive,
+/// whose references to `swift_once`, `swift_errorRetain` and
+/// `_swift_stdlib_operatingSystemVersion` - all of them the runtime's - have
+/// no answer, and the link dies. `-Xlinker` is `swift build`'s own channel to
+/// every link, measured to reach it, and reaches no compile.
 fn swift_package_args() -> Vec<String> {
-    [
+    let mut args = [
         "-Xswiftc",
         "-package-name",
         "-Xswiftc",
         crate::sdk::SWIFT_PACKAGE_NAME,
     ]
     .map(str::to_owned)
-    .to_vec()
+    .to_vec();
+    for lib in crate::sdk::swift_link_libraries() {
+        args.push("-Xlinker".to_owned());
+        args.push(format!("-l{lib}"));
+    }
+    args
 }
 
 /// `SWIFT_VERSION` names a language version; swiftc wants the major form:
@@ -5888,19 +5906,32 @@ mod tests {
     }
 
     #[test]
-    fn a_package_build_names_its_package_on_the_command_line() {
+    fn a_package_build_carries_its_package_and_runtime_on_the_command_line() {
         // swift-build's job builder drops a toolset's -Xfrontend -package-name
         // payload before the compile (measured on the swift-build backend),
         // so the name rides the swift build command line: without it, a
         // package's `package`-scoped sources - swift-protobuf's FieldTag,
         // swift-collections' internals - fail to compile.
         let args = swift_package_args();
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         assert_eq!(
-            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            &args[..4],
             ["-Xswiftc", "-package-name", "-Xswiftc", "xtool-package"],
             "the package name reaches every target's compiler as -Xswiftc
              flags, which the swift-build backend forwards to the frontend"
         );
+        // The runtime reaches every link: a package's dynamic product links
+        // through the driver, which names no Swift runtime of its own, and
+        // the toolset's -Xlinker payload never arrives (measured: a package's
+        // libStoreSwift.so links with no -lswiftCore and dies on the
+        // compatibility archive's swift_once). -Xlinker names no compile.
+        for lib in crate::sdk::swift_link_libraries() {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-Xlinker" && pair[1] == format!("-l{lib}")),
+                "-Xlinker -l{lib} is missing, and the link names no {lib}"
+            );
+        }
     }
 
     #[test]
