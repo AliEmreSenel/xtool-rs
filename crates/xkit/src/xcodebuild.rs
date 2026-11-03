@@ -2199,7 +2199,14 @@ impl<'a> Context<'a> {
                         nested.is_dir().then_some(nested)
                     });
                 if archive.is_file() {
-                    flags.archives.push(archive);
+                    // The archive is the product's objects, archived. The
+                    // link reads the same code loose below - merge_objects
+                    // collects every object the build wrote, the product's
+                    // own targets included - and this ld64.lld port reads
+                    // archives eagerly: a member that defines a symbol the
+                    // loose code defines is a duplicate. The loose objects
+                    // are the product's closure; the archive answers no
+                    // reference they leave open, so it stands down.
                 } else if dylib.is_file() {
                     flags.lib_dirs.push(dir.clone());
                     flags.libs.push(name.clone());
@@ -4614,9 +4621,14 @@ impl Job<'_> {
         // The package's objects come after the target's own: they carry the
         // code its dylibs would have exported.
         cmd.args(&self.pkgs.objects);
-        // A package's static products are linked by path; its dynamic ones by
-        // name, from the directory they were built in, and the rpath below is
-        // where the bundle's `Frameworks` directory answers them at run time.
+        // A package's static products ride the link as the objects the build
+        // wrote: merge_objects above collected them, its own targets' code
+        // included, so the code is in the binary once. The archives that
+        // remain here are the binary slices' own, whose code the loose
+        // objects do not carry. The SDK's dynamic products are linked by
+        // name, from the directory they were built in, and the rpath below
+        // is where the bundle's `Frameworks` directory answers them at run
+        // time.
         cmd.args(&self.pkgs.archives);
         for dir in &self.pkgs.lib_dirs {
             cmd.arg("-L").arg(dir);
