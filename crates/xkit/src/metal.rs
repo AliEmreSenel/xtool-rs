@@ -19,11 +19,14 @@
 //! shaders) and the CoreImage one (60 entries) answer every number here.
 //!
 //! `metallib` is carried: it links AIR modules into the archive, and a
-//! parsed archive rebuilds byte for byte. `metal` is the compiler's front:
-//! Metal sources compile to AIR modules by a compiler this host does not
-//! carry, so the tool answers that it cannot, and a build that named a
-//! Metal source fails naming the tool and the file — the wall stands at
-//! the tool, not behind a special handler in the build.
+//! parsed archive rebuilds byte for byte. An entry is named for a kernel
+//! inside its module — the names [`crate::air::module_names`] reads from
+//! the module's value symbol table, one entry per kernel, the module's
+//! bytes repeated; a module that names no kernel is named by its file's
+//! stem. `metal` is carried too: [`crate::airc`] compiles a Metal subset
+//! to the AIR modules, so a build that names a `.metal` source compiles,
+//! and a construct outside the subset fails naming itself and its file —
+//! the wall stands at the construct, not behind the tool.
 //!
 //! Two facts stay OPEN and disclosed: the hash Apple records over a module
 //! (sha256 of the module's bytes stands in), and the pool's full
@@ -496,9 +499,10 @@ fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 /// Answer the Metal compiler's command line: `metal [-c] <source.metal>
-/// -o <out.air>`, with the flags Xcode passes. The compiler's frontend —
-/// Metal to an AIR module — is not carried: the tool says so, naming the
-/// source, and the build that needed one fails naming the tool.
+/// -o <out.air>`, with the flags Xcode passes. [`crate::airc`] compiles
+/// the source's Metal subset to an AIR module, written to `-o` (the
+/// source's stem with `.air` where the flag is absent). A construct
+/// outside the subset fails naming itself and its file.
 pub fn run(args: &[String]) -> Result<()> {
     if args
         .iter()
@@ -513,16 +517,22 @@ pub fn run(args: &[String]) -> Result<()> {
             "metal: usage: metal [-c] <source.metal> -o <output.air>",
         ));
     };
-    Err(Error::msg(format!(
-        "{source} is a Metal source: compiling it needs the Metal compiler, \
-         which this host does not carry"
-    )))
+    let text = std::fs::read_to_string(source)
+        .map_err(|e| Error::msg(format!("cannot read {source}: {e}")))?;
+    let module = crate::airc::compile(&text, source)?;
+    let out = value(args, "-o")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(source).with_extension("air"));
+    std::fs::write(&out, crate::air::write(&module))
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", out.display())))?;
+    Ok(())
 }
 
 /// Answer `metallib`'s command line: the AIR modules named by the build,
-/// linked into the output archive. An entry's name is its module file's
-/// stem; the kernel names inside a module are read when the compiler, not
-/// only the archiver, is carried.
+/// linked into the output archive. An entry carries the name of a kernel
+/// inside its module — the names [`crate::air::module_names`] reads from
+/// the module's value symbol table, one entry per kernel over the module's
+/// bytes; a module that names no kernel is named by its file's stem.
 pub fn run_link(args: &[String]) -> Result<()> {
     if args
         .iter()
@@ -541,12 +551,24 @@ pub fn run_link(args: &[String]) -> Result<()> {
         if !air.starts_with(AIR_MAGIC) {
             return Err(Error::msg(format!("{input} is not an AIR module")));
         }
-        let name = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        list.push((name, air));
+        match crate::air::module_names(&air)
+            .ok()
+            .filter(|names| !names.is_empty())
+        {
+            Some(names) => {
+                for name in names {
+                    list.push((name, air.clone()));
+                }
+            }
+            None => {
+                let name = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                list.push((name, air));
+            }
+        }
     }
     if list.is_empty() {
         return Err(Error::msg("metallib: no AIR modules to link"));
@@ -639,18 +661,91 @@ mod tests {
         assert_eq!(build(&archive), bytes, "and rebuilds byte for byte");
     }
 
+    /// The test directory, unique to this process.
+    fn work_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xtool-metal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the test dir");
+        dir
+    }
+
+    const FILL: &str = "using namespace metal;
+         kernel void fillKernel(device float4 *out [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+             out[gid.x] = float4(1.0, 0.5, 0.25, 1.0);
+         }";
+
     #[test]
-    fn the_compiler_wall_names_the_source_it_cannot_compile() {
+    fn metal_compiles_a_source_to_an_air_module() {
+        let dir = work_dir();
+        let source = dir.join("Fill.metal");
+        std::fs::write(&source, FILL).expect("the source writes");
+        let air = dir.join("Fill.air");
+        run(&[
+            "-c".to_owned(),
+            source.display().to_string(),
+            "-o".to_owned(),
+            air.display().to_string(),
+        ])
+        .expect("the source compiles");
+        let bytes = std::fs::read(&air).expect("the module is written");
+        assert!(bytes.starts_with(AIR_MAGIC));
+        assert_eq!(
+            crate::air::module_names(&bytes).expect("the module reads"),
+            ["fillKernel"]
+        );
+    }
+
+    #[test]
+    fn a_construct_outside_the_subset_names_itself_and_its_file() {
+        let dir = work_dir();
+        let source = dir.join("Switch.metal");
+        std::fs::write(
+            &source,
+            "kernel void pickKernel(device int *o [[buffer(0)]]) {
+                 switch (*o) { case 0: break; default: break; }
+             }",
+        )
+        .expect("the source writes");
         let error = run(&[
             "-c".to_owned(),
-            "Viewer.metal".to_owned(),
+            source.display().to_string(),
             "-o".to_owned(),
-            "Viewer.air".to_owned(),
+            dir.join("Switch.air").display().to_string(),
         ])
         .unwrap_err()
         .to_string();
-        assert!(error.contains("Viewer.metal"), "{error}");
-        assert!(error.contains("Metal compiler"), "{error}");
+        assert!(error.contains("Switch.metal"), "{error}");
+        assert!(error.contains("switch"), "{error}");
+    }
+
+    #[test]
+    fn the_link_names_entries_for_the_kernels_inside_the_modules() {
+        let dir = work_dir();
+        let module = crate::airc::compile(FILL, "Fill.metal").expect("the kernel compiles");
+        // The module's name is this test's own: the dir is the process's,
+        // and a sibling test's `metal` run writes `Fill.air` there.
+        std::fs::write(dir.join("Link.air"), crate::air::write(&module))
+            .expect("the module writes");
+        // A module that carries no names is named by its file's stem.
+        std::fs::write(
+            dir.join("raw.air"),
+            [AIR_MAGIC as &[u8], b"\x35\x14\x00\x00"].concat(),
+        )
+        .expect("the raw module writes");
+        let archive = dir.join("default.metallib");
+        run_link(&[
+            dir.join("Link.air").display().to_string(),
+            dir.join("raw.air").display().to_string(),
+            "-o".to_owned(),
+            archive.display().to_string(),
+        ])
+        .expect("the link runs");
+        let bytes = std::fs::read(&archive).expect("the archive is written");
+        let archive = parse(&bytes).expect("the archive reads back");
+        assert_eq!(archive.shaders.len(), 2);
+        assert_eq!(archive.shaders[0].name, "fillKernel");
+        assert_eq!(archive.shaders[1].name, "raw");
+        assert!(archive.shaders[0].air.starts_with(AIR_MAGIC));
     }
 
     #[test]

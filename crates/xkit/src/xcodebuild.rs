@@ -3061,8 +3061,7 @@ impl<'a> Context<'a> {
                             FileType::Swift | FileType::IntentDefinition => {}
                             // metal compiles the source to an AIR
                             // module; metallib links the modules into the
-                            // bundle's metallib below. The tool answers
-                            // for the compiler this host does not carry.
+                            // bundle's metallib below.
                             FileType::Metal => {
                                 let air =
                                     work.join(object_name(&source.path).replace(".o", ".air"));

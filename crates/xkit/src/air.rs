@@ -39,8 +39,14 @@
 //! module hash. Every one of these is optional to LLVM's reader: the gate
 //! is that `llvm-dis` (23.1.4) parses the output and prints the IR back,
 //! which its own parser checks.
+//!
+//! The stream reads back too: [`module_names`] names a module's defined
+//! functions from its value symbol table, which is how `metallib` names
+//! an archive's entries for the kernels inside.
 
 use std::collections::HashMap;
+
+use crate::{Error, Result};
 
 /// The bitstream's magic.
 pub const MAGIC: [u8; 4] = [0x42, 0x43, 0xc0, 0xde];
@@ -680,16 +686,27 @@ pub enum Op {
 pub struct Instr {
     pub op: Op,
     pub name: Option<String>,
+    /// The emission id assigned by the builder: `Ref::Inst` addresses
+    /// instructions by this id, not by block position. Blocks are filled out
+    /// of order (a loop's preheader lands in an earlier block after the loop
+    /// body is emitted), so positions are unstable while ids are not.
+    /// `u32::MAX` (the `ins`/`insn` default) means "addressed by position".
+    pub id: u32,
 }
 
 pub fn ins(op: Op) -> Instr {
-    Instr { op, name: None }
+    Instr {
+        op,
+        name: None,
+        id: u32::MAX,
+    }
 }
 
 pub fn insn(op: Op, name: &str) -> Instr {
     Instr {
         op,
         name: Some(name.to_string()),
+        id: u32::MAX,
     }
 }
 
@@ -923,15 +940,26 @@ fn encode_align(align: Option<u32>) -> u32 {
 
 // ===== enumeration =====
 
+#[derive(Clone)]
 struct FC {
     fi: usize,
     base: u32,
-    nargs: u32,
     consts: Vec<usize>,
     cids: HashMap<usize, u32>,
     inst_base: u32,
     inst_ids: Vec<u32>,
     inst_tys: Vec<Ty>,
+    /// `Ref::Inst` emission ids mapped to positions in the block-order list.
+    pos: HashMap<usize, usize>,
+}
+
+/// The module-wide value-id layout of one function (see `Emitter::layout`).
+#[derive(Clone, Copy, Default)]
+struct FnLayout {
+    /// The first of the function's constants' ids.
+    cbase: u32,
+    /// The first instruction's id.
+    ibase: u32,
 }
 
 struct Strtab {
@@ -991,6 +1019,10 @@ struct Emitter<'a> {
     /// The module's value count when module numbering ended: the GUID list
     /// carries two words per value.
     next_guid: u32,
+    /// Each function's module-wide id layout (see `layout`).
+    lays: Vec<FnLayout>,
+    /// Each function's numbering, precomputed by `layout`.
+    fcs: Vec<FC>,
 }
 
 impl<'a> Emitter<'a> {
@@ -1015,6 +1047,8 @@ impl<'a> Emitter<'a> {
             fstrat: Vec::new(),
             part: 0,
             next_guid: 0,
+            lays: Vec::new(),
+            fcs: Vec::new(),
         }
     }
 
@@ -1220,48 +1254,102 @@ impl<'a> Emitter<'a> {
         self.part = self.strtab.add("");
     }
 
-    fn number_function(&mut self, fi: usize) -> FC {
-        let f = &self.m.functions[fi];
-        let nargs = f.params.len() as u32;
-        let mut fc = FC {
-            fi,
-            base: self.next,
-            nargs,
-            consts: Vec::new(),
-            cids: HashMap::new(),
-            inst_base: 0,
-            inst_ids: Vec::new(),
-            inst_tys: Vec::new(),
-        };
-        // Constants, in first-use order.
-        for bb in &f.blocks {
-            for ins in &bb.instrs {
-                for r in op_refs(&ins.op) {
-                    if let Ref::Const(ci) = r {
-                        self.fn_enum_const(&mut fc, ci);
+    /// LLVM's ValueEnumerator numbers each defined function's values in
+    /// its own range, which restarts where the module's values end: the
+    /// function's arguments, then its constants (first-use; the writer's
+    /// `OptimizeConstants` reorders them, first-use decodes fine), then
+    /// its instructions. Declarations get no ids. (Measured: golden2.bc
+    /// — one global, one declaration, two definitions: module values
+    /// 0..4, both functions' args at id 5, `a`'s constant at 6, `a`'s
+    /// fmul at 7, `b`'s call at 6.) Numbering functions one after the
+    /// other, one contiguous block per function, leaves a function's
+    /// ids past the next function's and every operand is relative: the
+    /// module then decodes to garbage ("Callee is not a pointer type").
+    fn layout(&mut self) {
+        // The module constructor enumerates every function's argument
+        // types, declarations included.
+        for fi in 0..self.m.functions.len() {
+            if let Ty::Func { params, .. } = &self.m.functions[fi].fnty {
+                for p in params.iter() {
+                    self.tid(p);
+                }
+            }
+            let nargs = self.m.functions[fi].params.len() as u32;
+            let base = self.next_guid;
+            self.lays.push(FnLayout {
+                cbase: base + nargs,
+                ibase: 0,
+            });
+            self.fcs.push(FC {
+                fi,
+                base,
+                consts: Vec::new(),
+                cids: HashMap::new(),
+                inst_base: base + nargs,
+                inst_ids: Vec::new(),
+                inst_tys: Vec::new(),
+                pos: HashMap::new(),
+            });
+        }
+        for fi in 0..self.lays.len() {
+            // The function's constants, in first-use order. A module
+            // constant (a global initializer's) keeps its module id.
+            let mut refs = Vec::new();
+            for bb in &self.m.functions[fi].blocks {
+                for ins in &bb.instrs {
+                    for r in op_refs(&ins.op) {
+                        if let Ref::Const(ci) = r {
+                            refs.push(ci);
+                        }
+                    }
+                }
+            }
+            for ci in refs {
+                self.fn_enum_const(fi, ci);
+            }
+            let ibase = self.lays[fi].cbase + self.fcs[fi].consts.len() as u32;
+            self.lays[fi].ibase = ibase;
+            self.fcs[fi].inst_base = ibase;
+            // Map emission ids to block-order positions. Blocks are filled
+            // out of order (a loop's preheader is emitted after its body),
+            // so a reference names the instruction carrying its id,
+            // wherever the layout lands it. Unnumbered instructions (the
+            // `ins`/`insn` default) keep their position as their id.
+            let mut flat = 0usize;
+            for bb in &self.m.functions[fi].blocks {
+                for ins in &bb.instrs {
+                    let key = if ins.id == u32::MAX {
+                        flat
+                    } else {
+                        ins.id as usize
+                    };
+                    self.fcs[fi].pos.insert(key, flat);
+                    flat += 1;
+                }
+            }
+            let mut id = ibase;
+            for bb in &self.m.functions[fi].blocks {
+                for ins in &bb.instrs {
+                    let ity = self.ity(&self.fcs[fi], &ins.op);
+                    let void = ity.is_void();
+                    self.fcs[fi].inst_tys.push(ity);
+                    self.fcs[fi].inst_ids.push(if void { u32::MAX } else { id });
+                    if !void {
+                        id += 1;
                     }
                 }
             }
         }
-        fc.inst_base = self.next + nargs + fc.consts.len() as u32;
-        // Instruction ids, in order: void instructions get none.
-        let mut id = fc.inst_base;
-        for bb in &f.blocks {
-            for ins in &bb.instrs {
-                let ity = self.ity(&fc, &ins.op);
-                fc.inst_tys.push(ity);
-                if fc.inst_tys.last().unwrap().is_void() {
-                    fc.inst_ids.push(u32::MAX);
-                } else {
-                    fc.inst_ids.push(id);
-                    id += 1;
-                }
-            }
-        }
-        self.next = id;
-        // Types, in LLVM's order: the operand types, the instruction's
-        // explicit types, then its own type.
-        for bb in &f.blocks {
+        self.next = self.next_guid;
+    }
+
+    /// A defined function's numbering, precomputed by `layout`, with its
+    /// types enumerated here in LLVM's order for the module's type table:
+    /// the operand types, the instruction's explicit types, then its own
+    /// type.
+    fn number_function(&mut self, fi: usize) -> FC {
+        let fc = self.fcs[fi].clone();
+        for bb in &self.m.functions[fi].blocks {
             for ins in &bb.instrs {
                 for r in op_refs(&ins.op) {
                     let t = self.vty(&fc, r);
@@ -1286,15 +1374,18 @@ impl<'a> Emitter<'a> {
         fc
     }
 
-    fn fn_enum_const(&mut self, fc: &mut FC, ci: usize) {
-        if fc.cids.contains_key(&ci) || self.cids.contains_key(&ci) {
+    /// Enumerate a function-scope constant: LLVM's enumerator is global,
+    /// so a constant belongs to its first user and its id comes from the
+    /// constants pass (see `layout`).
+    fn fn_enum_const(&mut self, fi: usize, ci: usize) {
+        if self.fcs[fi].cids.contains_key(&ci) || self.cids.contains_key(&ci) {
             return;
         }
         match &self.m.consts[ci] {
             Const::Agg(_, els) => {
                 let els = els.clone();
                 for e in els {
-                    self.fn_enum_const(fc, e);
+                    self.fn_enum_const(fi, e);
                 }
             }
             Const::Cast { op, .. } => self.enum_ref(*op),
@@ -1302,9 +1393,9 @@ impl<'a> Emitter<'a> {
         }
         let ty = self.m.consts[ci].ty();
         self.tid(&ty);
-        let id = fc.base + fc.nargs + fc.consts.len() as u32;
-        fc.consts.push(ci);
-        fc.cids.insert(ci, id);
+        let id = self.lays[fi].cbase + self.fcs[fi].consts.len() as u32;
+        self.fcs[fi].consts.push(ci);
+        self.fcs[fi].cids.insert(ci, id);
     }
 
     fn vid(&self, fc: &FC, r: Ref) -> u32 {
@@ -1314,7 +1405,12 @@ impl<'a> Emitter<'a> {
             Ref::Const(ci) => self.cid(fc, ci),
             Ref::Arg(i) => fc.base + i as u32,
             Ref::BB(i) => i as u32,
-            Ref::Inst(j) => fc.inst_ids[j],
+            Ref::Inst(j) => {
+                fc.inst_ids[*fc
+                    .pos
+                    .get(&j)
+                    .unwrap_or_else(|| panic!("reference to unknown instruction {j}"))]
+            }
         }
     }
 
@@ -1350,9 +1446,12 @@ impl<'a> Emitter<'a> {
                 _ => panic!("function without params"),
             },
             Ref::BB(_) => Ty::Label,
-            Ref::Inst(j) => fc.inst_tys.get(j).cloned().unwrap_or_else(|| {
-                panic!("forward reference to instruction {j}: operands must be defined before use")
-            }),
+            Ref::Inst(j) => match fc.pos.get(&j) {
+                Some(p) => fc.inst_tys[*p].clone(),
+                None => panic!(
+                    "forward reference to instruction {j}: operands must be defined before use"
+                ),
+            },
         }
     }
 
@@ -1408,10 +1507,7 @@ impl<'a> Emitter<'a> {
                 Ty::Func { ret, .. } => (**ret).clone(),
                 _ => panic!("call to a non-function type"),
             },
-            Op::Ret(v) => match v {
-                Some(r) => self.vty(fc, *r),
-                None => Ty::Void,
-            },
+            Op::Ret(_) => Ty::Void,
         }
     }
 
@@ -1870,6 +1966,7 @@ pub fn write(m: &Module) -> Vec<u8> {
 fn write_at(m: &Module, vstoffset: u32) -> (Vec<u8>, u32) {
     let mut e = Emitter::new(m);
     e.number_module();
+    e.layout();
     let mut fcs = Vec::new();
     for (fi, f) in m.functions.iter().enumerate() {
         if f.is_decl {
@@ -1965,8 +2062,9 @@ fn write_at(m: &Module, vstoffset: u32) -> (Vec<u8>, u32) {
         w.record(M_VSTOFFSET, &[vstoffset as u64]);
     }
 
-    // Module constants.
-    if e.next > e.first_const {
+    // Module constants. The layout passes move `next` past them, so the
+    // module-pass snapshot is the guard.
+    if e.next_guid > e.first_const {
         let cb = w.enter(ID_CONSTANTS, 4);
         let mut last: Option<Ty> = None;
         for ci in &e.id_const {
@@ -2111,214 +2209,486 @@ fn write_at(m: &Module, vstoffset: u32) -> (Vec<u8>, u32) {
     (w.finish(), measured)
 }
 
+// ===== reading =====
+
+fn bad(why: &str) -> Error {
+    Error::msg(format!("not an AIR module: {why}"))
+}
+
+/// A bitstream cursor: [`Bits`]'s mirror. It walks streams it did not
+/// write, so every read that runs off the stream's end is an error, not
+/// a panic.
+struct R<'a> {
+    d: &'a [u8],
+    pos: usize,
+    acc: u64,
+    n: u32,
+}
+
+impl<'a> R<'a> {
+    fn new(d: &'a [u8]) -> R<'a> {
+        R {
+            d,
+            pos: 0,
+            acc: 0,
+            n: 0,
+        }
+    }
+
+    fn get(&mut self, w: u32) -> Result<u64> {
+        if w == 0 || w > 64 {
+            return Err(bad("an over-wide field"));
+        }
+        while self.n < w {
+            let b = *self
+                .d
+                .get(self.pos)
+                .ok_or_else(|| bad("a truncated stream"))?;
+            self.acc |= (b as u64) << self.n;
+            self.pos += 1;
+            self.n += 8;
+        }
+        let v = self.acc & (u64::MAX >> (64 - w));
+        self.acc >>= w;
+        self.n -= w;
+        Ok(v)
+    }
+
+    fn vbr(&mut self, w: u32) -> Result<u64> {
+        if w < 2 {
+            return Err(bad("a narrow vbr field"));
+        }
+        let mx = 1u64 << (w - 1);
+        let mut r = 0u64;
+        let mut sh = 0u32;
+        loop {
+            let c = self.get(w)?;
+            r |= (c & (mx - 1)) << sh;
+            if c < mx {
+                return Ok(r);
+            }
+            sh += w - 1;
+            if sh >= 64 {
+                return Err(bad("a vbr chain past 64 bits"));
+            }
+        }
+    }
+
+    fn align(&mut self) {
+        self.acc = 0;
+        self.n = 0;
+        self.pos += (4 - self.pos % 4) % 4;
+    }
+
+    #[cfg(test)]
+    fn word(&self, w: usize) -> u32 {
+        u32::from_le_bytes(self.d[w * 4..w * 4 + 4].try_into().unwrap())
+    }
+}
+
+/// One abbreviation operand's encoding (`BitCodeAbbrevOp::Encoding`:
+/// Fixed=1, VBR=2, Array=3, Char6=4, Blob=5).
+#[derive(Clone, Copy)]
+enum Enc {
+    Fixed(u32),
+    Vbr(u32),
+    Array,
+    Char6,
+    Blob,
+}
+
+/// An abbreviation: the record's literal code and its operands.
+#[derive(Clone)]
+struct Abbrev {
+    code: u32,
+    ops: Vec<Enc>,
+}
+
+/// One decoded block: its records (code, operands), its blobs' bytes,
+/// and its children. `enter` is the block's ENTER word and `size` its
+/// word count, for the framing checks.
+struct Node {
+    id: u32,
+    recs: Vec<(u32, Vec<u64>)>,
+    blobs: Vec<Vec<u8>>,
+    kids: Vec<Node>,
+    #[allow(dead_code)]
+    enter: u64,
+    #[allow(dead_code)]
+    size: u64,
+}
+
+/// Walk one block body. The caller has read ENTER, the id, the code
+/// width, and the size word; `enter` is the block's ENTER word.
+fn walk_body(r: &mut R, id: u32, cs: u32, enter: u64, size: u64) -> Result<Node> {
+    let mut recs: Vec<(u32, Vec<u64>)> = Vec::new();
+    let mut blobs = Vec::new();
+    let mut kids = Vec::new();
+    let mut abbrs: Vec<Abbrev> = Vec::new();
+    loop {
+        match r.get(cs)? {
+            0 => {
+                r.align();
+                break;
+            }
+            1 => {
+                let cid = r.vbr(8)? as u32;
+                let ccs = r.vbr(4)? as u32;
+                r.align();
+                let csize = r.get(32)?;
+                let center = r.pos as u64 / 4 - 1;
+                kids.push(walk_body(r, cid, ccs, center, csize)?);
+            }
+            2 => {
+                // DEFINE_ABBREV: a vbr5 count, then per operand a
+                // literal (bit 1, vbr8) or an encoding (3 bits, with a
+                // vbr5 width for fixed and vbr)
+                // (`BitstreamCursor::ReadAbbrevRecord`). The n-th
+                // definition in a block is record code
+                // `FIRST_APPLICATION_ABBREV + n`.
+                let n = r.vbr(5)? as usize;
+                let mut a = Abbrev {
+                    code: 0,
+                    ops: Vec::new(),
+                };
+                for _ in 0..n {
+                    if r.get(1)? == 1 {
+                        a.code = r.vbr(8)? as u32;
+                    } else {
+                        a.ops.push(match r.get(3)? {
+                            1 => Enc::Fixed(r.vbr(5)? as u32),
+                            2 => Enc::Vbr(r.vbr(5)? as u32),
+                            3 => Enc::Array,
+                            4 => Enc::Char6,
+                            5 => Enc::Blob,
+                            _ => return Err(bad("an abbreviation encoding")),
+                        });
+                    }
+                }
+                abbrs.push(a);
+            }
+            3 => {
+                let rc = r.vbr(6)? as u32;
+                let n = r.vbr(6)? as usize;
+                let mut ops = Vec::new();
+                for _ in 0..n {
+                    ops.push(r.vbr(6)?);
+                }
+                recs.push((rc, ops));
+            }
+            c => {
+                // An abbreviated record: `getAbbrev` indexes the
+                // block's definitions from `FIRST_APPLICATION_ABBREV`,
+                // and `ReadAbbrevRecord` reads each operand at its
+                // encoding: fixed at its width, vbr at its width, an
+                // array as a vbr5 count and the 32-bit elements, char6
+                // as a vbr5 count and the packed six-bit chars, and a
+                // blob as a vbr6 length, a word alignment and the bytes.
+                let idx = (c - FIRST_APPLICATION_ABBREV) as usize;
+                let a = abbrs
+                    .get(idx)
+                    .ok_or_else(|| bad("an abbreviation the block never defined"))?
+                    .clone();
+                let mut ops: Vec<u64> = Vec::new();
+                for enc in &a.ops {
+                    match *enc {
+                        Enc::Fixed(w) => ops.push(r.get(w)?),
+                        Enc::Vbr(w) => ops.push(r.vbr(w)?),
+                        Enc::Array => {
+                            let n = r.vbr(5)? as usize;
+                            for _ in 0..n {
+                                r.get(32)?;
+                            }
+                            ops.push(n as u64);
+                        }
+                        Enc::Char6 => {
+                            // The reader's `advance`: align, then skip
+                            // the packed chars.
+                            let n = r.vbr(5)? as usize;
+                            r.align();
+                            let bytes = n.div_ceil(4) * 3;
+                            r.pos = r
+                                .pos
+                                .checked_add(bytes)
+                                .ok_or_else(|| bad("a stream past the end"))?;
+                            ops.push(n as u64);
+                        }
+                        Enc::Blob => {
+                            // The payload's byte count, then the payload
+                            // on the next word (the reader's
+                            // `SkipToFourByteBoundary`), padded to a word.
+                            let len = r.vbr(6)? as usize;
+                            r.align();
+                            let end = r
+                                .pos
+                                .checked_add(len)
+                                .ok_or_else(|| bad("a blob past the end"))?;
+                            let data =
+                                r.d.get(r.pos..end)
+                                    .ok_or_else(|| bad("a blob past the end"))?;
+                            blobs.push(data.to_vec());
+                            r.pos = end;
+                            r.align();
+                            ops.push(len as u64);
+                        }
+                    }
+                }
+                recs.push((a.code, ops));
+            }
+        }
+    }
+    Ok(Node {
+        id,
+        recs,
+        blobs,
+        kids,
+        enter,
+        size,
+    })
+}
+
+/// The top-level blocks of a stream.
+fn walk(b: &[u8]) -> Result<Vec<Node>> {
+    if !b.starts_with(&MAGIC) {
+        return Err(bad("magic"));
+    }
+    let mut r = R::new(b);
+    r.pos = 4;
+    let mut top = Vec::new();
+    while r.pos < b.len() {
+        match r.get(2)? {
+            // A block's END record is zeros: a whole word of END at top
+            // width. The reader's top-level loop steps over it and reads
+            // the next block (module END, then STRTAB).
+            0 => r.align(),
+            1 => {
+                let id = r.vbr(8)? as u32;
+                let cs = r.vbr(4)? as u32;
+                r.align();
+                let size = r.get(32)?;
+                let enter = r.pos as u64 / 4 - 1;
+                top.push(walk_body(&mut r, id, cs, enter, size)?);
+            }
+            _ => return Err(bad("a non-block code at the top level")),
+        }
+    }
+    Ok(top)
+}
+
+/// The names of a module's entry-point functions, in record order: this
+/// is how `metallib` names an archive's entries for the kernels inside.
+///
+/// Measured against LLVM 23.1.4's own writer and Apple's modules: a
+/// function record's first two operands are the name's (offset, length)
+/// pair in the string table that ends the file, and its fifth is the
+/// declaration flag. The value symbol table's FNENTRY records are the
+/// shape check: LLVM's writer, Apple's modules and this one all carry
+/// exactly one per defined function (measured: Icon Composer's
+/// `glassHighlight` carries 18 for its 18 defined functions).
+///
+/// A module that names its entries by its metadata — the named metadata
+/// `air.kernel`, `air.vertex` and `air.fragment`, whose nodes carry the
+/// entry's function as their first operand (measured: `!air.kernel =
+/// !{!15}`, `!15 = !{ptr @kernel, …}`) — names only those functions.
+/// User functions a kernel calls carry no such name and get no entry,
+/// which is what a real archive shows: Apple's TOCs name kernels, not
+/// the helpers inside. A module whose metadata names no entries (a
+/// plain C-ABI module) names all its defined functions, as before.
+///
+/// OPEN, disclosed: the family-encoded metadata stream (LLVM's
+/// `METADATA`/`VALRECORD` records, code 24/18) is read best-effort —
+/// no measured module on this host carries it, since the walker reads
+/// the unabbreviated string-table blob LLVM's writer emits.
+pub fn module_names(bytes: &[u8]) -> Result<Vec<String>> {
+    let top = walk(bytes)?;
+    let module = top
+        .iter()
+        .find(|n| n.id == ID_MODULE)
+        .ok_or_else(|| bad("no module block"))?;
+    let strtab = top
+        .iter()
+        .find(|n| n.id == ID_STRTAB)
+        .and_then(|n| n.blobs.first())
+        .cloned()
+        .unwrap_or_default();
+    // The module's globals own the first value ids; a function record's
+    // place among the function records is its value id less theirs.
+    let globals = module
+        .recs
+        .iter()
+        .filter(|(code, _)| *code == M_GLOBALVAR)
+        .count();
+    // Every function record in order, with the value id its function
+    // carries: name, defined, value id.
+    let mut funcs: Vec<(String, bool, u64)> = Vec::new();
+    for (code, ops) in &module.recs {
+        if *code == M_FUNCTION && ops.len() > 5 {
+            let name = name_at(&strtab, ops)?;
+            let defined = ops[4] == 0;
+            funcs.push((name, defined, globals as u64 + funcs.len() as u64));
+        }
+    }
+    let defined: Vec<&(String, bool, u64)> = funcs.iter().filter(|(_, d, _)| *d).collect();
+    let entries = module
+        .kids
+        .iter()
+        .filter(|k| k.id == ID_VALUE_SYMTAB)
+        .flat_map(|k| k.recs.iter())
+        .filter(|(code, _)| *code == VST_FNENTRY)
+        .count();
+    if entries != defined.len() {
+        return Err(bad("the value symbol table's count"));
+    }
+    // The entry points: the value ids the entry metadata names.
+    let mut entry_vals: Vec<u64> = Vec::new();
+    if let Some(md) = module.kids.iter().find(|k| k.id == ID_METADATA) {
+        entry_vals = entry_values(&md.recs, globals as u64);
+    }
+    let mut names = Vec::new();
+    for (name, _, vid) in defined {
+        if (entry_vals.is_empty() || entry_vals.contains(vid)) && !name.is_empty() {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
+/// A function record's name, at its (offset, length) pair in the string
+/// table.
+fn name_at(strtab: &[u8], ops: &[u64]) -> Result<String> {
+    let off = ops[0] as usize;
+    let end = off
+        .checked_add(ops[1] as usize)
+        .ok_or_else(|| bad("a name past the string table"))?;
+    let raw = strtab
+        .get(off..end)
+        .ok_or_else(|| bad("a name past the string table"))?;
+    Ok(String::from_utf8_lossy(raw).into_owned())
+}
+
+/// Does a named metadata's name name entries?
+fn is_entry_kind(name: &str) -> bool {
+    name == "air.kernel" || name == "air.vertex" || name == "air.fragment"
+}
+
+/// The metadata block's entry-point value ids: the value ids of the
+/// functions the named metadata `air.kernel`, `air.vertex` and
+/// `air.fragment` name, each through its node's first operand.
+///
+/// Metadata ids are allocated in record order: `STRINGS` (35, and its
+/// family form 25) takes one id per string, `VALUE` (2) one, `NODE`/
+/// `DISTINCT_NODE` (3/5) one, `NAME` (4) and `NAMED_NODE` (10) none. A
+/// `NAMED_NODE`'s operands are plain ids, a node's operands are
+/// one-biased (0 is null). The family-encoded stream (the names code
+/// 17, `VALRECORD` 18, `METADATA` 24, `VALUE` 1, `STRING` 2) numbers
+/// the same: best-effort, disclosed.
+fn entry_values(recs: &[(u32, Vec<u64>)], globals: u64) -> Vec<u64> {
+    let mut vals: HashMap<u32, u64> = HashMap::new();
+    let mut nodes: HashMap<u32, Vec<u64>> = HashMap::new();
+    let mut named: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut kinds: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    let mut next = 0u32;
+    for (code, ops) in recs {
+        match *code {
+            // [num strings, the blob's size-list length, (the bytes)]
+            MD_STRINGS | 25 => next += ops.first().copied().unwrap_or(0) as u32,
+            // [type id, value id]
+            MD_VALUE => {
+                if let Some(v) = ops.get(1) {
+                    vals.insert(next, *v);
+                }
+                next += 1;
+            }
+            MD_NODE | MD_DISTINCT_NODE => {
+                nodes.insert(next, ops.clone());
+                next += 1;
+            }
+            MD_NAME => pending = chars_of(ops),
+            MD_NAMED_NODE => named.push((std::mem::take(&mut pending), ops.clone())),
+            // The family form: names define kinds by record order, a
+            // VALRECORD is [kind, refs], a METADATA node is [refs].
+            17 => kinds.push(chars_of(ops)),
+            18 => {
+                let kind = ops
+                    .first()
+                    .and_then(|k| kinds.get(*k as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                if is_entry_kind(&kind) {
+                    named.push((kind, ops.iter().skip(1).copied().collect()));
+                }
+                next += 1;
+            }
+            24 => {
+                nodes.insert(next, ops.clone());
+                next += 1;
+            }
+            // [kind, family, type id, value id]: the value id is last.
+            1 => {
+                if let Some(v) = ops.last() {
+                    vals.insert(next, *v);
+                }
+                next += 1;
+            }
+            // The family's STRING form shares code 2 with VALUE above;
+            // the walk keeps the ids that matter, disclosed.
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (name, refs) in named {
+        if !is_entry_kind(&name) {
+            continue;
+        }
+        for r in refs {
+            // An entry node's first operand is the function's VALUE,
+            // one-biased; the VALUE's value id names the function.
+            let Some(ops) = nodes.get(&(r as u32)) else {
+                continue;
+            };
+            let Some(op) = ops.first().and_then(|o| o.checked_sub(1)) else {
+                continue;
+            };
+            if let Some(vid) = vals.get(&(op as u32)) {
+                if *vid >= globals {
+                    out.push(*vid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A `NAME` record's operand bytes as text.
+fn chars_of(ops: &[u64]) -> String {
+    let b: Vec<u8> = ops.iter().map(|c| *c as u8).collect();
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+/// The module's IR, as `llvm-dis` prints it: the reader's own check, on
+/// the hosts that carry the tool.
+#[cfg(test)]
+pub(crate) fn llvm_dis(bc: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("llvm-dis")
+        .arg(bc)
+        .arg("-o")
+        .arg(bc.with_extension("ll"))
+        .output()
+        .ok()?;
+    assert!(
+        out.status.success(),
+        "llvm-dis: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read_to_string(bc.with_extension("ll")).ok()
+}
+
 // ===== tests =====
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A bitstream reader for the framing checks: this writer's output is
-    /// all unabbreviated records, so no abbrev table is needed.
-    struct R<'a> {
-        d: &'a [u8],
-        pos: usize,
-        acc: u64,
-        n: u32,
-    }
-
-    impl<'a> R<'a> {
-        fn new(d: &'a [u8]) -> R<'a> {
-            R {
-                d,
-                pos: 0,
-                acc: 0,
-                n: 0,
-            }
-        }
-
-        fn get(&mut self, w: u32) -> u64 {
-            while self.n < w {
-                self.acc |= (self.d[self.pos] as u64) << self.n;
-                self.pos += 1;
-                self.n += 8;
-            }
-            let v = self.acc & (u64::MAX >> (64 - w));
-            self.acc >>= w;
-            self.n -= w;
-            v
-        }
-
-        fn vbr(&mut self, w: u32) -> u64 {
-            let mx = 1u64 << (w - 1);
-            let mut r = 0u64;
-            let mut sh = 0u32;
-            loop {
-                let c = self.get(w);
-                r |= (c & (mx - 1)) << sh;
-                if c < mx {
-                    return r;
-                }
-                sh += w - 1;
-                if sh >= 64 {
-                    panic!("vbr-{} chain past 64 bits at word {}", w, self.pos);
-                }
-            }
-        }
-
-        fn align(&mut self) {
-            self.acc = 0;
-            self.n = 0;
-            while self.pos % 4 != 0 {
-                self.pos += 1;
-            }
-        }
-
-        fn word(&self, w: usize) -> u32 {
-            u32::from_le_bytes(self.d[w * 4..w * 4 + 4].try_into().unwrap())
-        }
-    }
-
-    /// A blob abbreviation as `Bits::blob` defines them: the record's
-    /// code, the number of vbr6 operands, and whether a payload follows.
-    /// This is the only abbreviation shape this writer emits.
-    #[derive(Clone, Copy)]
-    struct Abbrev {
-        code: u32,
-        nops: usize,
-        blob: bool,
-    }
-
-    /// One decoded block of this writer's stream.
-    struct Node {
-        id: u32,
-        enter: u64,
-        size: u64,
-        recs: Vec<(u32, Vec<u64>)>,
-        kids: Vec<Node>,
-    }
-
-    /// Walk one block body. The caller has read ENTER, the id, the code
-    /// width, and the size word; `enter` is the block's ENTER word.
-    fn walk_body(r: &mut R, id: u32, cs: u32, enter: u64, size: u64) -> Node {
-        let mut recs = Vec::new();
-        let mut kids = Vec::new();
-        let mut abbrs: Vec<Abbrev> = Vec::new();
-        loop {
-            match r.get(cs) {
-                0 => {
-                    r.align();
-                    break;
-                }
-                1 => {
-                    let cid = r.vbr(8) as u32;
-                    let ccs = r.vbr(4) as u32;
-                    r.align();
-                    let csize = r.get(32);
-                    let center = r.pos as u64 / 4 - 1;
-                    kids.push(walk_body(r, cid, ccs, center, csize));
-                }
-                2 => {
-                    // DEFINE_ABBREV: a vbr5 count, then per operand a
-                    // literal (bit 1, vbr8) or an encoding (3 bits, with
-                    // a vbr5 payload for array/fixed/vbr)
-                    // (`BitstreamCursor::ReadAbbrevRecord`). The n-th
-                    // definition in a block is record code
-                    // `FIRST_APPLICATION_ABBREV + n`.
-                    let n = r.vbr(5) as usize;
-                    let mut a = Abbrev {
-                        code: 0,
-                        nops: 0,
-                        blob: false,
-                    };
-                    for i in 0..n {
-                        if r.get(1) == 1 {
-                            a.code = r.vbr(8) as u32;
-                        } else {
-                            match r.get(3) {
-                                1 | 2 => {
-                                    r.vbr(5);
-                                    if i > 0 {
-                                        a.nops += 1;
-                                    }
-                                }
-                                // array and char6 carry no data field
-                                // (`BitCodeAbbrevOp::hasEncodingData`)
-                                3 | 4 => {
-                                    if i > 0 {
-                                        a.nops += 1;
-                                    }
-                                }
-                                5 => a.blob = true,
-                                e => panic!("abbrev encoding {e}"),
-                            }
-                        }
-                    }
-                    // No padding after the last field: the record's
-                    // code follows in the same word.
-                    abbrs.push(a);
-                }
-                3 => {
-                    let rc = r.vbr(6) as u32;
-                    let n = r.vbr(6) as usize;
-                    let ops: Vec<u64> = (0..n).map(|_| r.vbr(6)).collect();
-                    recs.push((rc, ops));
-                }
-                c => {
-                    // An abbreviated record: `getAbbrev` indexes the
-                    // block's definitions from
-                    // `FIRST_APPLICATION_ABBREV`.
-                    let a = abbrs[(c - FIRST_APPLICATION_ABBREV) as usize];
-                    let mut ops: Vec<u64> = (0..a.nops).map(|_| r.vbr(6)).collect();
-                    if a.blob {
-                        // The payload's byte count, then the payload on
-                        // the next word (the reader's
-                        // `SkipToFourByteBoundary`), padded to a word.
-                        let len = r.vbr(6) as usize;
-                        r.align();
-                        r.pos += len;
-                        r.align();
-                        ops.push(len as u64);
-                    }
-                    recs.push((a.code, ops));
-                }
-            }
-        }
-        Node {
-            id,
-            enter,
-            size,
-            recs,
-            kids,
-        }
-    }
-
-    /// The top-level blocks of a stream written by `write`.
-    fn walk(b: &[u8]) -> Vec<Node> {
-        let mut r = R::new(b);
-        r.pos = 4;
-        let mut top = Vec::new();
-        while r.pos < r.d.len() {
-            match r.get(2) {
-                // A block's END record is zeros: a whole word of END
-                // at top width. The reader's top-level loop steps over
-                // it and reads the next block (module END, then STRTAB).
-                0 => {
-                    r.align();
-                    continue;
-                }
-                1 => {
-                    let id = r.vbr(8) as u32;
-                    let cs = r.vbr(4) as u32;
-                    r.align();
-                    let size = r.get(32);
-                    let enter = r.pos as u64 / 4 - 1;
-                    top.push(walk_body(&mut r, id, cs, enter, size));
-                }
-                c => panic!("top-level code {c}"),
-            }
-        }
-        top
-    }
 
     fn demo() -> Module {
         let mut m = Module::air("rt");
@@ -2732,7 +3102,7 @@ mod tests {
     #[test]
     fn module_structure() {
         let b = write(&demo());
-        let top = walk(&b);
+        let top = walk(&b).unwrap();
         let ids: Vec<u32> = top.iter().map(|n| n.id).collect();
         // The module's END record is a word of zeros: a sequential
         // top-level reader skips it and reads STRTAB next, the same
@@ -2753,7 +3123,7 @@ mod tests {
     #[test]
     fn vstoffset_points_at_the_vst() {
         let b = write(&demo());
-        let top = walk(&b);
+        let top = walk(&b).unwrap();
         let module = &top[1];
         // The VST is the module's last child, as LLVM's writer leaves it.
         let vst = module.kids.last().unwrap();
@@ -2783,21 +3153,6 @@ mod tests {
         for (e, f) in fne.iter().zip(&fns) {
             assert_eq!(e.1[1], f.enter - 1, "FNENTRY op1 = the fn ENTER word");
         }
-    }
-
-    fn llvm_dis(bc: &std::path::Path) -> Option<String> {
-        let out = std::process::Command::new("llvm-dis")
-            .arg(bc)
-            .arg("-o")
-            .arg(bc.with_extension("ll"))
-            .output()
-            .ok()?;
-        assert!(
-            out.status.success(),
-            "llvm-dis: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        std::fs::read_to_string(bc.with_extension("ll")).ok()
     }
 
     #[test]
@@ -2888,5 +3243,28 @@ mod tests {
             return;
         };
         assert!(ir.contains("define void @k(float %0)"), "{ir}");
+    }
+
+    #[test]
+    fn module_names_reads_the_functions_back() {
+        let b = write(&demo());
+        assert_eq!(module_names(&b).unwrap(), vec!["kernel".to_string()]);
+    }
+
+    #[test]
+    fn a_module_of_declarations_only_names_nothing() {
+        let mut m = Module::air("decls");
+        m.add_function(Function::decl(
+            "callee",
+            Ty::func(Ty::Void, vec![Ty::int(32)]),
+        ));
+        assert!(module_names(&write(&m)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn module_names_refuses_a_stream_that_is_not_a_module() {
+        assert!(module_names(b"not a bitstream").is_err());
+        let b = write(&demo());
+        assert!(module_names(&b[..b.len() / 2]).is_err());
     }
 }

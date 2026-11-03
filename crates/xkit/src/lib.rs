@@ -8,6 +8,7 @@
 //! - [`xip`]: unpacking Apple's `.xip` installer archives
 //! - [`car`]: the asset catalog's BOM store, read and written as Apple's actool writes it
 //! - [`macho`]: Mach-O parsing and Apple code signatures
+//! - [`airc`]: the MSL subset compiler that turns `.metal` sources into AIR modules
 //! - [`metal`]: the Metal archive metallib links, from measured bytes, and the
 //!   Metal tool frontends
 //! - [`sign`]: matching a provisioning profile to a signing identity, signing a bundle
@@ -22,6 +23,7 @@
 
 pub mod actool;
 pub mod air;
+pub mod airc;
 pub mod car;
 pub mod ds;
 pub mod error;

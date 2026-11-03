@@ -28,8 +28,9 @@ fn the_fixture_target_is_an_app() {
     assert_eq!(settings.archs(), ["arm64"]);
     assert_eq!(settings.swift_optimization().as_deref(), Some("-O"));
     let sources = target.sources(&settings);
-    assert_eq!(sources.len(), 1);
+    assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].kind, pbxproj::FileType::Swift);
+    assert_eq!(sources[1].kind, pbxproj::FileType::Metal);
     assert_eq!(
         settings.info_plist().unwrap().file_name().unwrap(),
         "Info.plist"
@@ -101,4 +102,47 @@ fn builds_a_swift_app_for_the_device() {
     assert_eq!(d.str("CFBundleExecutable"), Some("BuildTest"));
     // The Info.plist is the project's, not a generated one.
     assert_eq!(d.str("CFBundleDevelopmentRegion"), Some("en"));
+}
+
+/// The Metal path end to end: the fixture's `.metal` source compiles to an
+/// AIR module, and `metallib` links it into the app bundle as an entry
+/// named for the kernel inside. Gated on the same tools as the Swift build.
+#[test]
+fn builds_the_metal_shader_into_the_apps_metallib() {
+    let installed = sdk::DarwinSDK::current().expect("the SDK's own record is readable");
+    let Some(installed) = installed else {
+        eprintln!("skipped: no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`");
+        return;
+    };
+    let Ok(tools) = xcodebuild::Tools::find() else {
+        eprintln!("skipped: swiftc and clang are not on this host's PATH");
+        return;
+    };
+    let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).unwrap();
+    let project = project();
+    let target = project.app_target().unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let build = xcodebuild::build(&xcodebuild::Request {
+        target,
+        configuration: Some("Release".to_owned()),
+        sdk: &paths,
+        out_dir: out.path(),
+        tools: &tools,
+        // The library test runs the tools in process.
+        tool_program: None,
+    })
+    .expect("build");
+
+    let app = build.app.expect("the app target builds an app bundle");
+    let bytes = std::fs::read(app.dir.join("default.metallib")).expect("the metallib");
+    let archive = xkit::metal::parse(&bytes).expect("the metallib reads back");
+    // One entry, named for the kernel the module carries.
+    assert_eq!(archive.shaders.len(), 1);
+    assert_eq!(archive.shaders[0].name, "fillKernel");
+    assert!(archive.shaders[0].air.starts_with(xkit::metal::AIR_MAGIC));
+    assert_eq!(
+        xkit::air::module_names(&archive.shaders[0].air).expect("the module reads"),
+        ["fillKernel"]
+    );
 }
