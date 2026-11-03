@@ -277,6 +277,14 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
          `package`-access sources fail to compile"
     );
     assert!(
+        json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("xtool-package")),
+        "the swift-build backend plan needs the package name too: a package
+         dependency's package-access sources fail to compile"
+    );
+    assert!(
         !json(&output.join("toolset-swb.json"))["swiftCompiler"]["extraCLIOptions"]
             .as_array()
             .unwrap()

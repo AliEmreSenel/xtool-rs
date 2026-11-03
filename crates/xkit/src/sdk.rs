@@ -598,7 +598,10 @@ const TOOLSET_JSON: &str = r#"{
 }"#;
 
 /// The same toolset for the swift-build system, which resolves `-use-ld`
-/// itself (and gets it wrong before Swift 6.4).
+/// itself (and gets it wrong before Swift 6.4). The plan carries the package
+/// name the sibling toolset carries: a package dependency's `package`-access
+/// sources - swift-collections, behind swift-nio-ssl - fail to compile
+/// without it.
 /// Apple's SDK headers use the Apple-clang built-in keywords `__int8_t` …
 /// `__uint64_t` — plain identifiers for the open-source clang, which then fails
 /// to compile those headers. The shim carries these typedefs, and the builder
@@ -644,6 +647,7 @@ const TOOLSET_SWB_JSON: &str = r#"{
         "path": "swiftc",
         "extraCLIOptions": [
             "-Xfrontend", "-enable-cross-import-overlays",
+            "-package-name", "xtool-package",
             {XLINKER_LIBS}
         ]
     }
