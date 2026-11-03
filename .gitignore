@@ -33,3 +33,7 @@ Package.swift.build/
 *.cer
 identities/
 
+*.swiftsourceinfo
+*.swiftmodule
+*.swiftdoc
+target-release/
