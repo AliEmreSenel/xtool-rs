@@ -14,9 +14,10 @@
 //! tool from the bytes measured in Apple's own catalogs; the compiler lives
 //! in [`crate::actool`]. Metal sources are compiled by `metal` and the
 //! results linked into a `.metallib` by `metallib`, from the archive layout
-//! measured in Apple's own metallibs ([`crate::metal`]). Interface files
-//! stay Apple's `ibtool`'s own: a build that needs one fails, naming the
-//! tool and the file, and the bundle stays unbuilt rather than false.
+//! measured in Apple's own metallibs ([`crate::metal`]). Interface files are
+//! compiled by `ibtool`, which stands here as the real compiler, from the
+//! NIBArchive container measured in Apple's own compiled interfaces; the
+//! compiler lives in [`crate::ibtool`].
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -29,9 +30,10 @@ use crate::{Error, Result};
 /// frontend here: a script in the package root execs the build's own program
 /// under the tool's name, so any program — SwiftBuild, a shell, a person at
 /// a terminal — can run the tool from the command line, and the build has no
-/// per-step special handler. The tool that carries no real compiler
-/// (`ibtool`) stands in no root: no stub lies where it would stand.
-pub const TOOLS: [&str; 4] = ["xcstringstool", "actool", "metal", "metallib"];
+/// per-step special handler. Every tool carries a real compiler: the
+/// interface tool compiles a storyboard to a `.storyboardc` and a xib to a
+/// `.nib`, in the container [`crate::nib`] measures.
+pub const TOOLS: [&str; 5] = ["xcstringstool", "actool", "metal", "metallib", "ibtool"];
 
 /// The compiler's own version, as the probe prints it.
 const VERSION: &str = "xcstringstool version xtool-1.0\n";
@@ -106,16 +108,17 @@ pub fn run(tool: &str, args: &[String]) -> Result<()> {
             return crate::metal::run_link(args);
         }
         "ibtool" => {
-            return Err(Error::msg(
-                "ibtool: this host carries no interface compiler: a \
-                 storyboard is compiled by ibtool alone",
-            ));
+            if args.iter().any(|arg| arg == "--version") {
+                print!("{}", crate::ibtool::IBTOOL_VERSION);
+                return Ok(());
+            }
+            return crate::ibtool::run(args);
         }
         "xcstringstool" => {}
         _ => {
             return Err(Error::msg(format!(
-                "no tool answers as {tool}: an interface needs Apple's ibtool, \
-                 which this host does not carry"
+                "no tool answers as {tool}: xtool carries a compiler for \
+                 every name in TOOLS"
             )));
         }
     }
@@ -549,13 +552,12 @@ mod tests {
         assert!(file.is_file());
         let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
         assert_eq!(mode & 0o111, 0o111, "executable");
-        // The asset compiler and the Metal tools stand beside the string
-        // compiler; the interface compiler is not carried, and no stub
-        // lies where it would stand.
+        // The asset compiler, the Metal tools and the interface compiler
+        // stand beside the string compiler: every carried tool stands.
         assert!(root.join("actool").is_file());
         assert!(root.join("metal").is_file());
         assert!(root.join("metallib").is_file());
-        assert!(!root.join("ibtool").exists());
+        assert!(root.join("ibtool").is_file());
     }
 
     #[test]
@@ -566,19 +568,35 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_the_host_carries_nothing_for_answers_that_it_carries_nothing() {
-        let error = run(
+    fn an_interface_compiles_under_the_tools_own_name() {
+        // The tool the build spawns compiles for real: a xib's archive is
+        // the container, read back by the reader that measures it.
+        let dir = temp("ibtool");
+        let input = dir.join("Cell.xib");
+        std::fs::write(
+            &input,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+    <objects>
+        <tableViewCell id="KGk-i7-Jjw"><subviews>
+            <label id="Kf8-0T-3Hb"><string key="text">Hello</string></label>
+        </subviews></tableViewCell>
+    </objects>
+</document>"#,
+        )
+        .expect("write");
+        let out = dir.join("Cell.nib");
+        run(
             "ibtool",
             &[
                 "--compile".to_owned(),
-                "Main.nib".to_owned(),
-                "Main.storyboard".to_owned(),
+                out.display().to_string(),
+                input.display().to_string(),
             ],
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("ibtool"), "{error}");
-        assert!(error.contains("interface compiler"), "{error}");
+        .expect("compiles");
+        let archive = crate::nib::Archive::read(&std::fs::read(&out).expect("nib")).expect("reads");
+        assert!(archive.objects >= 2, "objects: {}", archive.objects);
     }
 
     #[test]
@@ -712,11 +730,12 @@ mod tests {
     }
 
     #[test]
-    fn an_interface_tool_answers_nothing() {
-        // The format ibtool owns is not compiled here: the build hears it,
-        // and fails.
+    fn an_interface_tool_names_the_interface_it_needs() {
+        // The compiler is carried; with no document to compile it names
+        // what it needs.
         let error = run("ibtool", &[]).unwrap_err().to_string();
         assert!(error.contains("ibtool"), "{error}");
+        assert!(error.contains("interface"), "{error}");
     }
 
     #[test]

@@ -20,14 +20,13 @@
 //! The build's tools are the frontends xtool answers at each tool's own
 //! name: an asset catalog is compiled by spawning `actool`, a Metal source
 //! by spawning `metal`, the modules `metallib` links into the bundle's
-//! `.metallib`, an interface file by spawning `ibtool`. A step is a spawn of
-//! the tool, not a handler of its own, so the wall a tool carries - `ibtool`
-//! compiles no interface on this host - reaches the build as the tool's own
-//! answer, and any program can run the same tool from a shell. Nothing is
-//! faked: a build that needs a tool the host does not carry stops rather
-//! than shipping an empty product. `actool`, `metal`, `metallib`,
-//! `xcstringstool` and `genstrings` are implemented here for real, from
-//! measured bytes.
+//! `.metallib`, an interface file by spawning `ibtool`, which compiles a
+//! storyboard to a `.storyboardc` and a xib to a `.nib` ([`crate::ibtool`]).
+//! A step is a spawn of the tool, not a handler of its own, and any program
+//! can run the same tool from a shell. Nothing is faked: a build that needs
+//! a tool the host does not carry stops rather than shipping an empty
+//! product. `actool`, `metal`, `metallib`, `ibtool`, `xcstringstool` and
+//! `genstrings` are implemented here for real, from measured bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -42,8 +41,8 @@ use serde::Deserialize;
 use crate::intents;
 use crate::pack::{self, AppBundle};
 use crate::pbxproj::{
-    self, Dependency, FileType, Link, Phase, Project, Requirement, Rule, Settings, Source, Target,
-    TargetKind,
+    self, Dependency, FileType, Link, Phase, Project, Requirement, Resource, Rule, Settings,
+    Source, Target, TargetKind,
 };
 use crate::plistx::{dict_with, DictExt};
 use crate::resourcetools;
@@ -1287,6 +1286,10 @@ struct Context<'a> {
     /// The app icon actool compiled from the target's asset catalog, which
     /// keys the bundle's `CFBundleIcons`.
     asset_icon: Option<String>,
+    /// The keys the interface compiles left for the bundle, from each
+    /// tool's partial Info.plist. An iOS interface adds none; a tool that
+    /// names bundle keys has them merged before the plist is completed.
+    interface_keys: Dictionary,
     /// The program the build spawns its tool frontends as - the xtool
     /// binary. A library user with no program runs the same tool code in
     /// process.
@@ -1397,6 +1400,7 @@ impl<'a> Context<'a> {
             projects: BTreeMap::new(),
             producers: Producers::new(),
             asset_icon: None,
+            interface_keys: Dictionary::new(),
             tool_program: request.tool_program.clone(),
             air: Vec::new(),
             products,
@@ -3817,10 +3821,8 @@ fi
 
     /// The resources phase: files copied into the bundle. An asset catalog
     /// is compiled by actool into the bundle's `Assets.car`, and the app icon
-    /// the build names keys its `CFBundleIcons`; a storyboard needs ibtool,
-    /// which this host does not carry, so a target with one fails its build
-    /// naming the tool and the file, instead of shipping a bundle whose
-    /// resources are missing.
+    /// the build names keys its `CFBundleIcons`; a storyboard and a xib are
+    /// compiled by ibtool into the bundle's `.storyboardc` and `.nib`.
     fn copy_resources(
         &mut self,
         target: &Target,
@@ -3832,25 +3834,11 @@ fi
         for resource in target.resources(settings) {
             match resource.kind {
                 FileType::AssetCatalog => catalogs.push(resource.path.clone()),
-                // A storyboard needs ibtool; copying the source in would
-                // ship a file the app cannot read. ibtool answers for the
-                // interface compiler this host does not carry.
+                // An interface is compiled by ibtool: a xib becomes a
+                // `.nib`, a storyboard a `.storyboardc`, inside the bundle
+                // and its locale directory.
                 FileType::Other if is_storyboard(&resource.path) => {
-                    let out = dir.join(
-                        resource
-                            .path
-                            .with_extension("nib")
-                            .file_name()
-                            .unwrap_or_default(),
-                    );
-                    self.spawn_tool(
-                        "ibtool",
-                        &[
-                            "--compile".to_owned(),
-                            out.display().to_string(),
-                            resource.path.display().to_string(),
-                        ],
-                    )?;
+                    self.compile_interface(&resource, settings, dir, work)?;
                 }
                 // A product reference is a build's output, not an input.
                 FileType::Product => {}
@@ -3877,6 +3865,91 @@ fi
         // Every catalog of the target compiles into one car.
         if !catalogs.is_empty() {
             self.compile_catalogs(&catalogs, dir, work, settings)?;
+        }
+        Ok(())
+    }
+
+    /// Compile one interface with ibtool: the flags are the ones Apple's
+    /// iOS compiles carry - the module the target's product names, the
+    /// platform, the deployment target, the device families - and the keys
+    /// the partial plist it leaves behind join the bundle. A xib compiles
+    /// to `<name>.nib`, a storyboard to `<name>.storyboardc`, inside the
+    /// bundle's locale directory when the resource carries one.
+    fn compile_interface(
+        &mut self,
+        resource: &Resource,
+        settings: &Settings,
+        dir: &Path,
+        work: &Path,
+    ) -> Result<()> {
+        // Xcode warns about a missing resource and builds on.
+        if !resource.path.exists() {
+            self.warn(format!("resource not found: {}", resource.path.display()));
+            return Ok(());
+        }
+        let dir = match &resource.locale {
+            Some(locale) => {
+                let dir = dir.join(format!("{locale}.lproj"));
+                std::fs::create_dir_all(&dir)?;
+                dir
+            }
+            None => dir.to_path_buf(),
+        };
+        let stem = resource
+            .path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let module = module_name(
+            &settings
+                .get("PRODUCT_MODULE_NAME")
+                .unwrap_or_else(|| settings.product_name()),
+        );
+        let mut args: Vec<String> = vec![
+            "--errors".to_owned(),
+            "--warnings".to_owned(),
+            "--notices".to_owned(),
+            "--platform".to_owned(),
+            settings
+                .get("SDKROOT")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "iphoneos".to_owned()),
+            "--module".to_owned(),
+            module,
+            "--auto-activate-custom-fonts".to_owned(),
+            "--minimum-deployment-target".to_owned(),
+            settings.deployment_target(),
+        ];
+        let families = settings
+            .get("TARGETED_DEVICE_FAMILY")
+            .unwrap_or_else(|| "1,2".to_owned());
+        for device in target_devices(&families) {
+            args.extend(["--target-device".to_owned(), device]);
+        }
+        let partial = work.join(format!("{stem}-PartialInfo.plist"));
+        args.extend([
+            "--output-partial-info-plist".to_owned(),
+            partial.display().to_string(),
+        ]);
+        if resource.path.extension().is_some_and(|e| e == "storyboard") {
+            args.extend([
+                "--compilation-directory".to_owned(),
+                dir.display().to_string(),
+            ]);
+        } else {
+            args.extend([
+                "--compile".to_owned(),
+                dir.join(format!("{stem}.nib")).display().to_string(),
+            ]);
+        }
+        args.push(resource.path.display().to_string());
+        self.spawn_tool("ibtool", &args)?;
+        // The keys the compile leaves join the bundle's plist. An iOS
+        // interface adds none - the measured partial is the empty dict -
+        // and a tool that names keys has them merged.
+        for (key, value) in read_plist_file(&partial)? {
+            self.interface_keys.insert(key, value);
         }
         Ok(())
     }
@@ -3992,6 +4065,11 @@ fi
         package: PackageType,
     ) -> Result<Dictionary> {
         let mut plist = self.read_plist(settings, work)?;
+        // The keys the interface compiles left join the bundle: an iOS
+        // interface adds none, the measure says, and the merge is a no-op.
+        for (key, value) in &self.interface_keys {
+            plist.insert(key.clone(), value.clone());
+        }
         // The icon actool compiled from the target's asset catalog, when the
         // build named one, keys the bundle's CFBundleIcons.
         finish_plist(
@@ -5200,6 +5278,25 @@ fn write_script(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The device families a build targets, as ibtool names them:
+/// `TARGETED_DEVICE_FAMILY`'s numbers - 1 iPhone, 2 iPad, 3 Apple TV,
+/// 4 Car Play, 7 vision. Xcode's projects carry "1,2" for an iPhone and
+/// iPad app, and that pair is the default when the key is absent.
+fn target_devices(families: &str) -> Vec<String> {
+    families
+        .split(',')
+        .filter_map(|family| match family.trim() {
+            "1" => Some("iphone"),
+            "2" => Some("ipad"),
+            "3" => Some("appleTV"),
+            "4" => Some("carPlay"),
+            "7" => Some("vision"),
+            _ => None,
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A storyboard or XIB, which needs `ibtool`.
 fn is_storyboard(path: &Path) -> bool {
     matches!(
@@ -6227,10 +6324,22 @@ mod tests {
     }
 
     #[test]
-    fn storyboards_are_the_thing_ibtool_is_needed_for() {
+    fn storyboards_are_the_interfaces_ibtool_compiles() {
         assert!(is_storyboard(Path::new("/app/Terminal.storyboard")));
         assert!(is_storyboard(Path::new("/app/About.xib")));
         assert!(!is_storyboard(Path::new("/app/icon.png")));
+    }
+
+    #[test]
+    fn the_targeted_families_become_ibtools_device_flags() {
+        assert_eq!(target_devices("1,2"), ["iphone", "ipad"]);
+        assert_eq!(target_devices("2"), ["ipad"]);
+        assert_eq!(
+            target_devices("1,2,3,4,7"),
+            ["iphone", "ipad", "appleTV", "carPlay", "vision"]
+        );
+        // A family ibtool does not know names no device.
+        assert!(target_devices("5").is_empty());
     }
 
     #[test]
