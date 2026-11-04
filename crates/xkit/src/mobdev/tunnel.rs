@@ -33,8 +33,8 @@ use crate::{Error, Result};
 /// An IPv6 header is fixed at 40 bytes; the payload length is bytes 4 and 5.
 const IPV6_HEADER: usize = 40;
 
-/// 0.11 has no ephemeral allocation; connections take the first dynamic port
-/// and the next one gets the next.
+/// 0.11 has no ephemeral allocation; every connection takes the next free
+/// dynamic port, so the device sees a fresh 4-tuple each time.
 const FIRST_LOCAL_PORT: u16 = 49152;
 
 /// The tunnel stream as a network device: one IPv6 packet per frame.
@@ -283,6 +283,8 @@ pub struct Net {
     iface: Interface,
     sockets: SocketSet<'static>,
     gateway: Ipv6Address,
+    /// The local port the next connection takes.
+    next_port: u16,
 }
 
 impl Net {
@@ -318,6 +320,7 @@ impl Net {
             iface,
             sockets: SocketSet::new(vec![]),
             gateway,
+            next_port: FIRST_LOCAL_PORT,
         })
     }
 
@@ -328,13 +331,23 @@ impl Net {
             tcp::SocketBuffer::new(vec![0u8; 1 << 16]),
         );
         let handle = self.sockets.add(socket);
+        // Every connection takes its own local port: a connect that reuses
+        // the port of a session the device is still closing is a 4-tuple it
+        // drops without an answer (measured: the third connect of one tunnel
+        // session stalls in SYN-SENT).
+        let local = self.next_port;
+        self.next_port = if self.next_port == u16::MAX {
+            FIRST_LOCAL_PORT
+        } else {
+            self.next_port + 1
+        };
         let remote = IpEndpoint::new(IpAddress::Ipv6(self.gateway), port);
         self.iface
             .poll(Instant::now(), &mut self.device, &mut self.sockets);
         {
             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
             socket
-                .connect(self.iface.context(), remote, FIRST_LOCAL_PORT)
+                .connect(self.iface.context(), remote, local)
                 .map_err(|e| Error::msg(format!("the tunnel refused the connect: {e}")))?;
         }
         let deadline = Wall::now() + Duration::from_secs(10);
@@ -361,6 +374,24 @@ impl Net {
 pub struct Conn<'a> {
     net: &'a mut Net,
     handle: SocketHandle,
+}
+
+impl Drop for Conn<'_> {
+    fn drop(&mut self) {
+        // Hand the connection back: close it, pump the FIN out, and remove
+        // the socket. A connection that is only forgotten stays open on the
+        // device's side -- the tunnel's daemon limits how many it proxies at
+        // once, and the next SYN is dropped without an answer (measured: the
+        // third connect of one tunnel session stalls in SYN-SENT).
+        self.net.sockets.get_mut::<tcp::Socket>(self.handle).close();
+        for _ in 0..40 {
+            let _ =
+                self.net
+                    .iface
+                    .poll(Instant::now(), &mut self.net.device, &mut self.net.sockets);
+        }
+        let _ = self.net.sockets.remove(self.handle);
+    }
 }
 
 impl Conn<'_> {

@@ -1,4 +1,5 @@
-//! The RemoteXPC handshake on the RSD port, and the manifest behind it.
+//! The RemoteXPC handshake on the RSD port, the manifest behind it, and the
+//! endpoint request the RemoteXPC services open on.
 //!
 //! Frame order, from the reference client's `_do_handshake` (which matches what
 //! devicectl emits -- the daemon checks it and drops connections that skip
@@ -11,8 +12,15 @@
 //!
 //! The device answers with peer info, then streams the service manifest:
 //! XPC dictionaries whose `Services` entry maps a service name to its port
-//! (`ServerProperties.Port`). Each frame's DATA on stream 1 is one wrapper,
-//! and the wrappers concatenate: parse what decodes, keep the rest.
+//! (`Port`). Each frame's DATA on stream 1 is one wrapper, and the wrappers
+//! concatenate: parse what decodes, keep the rest.
+//!
+//! A service flagged `UsesRemoteXPC` is not reachable on that port: the
+//! socket is its shim's lockdown relay, which takes the RSD check-in and
+//! then closes on the service's own first packet (measured on iPhone 13 /
+//! iOS 27.0 with the AFC shim). The service itself opens on a private
+//! endpoint, ordered by the XPC `connect` request ([`start_service`]); the
+//! endpoint socket is the bare service, no check-in.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,11 +49,13 @@ const INIT_HANDSHAKE: u32 = 0x400_001;
 /// How long the manifest burst may idle before the read is done.
 const MANIFEST_IDLE: Duration = Duration::from_secs(4);
 
-/// One service from the manifest: its name and the port it lives on.
+/// One service from the manifest: its name, the port its shim lives on,
+/// and whether the service itself sits behind a RemoteXPC endpoint.
 #[derive(Debug, Clone)]
 pub struct Service {
     pub name: String,
     pub port: u16,
+    pub remote_xpc: bool,
 }
 
 /// Handshake with the device's RSD and collect the service manifest.
@@ -63,6 +73,105 @@ pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Ser
         }
     }
 
+    let mut buffer = control_open(&mut stream, peer_uuid)?;
+
+    // The manifest arrives as a burst of dictionaries; the burst ends when
+    // the device goes quiet.
+    let mut xpc = Vec::new();
+    let mut services = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut idle = Instant::now();
+    while idle.elapsed() < MANIFEST_IDLE {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                idle = Instant::now();
+                buffer.extend_from_slice(&chunk[..n]);
+                let (frames, rest) = h2::decode(&buffer);
+                buffer = rest;
+                for frame in frames {
+                    if frame.kind == Frame::Data && frame.stream == ROOT {
+                        xpc.extend_from_slice(&frame.body);
+                        while let Ok((wrapper, left)) = Wrapper::decode(&xpc) {
+                            xpc = left;
+                            collect(&wrapper.payload, &mut services);
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    services.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(services)
+}
+
+/// Order one RemoteXPC service's private endpoint over a fresh control
+/// stream (the reference client's `start_service`): the `connect` request answers with an
+/// `Endpoint` dictionary whose `Port` is the service, bare, on the tunnel.
+pub fn start_service(net: &mut Net, port: u16, peer_uuid: [u8; 16], service: &str) -> Result<u16> {
+    let mut stream = net.connect(port)?;
+    let mut buffer = control_open(&mut stream, peer_uuid)?;
+    let mut request = Wrapper::request(
+        1,
+        Xpc::Dict(vec![
+            ("Request".into(), Xpc::String("connect".into())),
+            (
+                "Endpoint".into(),
+                Xpc::Dict(vec![
+                    ("Service".into(), Xpc::String(service.into())),
+                    ("Type".into(), Xpc::String("host".into())),
+                ]),
+            ),
+        ]),
+        true,
+    );
+    // The daemon's own flags for this request (the reference client's `start_service`):
+    // always-set, data-present (0x40) and async messaging. The codec's
+    // request builder calls 0x100 the data flag, which is the manifest's
+    // rule; the connect request writes the daemon's number.
+    request.flags = 0x10041;
+    stream.write_all(&data_frame(ROOT, &request.encode()))?;
+    stream.flush()?;
+
+    // The answer rides the same stream as the handshake's peer info: read
+    // the wrappers until one names an endpoint.
+    let mut xpc = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut idle = Instant::now();
+    while idle.elapsed() < MANIFEST_IDLE {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                idle = Instant::now();
+                buffer.extend_from_slice(&chunk[..n]);
+                let (frames, rest) = h2::decode(&buffer);
+                buffer = rest;
+                for frame in frames {
+                    if frame.kind == Frame::Data && frame.stream == ROOT {
+                        xpc.extend_from_slice(&frame.body);
+                        while let Ok((wrapper, left)) = Wrapper::decode(&xpc) {
+                            xpc = left;
+                            if let Some(found) = endpoint_port(&wrapper.payload) {
+                                return Ok(found);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    Err(Error::Message(format!(
+        "the device gave no endpoint for {service}"
+    )))
+}
+
+/// The handshake on a connected control stream: the opening frames, the
+/// SETTINGS answer, and the handshake dictionary at message id 1. The bytes
+/// read past the SETTINGS ACK come back with the stream's own reader, so the
+/// caller's first read sees them.
+fn control_open(stream: &mut Conn<'_>, peer_uuid: [u8; 16]) -> Result<Vec<u8>> {
     // XTOOL_RSD_DEBUG writes the opening one frame at a time and prints the
     // device's last answer between: the daemon cancels on a specific frame,
     // and that frame is what it rejects.
@@ -138,42 +247,31 @@ pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Ser
     let handshake = Wrapper::request(1, handshake_dict(peer_uuid), false);
     stream.write_all(&data_frame(ROOT, &handshake.encode()))?;
     stream.flush()?;
+    Ok(buffer)
+}
 
-    // The manifest arrives as a burst of dictionaries; the burst ends when
-    // the device goes quiet.
-    let mut xpc = Vec::new();
-    let mut services = Vec::new();
-    let mut idle = Instant::now();
-    while idle.elapsed() < MANIFEST_IDLE {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                idle = Instant::now();
-                buffer.extend_from_slice(&chunk[..n]);
-                let (frames, rest) = h2::decode(&buffer);
-                buffer = rest;
-                for frame in frames {
-                    if frame.kind == Frame::Data && frame.stream == ROOT {
-                        xpc.extend_from_slice(&frame.body);
-                        while let Ok((wrapper, left)) = Wrapper::decode(&xpc) {
-                            xpc = left;
-                            collect(&wrapper.payload, &mut services);
-                        }
-                    }
-                }
-            }
-            Err(_) => {}
-        }
+/// The `Endpoint.Port` of one reply dictionary, when it names one.
+fn endpoint_port(payload: &Option<Xpc>) -> Option<u16> {
+    let Some(Xpc::Dict(entries)) = payload else {
+        return None;
+    };
+    let Xpc::Dict(endpoint) = &entries.iter().find(|(key, _)| key == "Endpoint")?.1 else {
+        return None;
+    };
+    match &endpoint.iter().find(|(key, _)| key == "Port")?.1 {
+        Xpc::UInt64(port) => u16::try_from(*port).ok(),
+        Xpc::String(text) => text.parse().ok(),
+        _ => None,
     }
-    services.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(services)
 }
 
 /// The RSD gate every lockdown-style service socket wants first
 /// (the reference client `remote_service_discovery.py:327-360`): the check-in plist, the
 /// answer, and the `StartService` announcement that follows. Only after
 /// this does the service's own protocol (AFC, and so the crash reports)
-/// start answering.
+/// start answering. RemoteXPC services take the check-in on their shim and
+/// answer it happily, then close: they live on their endpoint instead
+/// ([`start_service`]).
 pub fn checkin(stream: &mut Conn<'_>) -> Result<()> {
     send_plist(
         stream,
@@ -184,12 +282,18 @@ pub fn checkin(stream: &mut Conn<'_>) -> Result<()> {
         ),
     )?;
     let reply = recv_plist(stream)?;
+    if std::env::var("XTOOL_RSD_DEBUG").is_ok() {
+        eprintln!("rsd: checkin reply: {reply:?}");
+    }
     if plist_str(&reply, "Request") != "RSDCheckin" {
         return Err(Error::Message(
             "the service did not answer the RSD check-in".into(),
         ));
     }
     let start = recv_plist(stream)?;
+    if std::env::var("XTOOL_RSD_DEBUG").is_ok() {
+        eprintln!("rsd: checkin start: {start:?}");
+    }
     if plist_str(&start, "Request") != "StartService" {
         return Err(Error::Message(
             "the service did not announce StartService after the check-in".into(),
@@ -217,20 +321,11 @@ fn plist_str(value: &plist::Value, key: &str) -> String {
 /// A plist framed the way the lockdown services frame them: a big-endian
 /// u32 length, then the XML.
 fn send_plist(stream: &mut Conn<'_>, xml: &str) -> Result<()> {
-    stream.write_all(&(xml.len() as u32).to_be_bytes())?;
-    stream.write_all(xml.as_bytes())?;
-    stream.flush()?;
-    Ok(())
+    super::send_frame(stream, xml.as_bytes())
 }
 
 fn recv_plist(stream: &mut Conn<'_>) -> Result<plist::Value> {
-    let mut head = [0u8; 4];
-    stream.read_exact(&mut head)?;
-    let len = u32::from_be_bytes(head) as usize;
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body)?;
-    plist::Value::from_reader(std::io::Cursor::new(body))
-        .map_err(|e| Error::Message(format!("the service sent no plist: {e}")))
+    super::recv_plist(stream)
 }
 
 /// Take the `Services` entry out of one XPC reply dictionary.
@@ -249,12 +344,18 @@ fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
             let Xpc::Dict(fields) = spec else {
                 continue;
             };
-            if std::env::var("XTOOL_RSD_DEBUG").is_ok() && services.is_empty() {
+            if std::env::var("XTOOL_RSD_DEBUG").is_ok()
+                && (services.is_empty()
+                    || name.contains("afc")
+                    || name.contains("installation_proxy")
+                    || name.contains("debugproxy"))
+            {
                 // One service, whole: the port's home and type are measured,
                 // not guessed (the first run printed :0 for every service).
                 eprintln!("rsd: entry {name} = {spec:?}");
             }
             let mut port = 0u16;
+            let mut remote_xpc = false;
             for (field, value) in fields {
                 // Measured on iPhone 13 / iOS 27.0: the entry has no
                 // ServerProperties, and the port sits at the top level as
@@ -269,13 +370,24 @@ fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
                         }
                         _ => {}
                     },
-                    "ServerProperties" => {
+                    "Properties" => {
                         if let Xpc::Dict(properties) = value {
                             for (p, v) in properties {
-                                if p == "Port" {
-                                    if let Xpc::UInt64(number) = v {
-                                        port = *number as u16;
+                                match p.as_str() {
+                                    "Port" => {
+                                        if let Xpc::UInt64(number) = v {
+                                            port = *number as u16;
+                                        }
                                     }
+                                    // The flag that chooses the door: a
+                                    // RemoteXPC service opens on its
+                                    // endpoint, not on the manifest port.
+                                    "UsesRemoteXPC" => {
+                                        if let Xpc::Bool(yes) = v {
+                                            remote_xpc = *yes;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -286,7 +398,53 @@ fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
             services.push(Service {
                 name: name.clone(),
                 port,
+                remote_xpc,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_entry_names_the_remote_xpc_flag() {
+        // Measured on iPhone 13 / iOS 27.0: every entry carries
+        // `Properties.UsesRemoteXPC` -- the shim services true, the plain
+        // lockdown ones false.
+        let services = Xpc::Dict(vec![(
+            "Services".into(),
+            Xpc::Dict(vec![(
+                "com.apple.afc.shim.remote".into(),
+                Xpc::Dict(vec![
+                    (
+                        "Properties".into(),
+                        Xpc::Dict(vec![("UsesRemoteXPC".into(), Xpc::Bool(true))]),
+                    ),
+                    ("Port".into(), Xpc::String("55108".into())),
+                ]),
+            )]),
+        )]);
+        let mut out = Vec::new();
+        collect(&Some(services), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "com.apple.afc.shim.remote");
+        assert_eq!(out[0].port, 55108);
+        assert!(out[0].remote_xpc);
+    }
+
+    #[test]
+    fn the_endpoint_port_is_a_number_in_its_dictionary() {
+        let reply = Xpc::Dict(vec![
+            ("Error".into(), Xpc::String(String::new())),
+            (
+                "Endpoint".into(),
+                Xpc::Dict(vec![("Port".into(), Xpc::UInt64(55109))]),
+            ),
+        ]);
+        assert_eq!(endpoint_port(&Some(reply)), Some(55109));
+        let other = Xpc::Dict(vec![("PeerInfo".into(), Xpc::String("hello".into()))]);
+        assert_eq!(endpoint_port(&Some(other)), None);
     }
 }

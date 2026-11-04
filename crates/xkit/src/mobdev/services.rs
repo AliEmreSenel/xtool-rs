@@ -7,7 +7,6 @@
 //! binary framing for files.
 
 use std::io::{Read, Write};
-use std::path::Path;
 
 use plist::{Dictionary, Value};
 
@@ -282,8 +281,12 @@ fn afc_error(code: u64) -> &'static str {
 }
 
 /// installation_proxy: install, uninstall, browse and lookup apps.
-pub struct InstallationProxy {
-    stream: Stream,
+///
+/// The protocol is the plist loop, and it runs over both streams that
+/// reach the service: lockdownd's [`Stream`] and the tunnel's `Conn` of
+/// the manifest's `…installation_proxy.shim.remote` port.
+pub struct InstallationProxy<S = Stream> {
+    stream: S,
 }
 
 impl InstallationProxy {
@@ -292,17 +295,51 @@ impl InstallationProxy {
             stream: client.start_service(SVC_INSTALLATION, false)?,
         })
     }
+}
+
+impl<S: Read + Write> InstallationProxy<S> {
+    /// The service on a raw stream: the tunnel's Conn of its shim port.
+    pub fn over(stream: S) -> InstallationProxy<S> {
+        InstallationProxy { stream }
+    }
 
     fn send(&mut self, command: &Dictionary) -> Result<()> {
-        self.stream.send_plist(&Value::Dictionary(command.clone()))
+        // The command as binary plist: the reference client's `send_plist` writes
+        // `plist.dumps(data)`, which defaults to FMT.BINARY, and the tunnel
+        // shim's daemon closes the stream unread on an XML command
+        // (measured: Install as XML gets no reply at all). The framing --
+        // the big-endian length, then the payload -- is the same.
+        let mut bytes = Vec::new();
+        Value::Dictionary(command.clone())
+            .to_writer_binary(&mut bytes)
+            .map_err(|e| Error::Message(format!("the command does not encode: {e}")))?;
+        super::send_frame(&mut self.stream, &bytes)
     }
 
     /// Run a command, calling `status` for every progress reply, until the
     /// device reports Complete.
     fn perform(&mut self, command: &Dictionary, mut status: impl FnMut(&Dictionary)) -> Result<()> {
+        if std::env::var("XTOOL_RSD_DEBUG").is_ok() {
+            // The exact command the daemon stops answering (measured:
+            // Install as XML gets no reply at all).
+            let xml = crate::plistx::encode_xml(&Value::Dictionary(command.clone()))?;
+            eprintln!("inst: request {}", String::from_utf8_lossy(&xml));
+        }
         self.send(command)?;
         loop {
-            let reply = self.stream.recv_plist()?;
+            let reply = match super::recv_plist(&mut self.stream) {
+                Ok(reply) => reply,
+                // Measured on iPhone 13 / iOS 27.0: installation_proxy
+                // closes the connection without a word on a package it
+                // refuses (the probe appex); one it can read answers an
+                // Error plist. The close is the refusal -- name it.
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(Error::Message(
+                        "the device refused the package and closed the install".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
             let dict = plistx::expect_dict(reply)?;
             match dict.str("Status").unwrap_or("") {
                 "Complete" => return Ok(()),
@@ -331,7 +368,7 @@ impl InstallationProxy {
         }))?;
         let mut apps = Vec::new();
         loop {
-            let reply = self.stream.recv_plist()?;
+            let reply = super::recv_plist(&mut self.stream)?;
             let dict = plistx::expect_dict(reply)?;
             // iOS 27.0 streams the list in chunks under `CurrentList`
             // (measured: CurrentIndex/CurrentAmount/CurrentList, Status
@@ -378,7 +415,7 @@ impl InstallationProxy {
             }
         }))?;
         loop {
-            let reply = self.stream.recv_plist()?;
+            let reply = super::recv_plist(&mut self.stream)?;
             let dict = plistx::expect_dict(reply)?;
             if let Some(apps) = dict.dict("LookupResult") {
                 return Ok(apps.clone());
@@ -401,6 +438,10 @@ impl InstallationProxy {
         self.perform(
             &plistx::dict_of(|d| {
                 d.insert("Command".into(), Value::from("Install"));
+                // The reference client's `send_package` always sends the options dictionary
+                // with the command (`installation_proxy.py:350-356`), empty
+                // when the caller passed none.
+                d.insert("ClientOptions".into(), Value::Dictionary(Dictionary::new()));
                 d.insert("PackagePath".into(), Value::from(device_path));
             }),
             status,
@@ -432,43 +473,11 @@ impl InstallationProxy {
 }
 
 /// Where an `.ipa` is staged on the device before installation. Xtool uses
-/// `/PublicStaging` (AFC's root), which installation_proxy can read.
+/// `/PublicStaging` (AFC's root), which installation_proxy can read; the
+/// staged file keeps the `.ipa` suffix of the reference client's own staging names
+/// (`/PublicStaging/the reference client/<uuid>.ipa`).
 pub const STAGING_DIR: &str = "/PublicStaging";
-pub const STAGING_FILE: &str = "/PublicStaging/XTool-App";
-
-/// Upload `local` to the device and install it, removing the staging copy
-/// afterwards.
-pub fn install_ipa(
-    afc: &mut Afc,
-    inst: &mut InstallationProxy,
-    local: &Path,
-    mut status: impl FnMut(&Dictionary),
-) -> Result<()> {
-    let data = std::fs::read(local)
-        .map_err(|e| Error::msg(format!("cannot read {}: {e}", local.display())))?;
-    // iOS 17+ removed the staging channel this flow needs. Measured on
-    // iOS 27.0: com.apple.afc hands out a port and answers nothing —
-    // GET_DEVINFO closes the stream, READ_DIR and GET_FILE_INFO are silent —
-    // and the modern staging service (com.apple.mobile.installcoordinationd)
-    // is InvalidService over lockdown. Name that wall, not a read EOF.
-    let staged = afc.exists(STAGING_DIR).map_err(|e| {
-        Error::msg(format!(
-            "the device's AFC service did not answer ({e}); iOS 17+ staged installs \
-             need the RemoteXPC tunnel, which xtool does not speak"
-        ))
-    })?;
-    if !staged {
-        afc.make_dir(STAGING_DIR)?;
-    }
-    if afc.exists(STAGING_FILE)? {
-        afc.remove_all(STAGING_FILE)?;
-    }
-    afc.write_file(STAGING_FILE, &data)?;
-    let result = inst.install(STAGING_FILE, &mut status);
-    // Always clean up the staged copy, even when the install failed.
-    let _ = afc.remove_all(STAGING_FILE);
-    result
-}
+pub const STAGING_FILE: &str = "/PublicStaging/XTool-App.ipa";
 
 /// mobile_image_mounter: developer disk images and the developer mode flag.
 pub struct ImageMounter {

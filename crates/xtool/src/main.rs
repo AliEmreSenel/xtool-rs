@@ -1772,24 +1772,43 @@ async fn devices(conn: Connection, wait: bool) -> Result<()> {
     Ok(())
 }
 
-/// Connect, upload and install, printing the device's progress percentage.
+/// Connect, upload and install over the tunnel, printing the device's
+/// progress. iOS 17+ moved both services behind it (measured on iOS 27.0:
+/// lockdown's AFC hands out a port and answers nothing; the manifest's afc
+/// and installation_proxy shims carry the staged install).
 async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
     on_device(move || {
-        let mut client = mobdev::Lockdown::connect(udid.as_deref())?;
-        println!(
-            "Installing to device: {} (udid: {})",
-            client.device_name(),
-            client.udid()
-        );
-        let mut afc = mobdev::services::Afc::start(&mut client)?;
-        let mut inst = mobdev::services::InstallationProxy::start(&mut client)?;
-        mobdev::services::install_ipa(&mut afc, &mut inst, &path, |status| {
-            if let Some(percent) = status.get("PercentComplete").and_then(|v| v.as_real()) {
-                print!("\rinstalling: {:.0}%", percent);
+        let data = std::fs::read(&path)
+            .map_err(|e| Error::Message(format!("cannot read {}: {e}", path.display())))?;
+        with_tunnel(udid.as_deref(), &mut |net, services| {
+            // Stage first: installation_proxy reads the package from AFC's
+            // root. The tunnel carries one connection at a time (a `Conn`
+            // borrows the whole stack), so the services take it in turn.
+            {
+                let mut afc = mobdev::afc::Afc::new(open_service(net, services, SVC_AFC)?);
+                if !afc.exists(mobdev::services::STAGING_DIR)? {
+                    afc.make_dir(mobdev::services::STAGING_DIR)?;
+                }
+                let _ = afc.remove_all(mobdev::services::STAGING_FILE);
+                afc.write_file(mobdev::services::STAGING_FILE, &data)?;
             }
+            let result = {
+                let stream = open_service(net, services, SVC_INSTALLATION)?;
+                let mut inst = mobdev::services::InstallationProxy::over(stream);
+                inst.install(mobdev::services::STAGING_FILE, |status| {
+                    if let Some(percent) = status.get("PercentComplete").and_then(|v| v.as_real()) {
+                        print!("\rinstalling: {:.0}%", percent);
+                    }
+                })
+            };
+            // Clean up the staged copy, through a fresh file connection.
+            // Best effort: the install's own answer is the one that matters.
+            if let Ok(stream) = open_service(net, services, SVC_AFC) {
+                let _ = mobdev::afc::Afc::new(stream).remove_all(mobdev::services::STAGING_FILE);
+            }
+            result
         })?;
         println!("\nSuccessfully installed!");
-        let _ = client.goodbye();
         Ok(())
     })
     .await
@@ -1959,8 +1978,12 @@ pub enum CrashCmd {
     },
 }
 
-/// The service that hands out crash reports, named in the manifest.
+/// The manifest's services, on their exact iOS 17+ names (measured on
+/// iPhone 13 / iOS 27.0). The crash reports, the staged files and the
+/// install channel all live behind them.
 const SVC_CRASH_COPY: &str = "com.apple.crashreportcopymobile.shim.remote";
+const SVC_AFC: &str = "com.apple.afc.shim.remote";
+const SVC_INSTALLATION: &str = "com.apple.mobile.installation_proxy.shim.remote";
 
 /// Crash reports, over the developer tunnel. (Measured on iPhone 13 /
 /// iOS 27.0: the copy service is listed in the manifest, its socket is plain
@@ -2000,12 +2023,21 @@ async fn crash(cmd: CrashCmd) -> Result<()> {
     }
 }
 
-/// The tunnel, the manifest, the crash-copy socket past its check-in gate,
-/// and one AFC task on it.
-fn with_crash_service(
-    task: &mut dyn FnMut(&mut mobdev::afc::Afc<'_>) -> XResult<()>,
+/// What a tunnel service session carries: the published manifest, and the
+/// RSD door the RemoteXPC services are ordered through.
+struct Rsd {
+    services: Vec<mobdev::rsd::Service>,
+    port: u16,
+    peer_uuid: [u8; 16],
+}
+
+/// The tunnel and its RSD session: the base every tunnel service starts
+/// from.
+fn with_tunnel(
+    udid: Option<&str>,
+    task: &mut dyn FnMut(&mut mobdev::tunnel::Net, &Rsd) -> XResult<()>,
 ) -> XResult<()> {
-    let mut client = mobdev::Lockdown::connect(None)?;
+    let mut client = mobdev::Lockdown::connect(udid)?;
     let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
     let params = proxy.handshake()?;
     let mut net = mobdev::tunnel::Net::open(&params, proxy.into_stream())?;
@@ -2015,14 +2047,58 @@ fn with_crash_service(
         0x78, 0x74, 0x6f, 0x6f, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2a,
     ];
     let services = mobdev::rsd::manifest(&mut net, params.server_rsd_port, peer_uuid)?;
-    let service = services
+    task(
+        &mut net,
+        &Rsd {
+            services,
+            port: params.server_rsd_port,
+            peer_uuid,
+        },
+    )
+}
+
+/// One manifest service on the tunnel. A RemoteXPC service opens on the
+/// private endpoint its `connect` request orders (its manifest port is a
+/// shim that closes on the service's own protocol; measured on iOS 27.0
+/// with the AFC shim); a plain lockdown service opens on its port, past
+/// the check-in gate.
+fn open_service<'a>(
+    net: &'a mut mobdev::tunnel::Net,
+    rsd: &Rsd,
+    name: &str,
+) -> XResult<mobdev::tunnel::Conn<'a>> {
+    let service = rsd
+        .services
         .iter()
-        .find(|s| s.name == SVC_CRASH_COPY)
-        .ok_or_else(|| Error::Message(format!("the device manifest has no {SVC_CRASH_COPY}")))?;
-    let mut stream = net.connect(service.port)?;
-    mobdev::rsd::checkin(&mut stream)?;
-    let mut afc = mobdev::afc::Afc::new(stream);
-    task(&mut afc)
+        .find(|s| s.name == name)
+        .ok_or_else(|| Error::Message(format!("the device manifest has no {name}")))?;
+    let port = if service.remote_xpc {
+        mobdev::rsd::start_service(net, rsd.port, rsd.peer_uuid, name)?
+    } else {
+        service.port
+    };
+    let mut stream = net.connect(port)?;
+    if std::env::var("XTOOL_RSD_DEBUG").is_ok() {
+        eprintln!(
+            "xtool: {name} on :{port} (remote-xpc: {})",
+            service.remote_xpc
+        );
+    }
+    if !service.remote_xpc {
+        mobdev::rsd::checkin(&mut stream)?;
+    }
+    Ok(stream)
+}
+
+/// The tunnel, the manifest, the crash-copy socket past its check-in gate,
+/// and one AFC task on it.
+fn with_crash_service(
+    task: &mut dyn FnMut(&mut mobdev::afc::Afc<'_>) -> XResult<()>,
+) -> XResult<()> {
+    with_tunnel(None, &mut |net, rsd| {
+        let stream = open_service(net, rsd, SVC_CRASH_COPY)?;
+        task(&mut mobdev::afc::Afc::new(stream))
+    })
 }
 
 async fn ddi(cmd: DdiCmd) -> Result<()> {

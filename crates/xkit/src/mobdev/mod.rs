@@ -148,24 +148,13 @@ impl Stream {
     /// plist-based services use.
     pub fn send_plist(&mut self, value: &plist::Value) -> Result<()> {
         let body = crate::plistx::encode_xml(value)?;
-        let mut framed = Vec::with_capacity(body.len() + 4);
-        framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        framed.extend_from_slice(&body);
-        write_all(self, &framed)
+        send_frame(self, &body)
     }
 
     /// Receive one length-prefixed plist. Replies arrive as binary plists,
     /// which [`plistx::decode`] accepts alongside XML.
     pub fn recv_plist(&mut self) -> Result<plist::Value> {
-        let mut len = [0u8; 4];
-        read_exact(self, &mut len)?;
-        let len = u32::from_be_bytes(len) as usize;
-        if len == 0 || len > 1 << 26 {
-            return Err(Error::msg(format!("device announced a {len}-byte plist")));
-        }
-        let mut body = vec![0u8; len];
-        read_exact(self, &mut body)?;
-        plistx::decode(&body)
+        recv_plist(self)
     }
 
     /// Ask lockdownd/a service for a result and turn its `Error` key into a
@@ -227,6 +216,29 @@ fn write_all(stream: &mut Stream, buf: &[u8]) -> Result<()> {
     stream.write_all(buf)?;
     stream.flush()?;
     Ok(())
+}
+
+/// The framing the plist services use: a big-endian u32 length, then the
+/// plist bytes. Lockdownd's [`Stream`] and the tunnel's `Conn` both carry
+/// it, so the services speak through one pair of helpers.
+pub(crate) fn send_frame<S: Write>(stream: &mut S, body: &[u8]) -> Result<()> {
+    stream.write_all(&(body.len() as u32).to_be_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// One length-prefixed plist (binary and XML answers both decode).
+pub(crate) fn recv_plist<S: Read>(stream: &mut S) -> Result<plist::Value> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > 1 << 26 {
+        return Err(Error::msg(format!("device announced a {len}-byte plist")));
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    plistx::decode(&body)
 }
 
 /// Turn a lockdownd/instproxy `Error` string into our error type.
