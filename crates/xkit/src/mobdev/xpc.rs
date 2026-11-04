@@ -406,11 +406,11 @@ mod tests {
         // the smallest case, and the daemon rejects anything without the count.
         assert_eq!(
             Xpc::Dict(vec![]).encode(),
-            [0xf0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0xf0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             Xpc::Array(vec![Xpc::Bool(true)]).encode(),
-            [0xe0, 0, 0, 0, 0x0c, 0, 0, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 1, 0, 0, 0]
+            [0, 0xe0, 0, 0, 0x0c, 0, 0, 0, 1, 0, 0, 0, 0, 0x20, 0, 0, 1, 0, 0, 0]
         );
     }
 
