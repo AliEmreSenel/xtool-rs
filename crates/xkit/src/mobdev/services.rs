@@ -438,7 +438,18 @@ pub fn install_ipa(
 ) -> Result<()> {
     let data = std::fs::read(local)
         .map_err(|e| Error::msg(format!("cannot read {}: {e}", local.display())))?;
-    if !afc.exists(STAGING_DIR)? {
+    // iOS 17+ removed the staging channel this flow needs. Measured on
+    // iOS 27.0: com.apple.afc hands out a port and answers nothing —
+    // GET_DEVINFO closes the stream, READ_DIR and GET_FILE_INFO are silent —
+    // and the modern staging service (com.apple.mobile.installcoordinationd)
+    // is InvalidService over lockdown. Name that wall, not a read EOF.
+    let staged = afc.exists(STAGING_DIR).map_err(|e| {
+        Error::msg(format!(
+            "the device's AFC service did not answer ({e}); iOS 17+ staged installs \
+             need the RemoteXPC tunnel, which xtool does not speak"
+        ))
+    })?;
+    if !staged {
         afc.make_dir(STAGING_DIR)?;
     }
     if afc.exists(STAGING_FILE)? {

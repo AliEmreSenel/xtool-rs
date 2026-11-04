@@ -180,7 +180,9 @@ impl Lockdown {
                 .start_service(super::SVC_DEBUGSERVER, true)
                 .map_err(|second| {
                     Error::msg(format!(
-                        "no debugserver: {first}; retried the plain service: {second}"
+                        "no debugserver: {first}; retried the plain service: {second} — iOS 17+ \
+                         serves debugserver only over the RemoteXPC tunnel, which xtool does \
+                         not speak; the device log (`xtool logs`) still shows crashes"
                     ))
                 }),
         }
