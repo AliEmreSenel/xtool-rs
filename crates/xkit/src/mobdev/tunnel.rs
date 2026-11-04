@@ -416,11 +416,14 @@ impl Write for Conn<'_> {
                 Ok(n) => return Ok(n),
                 Err(error) => {
                     if Wall::now() > deadline {
-                        // The smoltcp reason is the measurement: window closed,
-                        // buffer full, and a closed socket look the same here.
+                        // The smoltcp reason is one measurement, the last
+                        // frame the device sent is the other: a RST answers
+                        // "why is the socket not open".
+                        let last = &self.net.device.debug_frame;
+                        let shown = &last[..last.len().min(72)];
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::WriteZero,
-                            format!("the tunnel write failed: {error}"),
+                            format!("the tunnel write failed: {error}; last frame {shown:02x?}"),
                         ));
                     }
                 }
