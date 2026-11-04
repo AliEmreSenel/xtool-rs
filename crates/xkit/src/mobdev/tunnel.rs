@@ -414,11 +414,13 @@ impl Write for Conn<'_> {
                 .send_slice(buf)
             {
                 Ok(n) => return Ok(n),
-                _ => {
+                Err(error) => {
                     if Wall::now() > deadline {
+                        // The smoltcp reason is the measurement: window closed,
+                        // buffer full, and a closed socket look the same here.
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::WriteZero,
-                            "the tunnel window is closed",
+                            format!("the tunnel write failed: {error}"),
                         ));
                     }
                 }
