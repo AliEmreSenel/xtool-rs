@@ -26,6 +26,7 @@ use openssl::ssl::{SslOptions, SslStream, SslVerifyMode};
 use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
+pub mod afc;
 pub mod h2;
 pub mod lockdown;
 pub mod pairing;

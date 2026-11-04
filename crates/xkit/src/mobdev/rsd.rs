@@ -21,9 +21,14 @@ use super::h2::{
     self, data_frame, headers_frame, settings_ack_frame, settings_frame, window_update_frame,
     Frame, PREFACE,
 };
-use super::tunnel::Net;
+use super::tunnel::{Conn, Net};
 use super::xpc::{handshake_dict, Wrapper, Xpc};
-use crate::Result;
+use crate::{Error, Result};
+
+/// The label the check-in carries. Measured on iPhone 13 / iOS 27.0: the
+/// crash-copy service lists its files under any label, and the reference client
+/// opens them with its own; the label is a whitelist, "xtool" is not on it.
+const LABEL: &str = "pymobiledevice3";
 
 /// The control stream RSD speaks on.
 const ROOT: u32 = 1;
@@ -46,6 +51,17 @@ pub struct Service {
 /// Handshake with the device's RSD and collect the service manifest.
 pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Service>> {
     let mut stream = net.connect(port)?;
+    if std::env::var("XTOOL_RSD_DEBUG").is_ok() && port != 62022 && port < 62000 {
+        // A service connection: show the first bytes the service sends
+        // before we speak (many speak TLS). One connect, one pump, then the
+        // normal path continues.
+        stream.pump_ms(600);
+        let mut first = [0u8; 64];
+        match stream.read(&mut first) {
+            Ok(n) => eprintln!("rsd: service {port} sent {n}: {:02x?}", &first[..n]),
+            Err(e) => eprintln!("rsd: service {port} read: {e}"),
+        }
+    }
 
     // XTOOL_RSD_DEBUG writes the opening one frame at a time and prints the
     // device's last answer between: the daemon cancels on a specific frame,
@@ -153,6 +169,70 @@ pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Ser
     Ok(services)
 }
 
+/// The RSD gate every lockdown-style service socket wants first
+/// (the reference client `remote_service_discovery.py:327-360`): the check-in plist, the
+/// answer, and the `StartService` announcement that follows. Only after
+/// this does the service's own protocol (AFC, and so the crash reports)
+/// start answering.
+pub fn checkin(stream: &mut Conn<'_>) -> Result<()> {
+    send_plist(
+        stream,
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>{LABEL}</string><key>ProtocolVersion</key><string>2</string><key>Request</key><string>RSDCheckin</string></dict></plist>"#
+        ),
+    )?;
+    let reply = recv_plist(stream)?;
+    if plist_str(&reply, "Request") != "RSDCheckin" {
+        return Err(Error::Message(
+            "the service did not answer the RSD check-in".into(),
+        ));
+    }
+    let start = recv_plist(stream)?;
+    if plist_str(&start, "Request") != "StartService" {
+        return Err(Error::Message(
+            "the service did not announce StartService after the check-in".into(),
+        ));
+    }
+    let description = plist_str(&start, "Error");
+    if !description.is_empty() {
+        return Err(Error::Message(format!(
+            "the device refused the service: {description}"
+        )));
+    }
+    Ok(())
+}
+
+/// The string behind a top-level plist key, empty when it is absent.
+fn plist_str(value: &plist::Value, key: &str) -> String {
+    value
+        .as_dictionary()
+        .and_then(|d| d.get(key))
+        .and_then(|x| x.as_string())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A plist framed the way the lockdown services frame them: a big-endian
+/// u32 length, then the XML.
+fn send_plist(stream: &mut Conn<'_>, xml: &str) -> Result<()> {
+    stream.write_all(&(xml.len() as u32).to_be_bytes())?;
+    stream.write_all(xml.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn recv_plist(stream: &mut Conn<'_>) -> Result<plist::Value> {
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head)?;
+    let len = u32::from_be_bytes(head) as usize;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    plist::Value::from_reader(std::io::Cursor::new(body))
+        .map_err(|e| Error::Message(format!("the service sent no plist: {e}")))
+}
+
 /// Take the `Services` entry out of one XPC reply dictionary.
 fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
     let Some(Xpc::Dict(entries)) = payload else {
@@ -169,19 +249,38 @@ fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
             let Xpc::Dict(fields) = spec else {
                 continue;
             };
+            if std::env::var("XTOOL_RSD_DEBUG").is_ok() && services.is_empty() {
+                // One service, whole: the port's home and type are measured,
+                // not guessed (the first run printed :0 for every service).
+                eprintln!("rsd: entry {name} = {spec:?}");
+            }
             let mut port = 0u16;
             for (field, value) in fields {
-                if field != "ServerProperties" {
-                    continue;
-                }
-                if let Xpc::Dict(properties) = value {
-                    for (p, v) in properties {
-                        if p == "Port" {
-                            if let Xpc::UInt64(number) = v {
-                                port = *number as u16;
+                // Measured on iPhone 13 / iOS 27.0: the entry has no
+                // ServerProperties, and the port sits at the top level as
+                // `Port` -- a decimal *string* ("52766"), not a number.
+                match field.as_str() {
+                    "Port" => match value {
+                        Xpc::String(text) => {
+                            port = text.parse().unwrap_or(0);
+                        }
+                        Xpc::UInt64(number) => {
+                            port = *number as u16;
+                        }
+                        _ => {}
+                    },
+                    "ServerProperties" => {
+                        if let Xpc::Dict(properties) = value {
+                            for (p, v) in properties {
+                                if p == "Port" {
+                                    if let Xpc::UInt64(number) = v {
+                                        port = *number as u16;
+                                    }
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
             }
             services.push(Service {

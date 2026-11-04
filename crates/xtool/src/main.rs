@@ -181,6 +181,11 @@ enum Command {
         #[command(flatten)]
         conn: Connection,
     },
+    /// Crash reports: the copy service reads them with no credentials
+    Crash {
+        #[command(subcommand)]
+        cmd: CrashCmd,
+    },
     /// Developer disk images and developer mode
     Ddi {
         #[command(subcommand)]
@@ -555,6 +560,7 @@ async fn main() -> Result<()> {
         Command::Logs { conn, grep } => logs(conn, grep).await,
         Command::Tunnel { conn } => tunnel(conn).await,
         Command::Rsd { conn } => rsd(conn).await,
+        Command::Crash { cmd } => crash(cmd).await,
         Command::Ddi { cmd } => ddi(cmd).await,
         Command::Profile { cmd } => profile(cmd).await,
         Command::Unpair { udid } => unpair(udid).await,
@@ -1939,6 +1945,84 @@ async fn rsd(conn: Connection) -> Result<()> {
         Ok(())
     })
     .await
+}
+
+/// Crash-report subcommands, over the developer tunnel's copy service.
+#[derive(Subcommand)]
+pub enum CrashCmd {
+    /// List the crash reports on the device
+    Ls,
+    /// Print one crash report
+    Get {
+        /// Report name, as `crash ls` prints it
+        name: String,
+    },
+}
+
+/// The service that hands out crash reports, named in the manifest.
+const SVC_CRASH_COPY: &str = "com.apple.crashreportcopymobile.shim.remote";
+
+/// Crash reports, over the developer tunnel. (Measured on iPhone 13 /
+/// iOS 27.0: the copy service is listed in the manifest, its socket is plain
+/// TCP behind the RSD check-in gate, and the reports sit at its AFC root.)
+async fn crash(cmd: CrashCmd) -> Result<()> {
+    match cmd {
+        CrashCmd::Ls => {
+            on_device(|| {
+                with_crash_service(&mut |afc| {
+                    for name in afc.ls_root()? {
+                        if name != "." && name != ".." {
+                            println!("{name}");
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .await
+        }
+        CrashCmd::Get { name } => {
+            on_device(move || {
+                with_crash_service(&mut |afc| {
+                    // The service opens by full path from its root: the reference client
+                    // lists "/name" and opens exactly that (measured).
+                    let path = if name.starts_with('/') {
+                        name.clone()
+                    } else {
+                        format!("/{name}")
+                    };
+                    let bytes = afc.read_file(&path)?;
+                    print!("{}", String::from_utf8_lossy(&bytes));
+                    Ok(())
+                })
+            })
+            .await
+        }
+    }
+}
+
+/// The tunnel, the manifest, the crash-copy socket past its check-in gate,
+/// and one AFC task on it.
+fn with_crash_service(
+    task: &mut dyn FnMut(&mut mobdev::afc::Afc<'_>) -> XResult<()>,
+) -> XResult<()> {
+    let mut client = mobdev::Lockdown::connect(None)?;
+    let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
+    let params = proxy.handshake()?;
+    let mut net = mobdev::tunnel::Net::open(&params, proxy.into_stream())?;
+    // The peer id: the reference client keeps one host-wide on disk, and every
+    // connection to one tunnel has to share it.
+    let peer_uuid = [
+        0x78, 0x74, 0x6f, 0x6f, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2a,
+    ];
+    let services = mobdev::rsd::manifest(&mut net, params.server_rsd_port, peer_uuid)?;
+    let service = services
+        .iter()
+        .find(|s| s.name == SVC_CRASH_COPY)
+        .ok_or_else(|| Error::Message(format!("the device manifest has no {SVC_CRASH_COPY}")))?;
+    let mut stream = net.connect(service.port)?;
+    mobdev::rsd::checkin(&mut stream)?;
+    let mut afc = mobdev::afc::Afc::new(stream);
+    task(&mut afc)
 }
 
 async fn ddi(cmd: DdiCmd) -> Result<()> {
