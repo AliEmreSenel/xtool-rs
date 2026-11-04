@@ -168,14 +168,14 @@ impl Afc<'_> {
                 // end-of-data code; a file read to its end answers this way.
                 OP_STATUS if reply.1.first().is_some_and(|&b| b == 14) => break,
                 other => {
-                    self.close(handle);
+                    let _ = self.close(handle);
                     return Err(Error::Message(format!(
                         "the device answered the read of {path} with operation {other}"
                     )));
                 }
             }
         }
-        self.close(handle);
+        self.close(handle)?;
         Ok(bytes)
     }
 
@@ -188,6 +188,25 @@ impl Afc<'_> {
     /// Is the path there? The stat answers DATA when it is.
     pub fn exists(&mut self, path: &str) -> Result<bool> {
         Ok(self.get_file_info(path)?.0 == OP_DATA)
+    }
+
+    pub fn file_size(&mut self, path: &str) -> Result<u64> {
+        let (op, body) = self.get_file_info(path)?;
+        if op != OP_DATA {
+            return Err(Error::msg(format!(
+                "cannot stat {path}: {}",
+                status_name(status_of(&body))
+            )));
+        }
+        let fields: Vec<_> = body.split(|b| *b == 0).collect();
+        fields
+            .chunks_exact(2)
+            .find_map(|pair| {
+                (pair[0] == b"st_size")
+                    .then(|| std::str::from_utf8(pair[1]).ok()?.parse().ok())
+                    .flatten()
+            })
+            .ok_or_else(|| Error::msg(format!("AFC did not return a size for {path}")))
     }
 
     /// Create a directory. AFC's root is writable, which is where a staged
@@ -207,15 +226,10 @@ impl Afc<'_> {
     /// this way: installation_proxy reads it back from AFC's root.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
         let handle = self.open(path, MODE_WRONLY)?;
-        // One small packet per WRITE. The reference client sends the whole file in one WRITE
-        // (`MAXIMUM_WRITE_SIZE = 1 << 30`) and the kernel segments it; the
-        // tunnel puts one IPv6 packet on the wire per write, and the peer
-        // drops what is too big for it: a 208 B WRITE is answered, a
-        // 13,694 B one is never answered at all (measured; the tunnel's MTU
-        // is the 16000 the handshake grants, which the peer evidently does
-        // not honour). So the package moves in small pieces.
-        const CHUNK: usize = 1024;
-        for chunk in data.chunks(CHUNK) {
+        // TCP segments these independently of AFC's message boundaries. Avoid
+        // one remote filesystem round trip per KiB on real application IPAs.
+        const CHUNK: usize = 64 * 1024;
+        for (index, chunk) in data.chunks(CHUNK).enumerate() {
             // A refusal is not the end of the conversation: hand the handle
             // back before the error leaves.
             let result = self
@@ -238,11 +252,22 @@ impl Afc<'_> {
                     ))),
                 });
             if let Err(e) = result {
-                self.close(handle);
-                return Err(e);
+                let _ = self.close(handle);
+                return Err(Error::msg(format!(
+                    "upload stopped at byte {} of {}: {e}",
+                    index * CHUNK,
+                    data.len()
+                )));
             }
         }
-        self.close(handle);
+        self.close(handle)?;
+        let actual = self.file_size(path)?;
+        if actual != data.len() as u64 {
+            return Err(Error::msg(format!(
+                "uploaded package size mismatch: expected {}, device reports {actual}",
+                data.len()
+            )));
+        }
         Ok(())
     }
 
@@ -314,8 +339,9 @@ impl Afc<'_> {
         }
     }
 
-    fn close(&mut self, handle: u64) {
-        let _ = self.exchange(OP_FILE_CLOSE, &handle.to_le_bytes());
+    fn close(&mut self, handle: u64) -> Result<()> {
+        let reply = self.exchange(OP_FILE_CLOSE, &handle.to_le_bytes())?;
+        self.ok(reply, "file close")
     }
 
     /// Write one request packet: the header, then the payload. A plain
@@ -367,18 +393,10 @@ impl Afc<'_> {
     fn write_chunk(&mut self, handle: u64, chunk: &[u8]) -> Result<(u64, Vec<u8>)> {
         let mut payload = handle.to_le_bytes().to_vec();
         payload.extend_from_slice(chunk);
-        // The daemon refuses a mid-file WRITE now and then — `failed (1)` at
-        // 2 KB and at 13 KB of the same 13.7 KB package, never at 208 B, and
-        // not disk space (6.4 GB free): a later attempt writes the same file
-        // whole. The refusal is not about the bytes, so hand the peer one
-        // second chance before the file is declared unwritable.
+        // A failed write may have advanced the file position. Never resend a
+        // chunk blindly: that can duplicate bytes and corrupt the archive.
         let want = self.request(OP_FILE_WRITE, &payload, HEAD + 8)?;
-        let (op, body) = self.reply(want)?;
-        if op == OP_STATUS && status_of(&body) != 0 {
-            let want = self.request(OP_FILE_WRITE, &payload, HEAD + 8)?;
-            return self.reply(want);
-        }
-        Ok((op, body))
+        self.reply(want)
     }
 
     /// Read until the packet addressed to `want` arrives. The service is a

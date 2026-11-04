@@ -104,7 +104,7 @@ pub fn bitmap_key(appearance: u16, scale: u16, identifier: u16) -> u32 {
 }
 
 /// The `RATC` header, stamped as measured: version 1007, the CoreUI banner
-/// at 0x14, the writer's banner at 145, and the tail fields 2, 1, 1.
+/// at 0x14, the writer's banner at 148, and the tail fields 2, 1, 1.
 pub fn car_header() -> Vec<u8> {
     let mut h = vec![0u8; 436];
     h[..4].copy_from_slice(b"RATC");
@@ -114,10 +114,10 @@ pub fn car_header() -> Vec<u8> {
     copy_str(&mut h, 0x14, "@(#PROGRAM:CoreUI  PROJECT:CoreUI-1007 [LAR]");
     copy_str(
         &mut h,
-        145,
+        148,
         "Xcode 27.1 (27A9272) via AssetCatalogAgent-AssetRuntime",
     );
-    for (at, v) in [(422, 2u32), (426, 1), (430, 1)] {
+    for (at, v) in [(424, 2u32), (428, 1), (432, 1)] {
         h[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
     h
@@ -266,7 +266,9 @@ pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec
     renditions.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut sb = StoreBuilder::new();
-    sb.add(&car_header());
+    let mut header = car_header();
+    header[16..20].copy_from_slice(&(renditions.len() as u32).to_le_bytes());
+    sb.add(&header);
     let rend: Vec<Record> = renditions.iter().map(|(k, v, _)| Record(k, v)).collect();
     let rend_params = TreeParams {
         node_size: 4096,
@@ -1226,6 +1228,12 @@ mod tests {
         assert_eq!(&rends[0].1[..4], b"CSIX");
         // The header stamp: the measured first bytes.
         assert_eq!(&bom.block("CARHEADER").unwrap().unwrap()[..4], b"RATC");
+        let header = car::CarHeader::parse(bom.block("CARHEADER").unwrap().unwrap()).unwrap();
+        assert_eq!(header.rendition_count as usize, rends.len());
+        assert_eq!(header.schema_version, 2);
+        assert_eq!(header.color_space_id, 1);
+        assert_eq!(header.key_semantics, 1);
+        assert!(header.version_string.starts_with("Xcode 27.1"));
         assert_eq!(bom.block("KEYFORMAT").unwrap().unwrap(), keyformat());
         // The store retiles byte for byte.
         assert_eq!(bom.rebuild(), compiled.car);

@@ -668,6 +668,10 @@ pub fn add_tree(
             nb.extend_from_slice(&value.to_be_bytes());
             nb.extend_from_slice(&key_of(r)?.to_be_bytes());
         }
+        // BOM's reader maps a full page, even for an empty or partially
+        // filled node. A compact slot passes our entry walker but crashes
+        // the device's installer when it reads the app icons.
+        nb.resize(node_size as usize, 0);
         sb.add(&nb);
     }
     // Data slots in record order: key then value, so valueSlot == keySlot+1.
@@ -691,6 +695,7 @@ pub fn add_tree(
             rb.extend_from_slice(&(leaf0 + i as u32).to_be_bytes());
             rb.extend_from_slice(&key_of(last)?.to_be_bytes());
         }
+        rb.resize(rb.len().max(node_size as usize), 0);
         sb.add(&rb)
     };
     let mut hdr = Vec::with_capacity(29);
@@ -1075,6 +1080,41 @@ mod tests {
         assert_eq!(bom.records("T", true).unwrap(), refs);
         // The builder's store is one the reader retiles byte for byte.
         assert_eq!(bom.rebuild(), store);
+    }
+
+    #[test]
+    fn bom_nodes_reserve_whole_pages_even_when_partly_filled() {
+        for (node_size, flags) in [(4096, 0), (1024, 1)] {
+            for count in [0, 1, 3 * (node_size as usize / 8)] {
+                let keys: Vec<_> = (0..count as u32).map(u32::to_be_bytes).collect();
+                let records: Vec<_> = keys.iter().map(|k| Record(k, b"value")).collect();
+                let mut sb = StoreBuilder::new();
+                add_tree(
+                    &mut sb,
+                    "T",
+                    TreeParams {
+                        node_size,
+                        flags,
+                        key_len: if flags == 1 { 0 } else { 4 },
+                    },
+                    &records,
+                )
+                .unwrap();
+                let data = sb.finish();
+                let bom = Bom::parse(&data).unwrap();
+                let tree = bom.tree("T").unwrap().unwrap();
+                let mut nodes = bom.leaves("T").unwrap();
+                nodes.push(bom.node(tree.child).unwrap());
+                for node in nodes {
+                    // Apple maps node_size bytes from the slot before it
+                    // reads the entry count. Entry-only round trips miss this.
+                    let page = bom.slot(node.slot).unwrap();
+                    assert!(page.len() >= node_size as usize);
+                    let used = 12 + 8 * node.entries.len();
+                    assert!(page[used..].iter().all(|&b| b == 0));
+                }
+            }
+        }
     }
 
     #[test]

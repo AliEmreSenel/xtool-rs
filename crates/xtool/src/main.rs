@@ -1804,22 +1804,36 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
     on_device(move || {
         let data = std::fs::read(&path)
             .map_err(|e| Error::Message(format!("cannot read {}: {e}", path.display())))?;
+        let staging = format!(
+            "{}/XTool-{}.ipa",
+            mobdev::services::STAGING_DIR,
+            uuid::Uuid::new_v4()
+        );
         with_tunnel(udid.as_deref(), &mut |net, services| {
             // Stage first: installation_proxy reads the package from AFC's
             // root. The tunnel carries one connection at a time (a `Conn`
             // borrows the whole stack), so the services take it in turn.
-            {
+            println!("Uploading {}", path.display());
+            let upload = (|| {
                 let mut afc = mobdev::afc::Afc::new(open_service(net, services, SVC_AFC)?);
                 if !afc.exists(mobdev::services::STAGING_DIR)? {
                     afc.make_dir(mobdev::services::STAGING_DIR)?;
                 }
-                let _ = afc.remove_all(mobdev::services::STAGING_FILE);
-                afc.write_file(mobdev::services::STAGING_FILE, &data)?;
-            }
-            let result = {
+                afc.write_file(&staging, &data)?;
+                if std::env::var_os("XTOOL_RSD_DEBUG").is_some() {
+                    let uploaded = afc.read_file(&staging)?;
+                    if uploaded != data {
+                        return Err(Error::msg("staged IPA differs from the local archive"));
+                    }
+                    eprintln!("staged IPA verified byte-for-byte ({} bytes)", data.len());
+                }
+                Ok(())
+            })();
+            let result = upload.and_then(|()| {
+                println!("Installing on device");
                 let stream = open_service(net, services, SVC_INSTALLATION)?;
                 let mut inst = mobdev::services::InstallationProxy::over(stream);
-                inst.install(mobdev::services::STAGING_FILE, |status| {
+                inst.install(&staging, |status| {
                     if let Some(percent) = status.get("PercentComplete").and_then(|v| {
                         v.as_real()
                             .or_else(|| v.as_unsigned_integer().map(|n| n as f64))
@@ -1829,11 +1843,11 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
                         let _ = std::io::stdout().flush();
                     }
                 })
-            };
+            });
             // Clean up the staged copy, through a fresh file connection.
             // Best effort: the install's own answer is the one that matters.
             if let Ok(stream) = open_service(net, services, SVC_AFC) {
-                let _ = mobdev::afc::Afc::new(stream).remove_all(mobdev::services::STAGING_FILE);
+                let _ = mobdev::afc::Afc::new(stream).remove_all(&staging);
             }
             result
         })?;

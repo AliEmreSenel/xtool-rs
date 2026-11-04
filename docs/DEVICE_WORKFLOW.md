@@ -31,6 +31,15 @@ Verify App in **Settings → General → VPN & Device Management** on the phone.
 Keep the phone unlocked for launch and debugging. Successful installation
 and authorization to launch are separate device checks.
 
+Free developer profiles allow three installed apps on the device. An
+`ApplicationVerificationFailed` message listing those apps means a slot
+must be freed before another app can be installed.
+
+Uploads use a unique staging file, check the close reply and remote size,
+and clean up afterward. `XTOOL_RSD_DEBUG=1 xtool install /path/to/App.ipa`
+also reads back the staged archive and compares every byte before installing.
+Debug output is diagnostic; ordinary installs do not need this option.
+
 The signer preserves Mach-O segment/section offsets, signs XML and DER
 entitlements in their correct slots, seals Info.plist and bundle resources,
 and includes the Apple WWDR G3 intermediate in its CMS signature. The
@@ -134,3 +143,14 @@ app still completed. Full Objective-C dispatch stepping was not validated.
 
 Regression checks: 279 tests passed, two ignored; formatting and clippy with
 warnings denied passed. The local device transcript and test logs are not part of the repository.
+
+NetDisplay was subsequently built through its normal Xcode target dependency
+graph, signed, installed to completion and launched (PID 25461). Native debug
+attach read its ARM64 registers and detached. The temporary BuildTest app was
+removed to free a personal-profile slot. Updated workspace checks: 316 tests
+passed, two ignored; formatting and clippy with warnings denied passed.
+
+Its original installation disconnect came from an installer crash while
+reading the generated `Assets.car`. BOM tree nodes now reserve their declared page size, and catalog
+header offsets and rendition counts match their layout. This fix is in the
+asset compiler and needs no application-specific packaging workaround.

@@ -339,23 +339,18 @@ impl<S: Read + Write> InstallationProxy<S> {
                 Err(e) => return Err(e),
             };
             let dict = plistx::expect_dict(reply)?;
-            match dict.str("Status").unwrap_or("") {
-                "Complete" => return Ok(()),
-                "" => {
-                    if let Some(name) = dict.str("Error") {
-                        let description = dict
-                            .str("ErrorDescription")
-                            .unwrap_or("no description")
-                            .to_owned();
-                        return Err(super::device_error(name.to_owned(), description));
-                    }
-                    status(&dict);
-                }
-                other => {
-                    status(&dict);
-                    let _ = other;
-                }
+            if let Some(name) = dict.str("Error") {
+                return Err(super::device_error(
+                    name.to_owned(),
+                    dict.str("ErrorDescription")
+                        .unwrap_or("no description")
+                        .to_owned(),
+                ));
             }
+            if dict.str("Status") == Some("Complete") {
+                return Ok(());
+            }
+            status(&dict);
         }
     }
 
@@ -490,7 +485,6 @@ impl<S: Read + Write> InstallationProxy<S> {
 /// staged file keeps the `.ipa` suffix of the reference client's own staging names
 /// (`/PublicStaging/the reference client/<uuid>.ipa`).
 pub const STAGING_DIR: &str = "/PublicStaging";
-pub const STAGING_FILE: &str = "/PublicStaging/XTool-App.ipa";
 
 /// mobile_image_mounter: developer disk images and the developer mode flag.
 pub struct ImageMounter {
@@ -1309,6 +1303,36 @@ mod tests {
             input: std::io::Cursor::new(reply.to_vec()),
             output: Vec::new(),
         })
+    }
+
+    #[test]
+    fn installation_errors_take_precedence_over_progress_or_complete_status() {
+        for status in ["", "Installing", "Complete"] {
+            let mut response = Vec::new();
+            Value::Dictionary(plistx::dict_of(|d| {
+                d.insert("Status".into(), status.into());
+                d.insert("Error".into(), "ApplicationVerificationFailed".into());
+                d.insert(
+                    "ErrorDescription".into(),
+                    "device rejected the bundle".into(),
+                );
+            }))
+            .to_writer_binary(&mut response)
+            .unwrap();
+            let mut input = (response.len() as u32).to_be_bytes().to_vec();
+            input.extend_from_slice(&response);
+            let mut proxy = InstallationProxy::over(Wire {
+                input: std::io::Cursor::new(input),
+                output: Vec::new(),
+            });
+            let error = proxy
+                .install("/PublicStaging/test.ipa", |_| {
+                    panic!("error is not progress")
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("ApplicationVerificationFailed"));
+            assert!(error.to_string().contains("device rejected the bundle"));
+        }
     }
 
     #[test]
