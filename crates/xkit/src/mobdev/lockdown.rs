@@ -210,32 +210,27 @@ impl Lockdown {
                 .ok_or_else(|| Error::msg("usbmuxd reported no serial for this device"))?;
         }
 
-        let mut record = match PairRecord::load(&self.udid)? {
-            Some(record) if self.validate_pair(&record)? => record,
-            _ => self.pair()?,
-        };
-        record = self.pair_with_record(record)?;
-        self.record = Some(record);
-        self.start_session()
-    }
-
-    /// Ask the device whether a pairing record is one it accepts.
-    fn validate_pair(&mut self, record: &PairRecord) -> Result<bool> {
-        let request = plistx::dict_with(|d| {
-            d.insert("Label".into(), Value::from(LABEL));
-            d.insert("Request".into(), Value::from("ValidatePair"));
-            d.insert("PairRecord".into(), Value::Dictionary(record.public_view()));
-        });
-        self.send(&request)?;
-        let dict = plistx::expect_dict(self.recv()?)?;
-        match dict.str("Error") {
-            None => Ok(true),
-            Some(error) => {
-                // A record we cannot use means pairing from scratch.
-                tracing::debug!("device rejected the pairing record: {error}");
-                Ok(false)
+        // iOS 27 kills the connection on `ValidatePair` (measured: the socket
+        // dies on the request, public-view and full-record forms alike).
+        // The reference library validates by *sending* the record: StartSession is
+        // the check. A record the device does not know answers with an error,
+        // and pairing runs from scratch.
+        match PairRecord::load(&self.udid)? {
+            Some(record) => {
+                self.record = Some(record);
+                if let Err(first) = self.start_session() {
+                    tracing::debug!("device rejected the pairing record: {first}; pairing again");
+                    self.record = None;
+                    self.pair()?;
+                    self.start_session()?;
+                }
+            }
+            None => {
+                self.pair()?;
+                self.start_session()?;
             }
         }
+        Ok(())
     }
 
     /// Pair the device and write the record to disk.

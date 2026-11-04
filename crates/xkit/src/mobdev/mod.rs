@@ -97,7 +97,15 @@ impl Stream {
         builder.set_private_key(&key)?;
 
         let ssl = Ssl::new(&builder.build())?;
-        Ok(Stream::Tls(SslStream::new(ssl, stream)?))
+        // The handshake runs right after StartSession; SslStream::new leaves
+        // the session uninitialized and the first write fails with
+        // ssl_write_internal:uninitialized (measured on the iPhone14,7 iOS
+        // 27.0). Ssl::connect sends the ClientHello. The blocking socket only
+        // answers with success or failure.
+        match ssl.connect(stream) {
+            Ok(tls) => Ok(Stream::Tls(tls)),
+            Err(e) => Err(Error::msg(format!("the device TLS handshake failed: {e}"))),
+        }
     }
 
     /// Take back the raw socket, dropping any TLS wrapper.
