@@ -225,7 +225,14 @@ impl AnisetteData {
             if let Ok(json) = http.get(&info_url).send().await {
                 if let Ok(json) = json.json::<Json>().await {
                     let get = |key: &str| json.get(key).and_then(Json::as_str).map(str::to_owned);
-                    identity = (get("clientInfo"), get("userAgent"));
+                    // Servers name the pair both ways: camelCase and snake_case
+                    // (mac-ani.jkcoxson.com answers /v3/client_info in
+                    // snake_case); accepting one spelling silently keeps the
+                    // Mac identity the data is minted for.
+                    identity = (
+                        get("clientInfo").or_else(|| get("client_info")),
+                        get("userAgent").or_else(|| get("user_agent")),
+                    );
                 }
             }
         }
