@@ -510,7 +510,19 @@ pub fn run(args: &[String]) -> Result<()> {
     names.sort();
     names.dedup();
     let car = build_store(&assets, platform, min_os)?;
-    std::fs::write(out, &car).map_err(|e| Error::msg(format!("cannot write {out}: {e}")))?;
+    // A --compile path that is an existing directory is Swift Build's
+    // shape: the CompileAssetCatalogVariant job pre-creates the thinned
+    // output directory, and Apple's actool writes the store inside it as
+    // Assets.car. A path naming a file — a build that compiles straight
+    // into the bundle — writes the file.
+    let dir = Path::new(out);
+    let file = if dir.is_dir() {
+        dir.join("Assets.car")
+    } else {
+        dir.to_path_buf()
+    };
+    std::fs::write(&file, &car)
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
     if let Some(path) = value(args, "--output-partial-info-plist") {
         write_partial_plist(Path::new(path), args, &names)?;
     }
@@ -636,6 +648,25 @@ mod tests {
             .find(|(key, _)| u16::from_le_bytes([key[6], key[7]]) == 3)
             .expect("the shared name's rendition");
         assert!(shared.1.ends_with(b"APNG"), "the first catalog wins");
+    }
+
+    #[test]
+    fn a_compile_that_names_an_existing_directory_writes_the_store_inside_it() {
+        // Swift Build's CompileAssetCatalogVariant job pre-creates the
+        // thinned output directory and hands it to --compile; the store
+        // rides inside it as Assets.car, not over the directory.
+        let dir = temp("thinned");
+        icon_catalog(&dir);
+        let out = dir.join("thinned");
+        std::fs::create_dir(&out).expect("the output dir");
+        run(&[
+            "--compile".to_owned(),
+            out.display().to_string(),
+            dir.join("Assets.xcassets").display().to_string(),
+        ])
+        .expect("the store lands inside the directory");
+        let bytes = std::fs::read(out.join("Assets.car")).expect("the store");
+        Bom::parse(&bytes).expect("the store reads");
     }
 
     #[test]
