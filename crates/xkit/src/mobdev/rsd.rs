@@ -51,9 +51,14 @@ pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Ser
     // device's last answer between: the daemon cancels on a specific frame,
     // and that frame is what it rejects.
     let staged = std::env::var("XTOOL_RSD_DEBUG").is_ok();
+    // The window numbers are the daemon's own: the reference client opens with a 16 MiB
+    // stream window and a matching connection grant (`remotexpc.py:50-53`). The
+    // manifest is 100 KB+ of DATA on one stream and the client never sends a
+    // per-stream WINDOW_UPDATE, so a 64 KiB advertised window strands the burst
+    // mid-stream: the daemon blocks, times out and cancels.
     let settings: [u8; 12] = [
         0, 3, 0, 0, 0, 100, // MAX_CONCURRENT_STREAMS 100
-        0, 4, 0, 16, 0, 0, // INITIAL_WINDOW_SIZE 65536
+        0, 4, 1, 0, 0, 0, // INITIAL_WINDOW_SIZE 16777216
     ];
     let init = Wrapper {
         flags: 1,
@@ -73,7 +78,10 @@ pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Ser
     let opening: Vec<(&str, Vec<u8>)> = vec![
         ("preface", PREFACE.to_vec()),
         ("settings", settings_frame(&settings)),
-        ("window-update", window_update_frame(0, 1 << 20)),
+        (
+            "window-update",
+            window_update_frame(0, 16 * 1024 * 1024 - 65535),
+        ),
         ("headers#1", headers_frame(ROOT, &[], false)),
         ("init", data_frame(ROOT, &init.encode())),
         ("headers#3", headers_frame(REPLY, &[], false)),

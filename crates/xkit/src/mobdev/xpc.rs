@@ -118,11 +118,11 @@ impl Xpc {
             Xpc::Array(items) => {
                 out.extend_from_slice(&T_ARRAY.to_le_bytes());
                 let mut body = Vec::new();
+                // The container declares its item count up front; the items
+                // follow, self-delimiting by type, with no per-item length.
+                body.extend_from_slice(&(items.len() as u32).to_le_bytes());
                 for item in items {
-                    let mut encoded = Vec::new();
-                    item.write(&mut encoded);
-                    body.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-                    body.extend_from_slice(&encoded);
+                    item.write(&mut body);
                 }
                 out.extend_from_slice(&(body.len() as u32).to_le_bytes());
                 out.extend_from_slice(&body);
@@ -130,12 +130,12 @@ impl Xpc {
             Xpc::Dict(entries) => {
                 out.extend_from_slice(&T_DICT.to_le_bytes());
                 let mut body = Vec::new();
+                // As in an array: the count comes first, then key/value pairs
+                // back to back — a padded C-string key, then the value.
+                body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
                 for (key, value) in entries {
-                    let mut entry = Vec::new();
-                    write_key(&mut entry, key);
-                    value.write(&mut entry);
-                    body.extend_from_slice(&(entry.len() as u32).to_le_bytes());
-                    body.extend_from_slice(&entry);
+                    write_key(&mut body, key);
+                    value.write(&mut body);
                 }
                 out.extend_from_slice(&(body.len() as u32).to_le_bytes());
                 out.extend_from_slice(&body);
@@ -174,37 +174,33 @@ impl Xpc {
             }
             T_FD => Ok((Xpc::Fd(take_u32(bytes, at, end)?), at + 4)),
             T_ARRAY => {
-                let (items_end, next) = take_span(bytes, at, end, "array")?;
+                let (body_end, next) = take_span(bytes, at, end, "array")?;
+                let count = take_u32(bytes, at + 4, body_end)? as usize;
+                let mut cursor = at + 8;
                 let mut items = Vec::new();
-                let mut cursor = at + 4;
-                while cursor < items_end {
-                    let len = take_u32(bytes, cursor, items_end)? as usize;
-                    let item_end = cursor + 4 + len;
-                    need(item_end, items_end, "array item")?;
-                    let (item, after) = Self::read(bytes, cursor + 4, item_end)?;
-                    if after != item_end {
-                        return Err(trailing("array item"));
-                    }
+                for _ in 0..count {
+                    let (item, after) = Self::read(bytes, cursor, body_end)?;
                     items.push(item);
                     cursor = after;
+                }
+                if cursor != body_end {
+                    return Err(trailing("array"));
                 }
                 Ok((Xpc::Array(items), next))
             }
             T_DICT => {
                 let (body_end, next) = take_span(bytes, at, end, "dictionary")?;
+                let count = take_u32(bytes, at + 4, body_end)? as usize;
+                let mut cursor = at + 8;
                 let mut entries = Vec::new();
-                let mut cursor = at + 4;
-                while cursor < body_end {
-                    let len = take_u32(bytes, cursor, body_end)? as usize;
-                    let entry_end = cursor + 4 + len;
-                    need(entry_end, body_end, "dictionary entry")?;
-                    let (key, value_at) = take_key(bytes, cursor + 4, entry_end)?;
-                    let (value, after) = Self::read(bytes, value_at, entry_end)?;
-                    if after != entry_end {
-                        return Err(trailing("dictionary value"));
-                    }
+                for _ in 0..count {
+                    let (key, value_at) = take_key(bytes, cursor, body_end)?;
+                    let (value, after) = Self::read(bytes, value_at, body_end)?;
                     entries.push((utf8(key, "key")?, value));
-                    cursor = entry_end;
+                    cursor = after;
+                }
+                if cursor != body_end {
+                    return Err(trailing("dictionary"));
                 }
                 Ok((Xpc::Dict(entries), next))
             }
@@ -400,6 +396,22 @@ mod tests {
         let (decoded, rest) = Xpc::decode(&bytes).unwrap();
         assert_eq!(decoded, value, "round trip of {value:?}");
         assert!(rest.is_empty(), "the encoding fills the buffer");
+    }
+
+    #[test]
+    fn a_container_is_a_size_a_count_then_the_objects() {
+        // The daemon's own builder (the reference client `xpc_message.py:186-188`)
+        // encodes a dictionary as type, u32 size, u32 count, then padded
+        // key/value pairs back to back. The init request's empty dictionary is
+        // the smallest case, and the daemon rejects anything without the count.
+        assert_eq!(
+            Xpc::Dict(vec![]).encode(),
+            [0xf0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            Xpc::Array(vec![Xpc::Bool(true)]).encode(),
+            [0xe0, 0, 0, 0, 0x0c, 0, 0, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 1, 0, 0, 0]
+        );
     }
 
     #[test]
