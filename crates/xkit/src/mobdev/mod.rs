@@ -50,6 +50,13 @@ pub const SVC_DEBUGSERVER_SECURE: &str = "com.apple.debugserver.DVTSecureSocketP
 pub const SVC_DEBUGSERVER: &str = "com.apple.debugserver";
 pub const SVC_INSTRUMENTS_SECURE: &str = "com.apple.instruments.remoteserver.DVTSecureSocketProxy";
 pub const SVC_INSTRUMENTS: &str = "com.apple.instruments.remoteserver";
+/// The tunnel entry point iOS 17.4+ exposes over lockdown. Measured on
+/// iPhone 13 / iOS 27.0: `StartService` answers TLS, and the `CDTunnel`
+/// handshake on that stream names the tunnel's two IPv6 ends and the
+/// RemoteServiceDiscovery port. The old name
+/// `com.apple.coredevice.coredeviceproxy` is not a service (measured
+/// `InvalidService`) — this one is.
+pub const SVC_COREDEVICE_PROXY: &str = "com.apple.internal.devicecompute.CoreDeviceProxy";
 
 /// A byte stream to a device service: plain, wrapped in the TLS session
 /// lockdownd asked for, or taken away (a service consumed the stream).

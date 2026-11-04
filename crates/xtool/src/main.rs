@@ -171,6 +171,11 @@ enum Command {
         #[arg(long)]
         grep: Option<String>,
     },
+    /// Ask the device for its developer tunnel and print its parameters
+    Tunnel {
+        #[command(flatten)]
+        conn: Connection,
+    },
     /// Developer disk images and developer mode
     Ddi {
         #[command(subcommand)]
@@ -543,6 +548,7 @@ async fn main() -> Result<()> {
         } => launch(bundle_id, args, conn).await,
         Command::Apps { conn } => apps(conn).await,
         Command::Logs { conn, grep } => logs(conn, grep).await,
+        Command::Tunnel { conn } => tunnel(conn).await,
         Command::Ddi { cmd } => ddi(cmd).await,
         Command::Profile { cmd } => profile(cmd).await,
         Command::Unpair { udid } => unpair(udid).await,
@@ -1871,6 +1877,29 @@ async fn logs(conn: Connection, grep: Option<String>) -> Result<()> {
                 }
             }
         }
+    })
+    .await
+}
+
+/// The tunnel the developer services hide behind on iOS 17+. Asking for it
+/// measures the device: the handshake names the two IPv6 ends of the link and
+/// the RemoteServiceDiscovery port where install, crash files and the debugger
+/// live. (Measured on iPhone 13 / iOS 27.0: the service answers over TLS, the
+/// handshake answers, `untrusted.tunnelservice` is InvalidService.)
+async fn tunnel(conn: Connection) -> Result<()> {
+    on_device(move || {
+        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+        let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
+        let params = proxy.handshake()?;
+        println!(
+            "tunnel: device [{}] RSD port {}",
+            params.server_address, params.server_rsd_port
+        );
+        println!(
+            "tunnel: host   [{}] mtu {}",
+            params.client_address, params.mtu
+        );
+        Ok(())
     })
     .await
 }

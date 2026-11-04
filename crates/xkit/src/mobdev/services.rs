@@ -16,8 +16,8 @@ use crate::{Error, Result};
 
 use super::lockdown::Lockdown;
 use super::{
-    Stream, SVC_AFC, SVC_HOUSE_ARREST, SVC_IMAGE_MOUNTER, SVC_INSTALLATION, SVC_MISAGENT,
-    SVC_SYSLOG,
+    Stream, SVC_AFC, SVC_COREDEVICE_PROXY, SVC_HOUSE_ARREST, SVC_IMAGE_MOUNTER, SVC_INSTALLATION,
+    SVC_MISAGENT, SVC_SYSLOG,
 };
 
 /// AFC's packet magic.
@@ -829,6 +829,103 @@ pub struct Syslog {
     stream: Stream,
 }
 
+/// `CDTunnel` frame magic. A frame is the magic, a big-endian u16 body length,
+/// then the body.
+const CDTUNNEL_MAGIC: &[u8; 8] = b"CDTunnel";
+
+/// The MTU the TCP tunnel asks for (`RemotePairingTcpTunnel.REQUESTED_MTU`).
+const REQUESTED_MTU: u16 = 16000;
+
+/// What the tunnel handshake promises: the two ends of the link and the
+/// RemoteServiceDiscovery port on the device end.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TunnelParams {
+    /// The device's IPv6 address inside the tunnel.
+    pub server_address: String,
+    /// The port RSD listens on, at that address.
+    pub server_rsd_port: u16,
+    /// The address the host takes inside the tunnel.
+    pub client_address: String,
+    /// The tunnel's MTU.
+    pub mtu: u16,
+}
+
+/// CoreDeviceProxy: the entry point to the tunnel iOS 17+ moved the developer
+/// services behind. Its stream speaks `CDTunnel` frames until the handshake,
+/// then raw IPv6 packets.
+pub struct Tunnel {
+    stream: Stream,
+}
+
+impl Tunnel {
+    /// The service is TLS-wrapped (measured: `EnableServiceSSL: true`), which
+    /// `start_service` applies on its own.
+    pub fn start(client: &mut Lockdown) -> Result<Tunnel> {
+        Ok(Tunnel {
+            stream: client.start_service(SVC_COREDEVICE_PROXY, true)?,
+        })
+    }
+
+    /// Ask for the tunnel. After this the stream carries IPv6 packets, one per
+    /// read; the endpoint sizes them, so a frame is never coalesced.
+    pub fn handshake(&mut self) -> Result<TunnelParams> {
+        let request = format!(r#"{{"type":"clientHandshakeRequest","mtu":{REQUESTED_MTU}}}"#);
+        super::write_all(&mut self.stream, &cdtunnel_frame(request.as_bytes()))?;
+        let mut header = [0u8; 10];
+        super::read_exact(&mut self.stream, &mut header)?;
+        if &header[..8] != CDTUNNEL_MAGIC {
+            return Err(Error::msg(
+                "the tunnel service answered with something that is not a CDTunnel frame",
+            ));
+        }
+        let len = u16::from_be_bytes([header[8], header[9]]) as usize;
+        let mut body = vec![0u8; len];
+        super::read_exact(&mut self.stream, &mut body)?;
+        parse_handshake(&body)
+    }
+}
+
+fn cdtunnel_frame(body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(CDTUNNEL_MAGIC.len() + 2 + body.len());
+    frame.extend_from_slice(CDTUNNEL_MAGIC);
+    frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+fn parse_handshake(body: &[u8]) -> Result<TunnelParams> {
+    let json: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| Error::msg(format!("the tunnel handshake is not JSON: {e}")))?;
+    let text = |key: &str| -> Result<String> {
+        json.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| Error::msg(format!("the tunnel handshake has no {key}")))
+    };
+    let params = |key: &str| {
+        json.get("clientParameters")
+            .and_then(|p| p.get(key))
+            .and_then(serde_json::Value::as_u64)
+    };
+    Ok(TunnelParams {
+        server_address: text("serverAddress")?,
+        server_rsd_port: json
+            .get("serverRSDPort")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| Error::msg("the tunnel handshake has no serverRSDPort"))?,
+        client_address: json
+            .get("clientParameters")
+            .and_then(|p| p.get("address"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| Error::msg("the tunnel handshake has no client address"))?,
+        mtu: params("mtu")
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| Error::msg("the tunnel handshake has no client mtu"))?,
+    })
+}
+
 impl Syslog {
     pub fn start(client: &mut Lockdown) -> Result<Syslog> {
         Ok(Syslog {
@@ -855,5 +952,41 @@ impl Write for DebugServer {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cdtunnel_frame_carries_the_magic_then_the_body_length() {
+        let frame = cdtunnel_frame(b"{}");
+        assert_eq!(&frame[..8], b"CDTunnel");
+        assert_eq!(&frame[8..10], &[0x00, 0x02]);
+        assert_eq!(&frame[10..], b"{}");
+    }
+
+    #[test]
+    fn the_handshake_names_the_two_ends_and_the_rsd_port() {
+        // Measured on iPhone 13 / iOS 27.0.
+        let body = br#"{"type":"serverHandshakeResponse","clientParameters":{"address":"fd39:71d6:3c89::2","netmask":"ffff:ffff:ffff:ffff::","mtu":16000},"serverAddress":"fd39:71d6:3c89::1","serverRSDPort":62022,"flags":1}"#;
+        let params = parse_handshake(body).unwrap();
+        assert_eq!(params.server_address, "fd39:71d6:3c89::1");
+        assert_eq!(params.server_rsd_port, 62022);
+        assert_eq!(params.client_address, "fd39:71d6:3c89::2");
+        assert_eq!(params.mtu, 16000);
+    }
+
+    #[test]
+    fn a_handshake_without_the_rsd_port_names_what_is_missing() {
+        let error = parse_handshake(
+            br#"{"serverAddress":"::1","clientParameters":{"address":"::2","mtu":1280}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("serverRSDPort"),
+            "the wall says: {error}"
+        );
     }
 }
