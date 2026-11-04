@@ -81,7 +81,9 @@
 //! `matrix_float3x3`, `packed_float2` — name the type under the prefix (a
 //! packed vector's alignment is not carried). A `namespace` binds its
 //! declarations; a kernel inside one is named for its `::` path, Apple's
-//! Itanium mangling standing at the wall, disclosed. `simdgroup_id`,
+//! Itanium mangling standing at the wall, disclosed. Overloaded user
+//! functions carry the IR spelling `{name}{n}` with `n` the count, Apple's
+//! mangling standing at the wall, disclosed. `simdgroup_id`,
 //! sampler construction, texture writes, atomics, switches, do-while,
 //! templates, address-of, double arithmetic, matrix constructors and
 //! arithmetic, `vector<...>`, threadgroup memory and double builtins stand
@@ -1169,7 +1171,7 @@ struct Cg {
     /// The address space the last parsed type carried.
     tyspace: Option<u8>,
     /// The user functions, by name: function index and signature.
-    users: HashMap<String, (usize, Sig)>,
+    users: HashMap<String, Vec<(usize, Sig)>>,
     /// The interned constexpr sampler state global.
     sampler: Option<usize>,
     /// The body's declarations: name, scope depth, and bound slot.
@@ -1959,7 +1961,13 @@ impl Cg {
             self.ir_ret.clone(),
             self.ps.iter().map(|p| p.ir.clone()).collect(),
         );
-        let mut f = Function::new(&self.qualified(&name), fnty);
+        let ir_name = match self.users.get(&name) {
+            Some(existing) if !existing.is_empty() && kind == Kind::Func => {
+                format!("{name}{}", existing.len())
+            }
+            _ => name.clone(),
+        };
+        let mut f = Function::new(&self.qualified(&ir_name), fnty);
         f.params = self.ps.iter().map(|p| p.name.clone()).collect();
         f.blocks = std::mem::take(&mut self.blocks);
         let fi = self.m.add_function(f);
@@ -1970,7 +1978,7 @@ impl Cg {
                 params: self.ps.iter().map(|p| p.mt.clone()).collect(),
                 ret: ret.clone(),
             };
-            self.users.insert(name, (fi, sig));
+            self.users.entry(name).or_default().push((fi, sig));
             return Ok(());
         }
         let annos: Vec<Vec<A>> = self.ps.iter().map(|p| p.anno.clone()).collect();
@@ -3910,9 +3918,9 @@ impl Cg {
                     self.pos += 1;
                     return self.builtin(&w, b);
                 }
-                if let Some((fi, sig)) = self.users.get(w.as_str()).cloned() {
+                if let Some(candidates) = self.users.get(w.as_str()).cloned() {
                     self.pos += 1;
-                    return self.user_call(&sig, fi);
+                    return self.user_call(&w, &candidates);
                 }
                 if self.is_type_start() {
                     let mt = self.ty_need()?;
@@ -4451,7 +4459,7 @@ impl Cg {
     /// A user function's call: the arguments convert to the signature's
     /// parameter types; the call is direct (measured: convention 0, not
     /// a tail call).
-    fn user_call(&mut self, sig: &Sig, fi: usize) -> Result<V> {
+    fn user_call(&mut self, name: &str, candidates: &[(usize, Sig)]) -> Result<V> {
         self.expect("(")?;
         let mut args = Vec::new();
         if !self.at(")") {
@@ -4463,12 +4471,29 @@ impl Cg {
             }
         }
         self.expect(")")?;
-        if args.len() != sig.params.len() {
-            return Err(self.wall(&format!("a call with {} arguments", args.len())));
+        let mut ev_args = Vec::new();
+        for a in args {
+            ev_args.push(self.eval(a)?);
         }
+        let matched = candidates.iter().find(|(_, sig)| {
+            sig.params.len() == ev_args.len()
+                && sig.params.iter().zip(&ev_args).all(|(p, (_, t))| p == t)
+        });
+        let (fi, sig) = match matched {
+            Some(entry) => entry,
+            None => {
+                if let Some(by_arity) = candidates
+                    .iter()
+                    .find(|(_, sig)| sig.params.len() == ev_args.len())
+                {
+                    by_arity
+                } else {
+                    return Err(self.wall(&format!("a call of '{name}' with these arguments")));
+                }
+            }
+        };
         let mut rs = Vec::new();
-        for (a, p) in args.into_iter().zip(&sig.params) {
-            let (r, t) = self.eval(a)?;
+        for ((r, t), p) in ev_args.into_iter().zip(&sig.params) {
             rs.push(self.convert(r, &t, p)?);
         }
         let fnty = Ty::func(
@@ -4478,7 +4503,7 @@ impl Cg {
         let r = self.emit(
             Op::Call {
                 fnty,
-                callee: Ref::Func(fi),
+                callee: Ref::Func(*fi),
                 args: rs,
                 cc: 0,
                 tail: false,
@@ -5643,5 +5668,74 @@ mod tests {
              }",
         );
         assert_eq!(air::module_names(&b).unwrap(), ["ns::k"]);
+    }
+
+    #[test]
+    fn overloaded_user_functions_resolve_by_type_and_module_names_carry_both() {
+        let text = "using namespace metal;
+             float3 f(float3 v) { return v * 2.0; }
+             half3 f(half3 v) { return v + half3(1.0); }
+             kernel void k(device float3 *o1 [[buffer(0)]],
+                           device half3 *o2 [[buffer(1)]]) {
+                 *o1 = f(float3(1.0));
+                 *o2 = f(half3(2.0));
+             }";
+        let m = compile(text, "overload.metal").expect("the source compiles");
+        let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"f"), "{names:?}");
+        assert!(names.contains(&"f1"), "{names:?}");
+        assert!(names.contains(&"k"), "{names:?}");
+
+        let b = build("overload", text);
+        assert_eq!(air::module_names(&b).unwrap(), ["k"]);
+
+        let ir = dis("overload", text);
+        if ir.is_empty() {
+            return;
+        }
+        for want in [
+            "define <3 x float> @f(<3 x float> %v)",
+            "define <3 x half> @f1(<3 x half> %v)",
+            "call <3 x float> @f(",
+            "call <3 x half> @f1(",
+        ] {
+            assert!(ir.contains(want), "missing {want:?} in:\n{ir}");
+        }
+    }
+
+    #[test]
+    fn an_overload_call_with_no_matching_arity_fails() {
+        let error = compile(
+            "using namespace metal;
+             float3 f(float3 v) { return v; }
+             half3 f(half3 v) { return v; }
+             kernel void k(device float3 *o [[buffer(0)]]) {
+                 *o = f(float3(1.0), float3(2.0));
+             }",
+            "OverloadArity.metal",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("OverloadArity.metal"), "{error}");
+        assert!(
+            error.contains("a call of 'f' with these arguments"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_overload_call_falls_back_to_first_entry_when_arity_matches() {
+        let text = "using namespace metal;
+             float f(float v) { return v * 2.0; }
+             kernel void k(device float *o [[buffer(0)]]) {
+                 *o = f(1);
+             }";
+        let m = compile(text, "fallback.metal").expect("the source compiles");
+        let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"f"), "{names:?}");
+        assert!(names.contains(&"k"), "{names:?}");
+
+        let b = build("fallback", text);
+        assert_eq!(air::module_names(&b).unwrap(), ["k"]);
     }
 }
