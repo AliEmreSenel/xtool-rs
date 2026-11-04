@@ -344,10 +344,14 @@ impl<'a> Bom<'a> {
 
     /// Every record of a tree whose keys live in slots, in tree order.
     ///
-    /// `check_sorted` asserts what the corpus shows: keys strictly ascend by
-    /// memcmp as leaves are walked. A tree with inline keys (bit 0 of its
-    /// flags, measured: `BITMAPKEYS`) is not this shape; use
-    /// [`Bom::bitmap_records`].
+    /// `check_sorted` asserts what the corpus shows: keys ascend by memcmp
+    /// as leaves are walked, ties allowed. A key stands for one asset at one
+    /// appearance and scale and names every rendition of it — the main
+    /// Xcode-built iOS app store's key of (1, 1x) rides 6 payloads — so the
+    /// app stores tie, the SDK stores strictly ascend, and every store's
+    /// root separators ascend weakly, 3 of 3 measured. A tree with inline
+    /// keys (bit 0 of its flags, measured: `BITMAPKEYS`) is not this shape;
+    /// use [`Bom::bitmap_records`].
     pub fn records(&self, name: &str, check_sorted: bool) -> Result<Vec<(&'a [u8], &'a [u8])>> {
         let tree = self
             .tree(name)?
@@ -369,9 +373,9 @@ impl<'a> Bom<'a> {
                 let k = self.slot(*key)?;
                 if check_sorted {
                     if let Some(p) = prev {
-                        if k <= p {
+                        if k < p {
                             return Err(Error::msg(format!(
-                                "bom: {name} keys are not strictly ascending at node {}",
+                                "bom: {name} keys descend at node {}",
                                 node.slot
                             )));
                         }
@@ -385,9 +389,11 @@ impl<'a> Bom<'a> {
     }
 
     /// Every record of a tree that carries its key inside the entry, as the
-    /// big-endian u32 the entry's second word holds. Measured: `BITMAPKEYS`,
-    /// where the value is a 64-byte decoded rendition key and the key is the
-    /// name's 16-bit identifier, so keys ascend numerically.
+    /// raw big-endian u32 the entry's second word holds. Measured:
+    /// `BITMAPKEYS`, where the value is the 56-byte list naming a scale's
+    /// rendition count and first slot, and the word is the little-endian
+    /// image of `scale-1 << 30 | identifier << 16` — the first asset at 1x
+    /// is the word `0x100`, the key `0x10000`. The words ascend as read.
     pub fn bitmap_records(&self, name: &str) -> Result<Vec<(u32, &'a [u8])>> {
         let tree = self
             .tree(name)?

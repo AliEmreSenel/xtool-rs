@@ -15,15 +15,17 @@
 //! maps `name\0` to the key's attribute/value pairs, APPEARANCEKEYS maps
 //! an appearance's name to its u16 id, and BITMAPKEYS packs
 //! `scale-1 << 30 | identifier << 16` into a u32 that indexes the same
-//! renditions.
+//! renditions — riding the entry's key word as that number's little-endian
+//! bytes, so the first asset at 1x reads there as `0x100`.
 //!
-//! Two facts stay open, disclosed rather than hidden: the CSIX image
-//! payload's inner layout has no measured sample — every one of the
-//! corpus' 19,843 renditions is an ISTC tile/color payload — so an image
-//! rendition embeds its PNG behind a CSIX header; and Apple's writer's
-//! name-to-identifier hash is unmeasured, its ids read by CoreUI from the
-//! CAR's own FACETKEYS, so this compiler interns ids self-consistently
-//! (sorted names, 1-based).
+//! The CSIX header is measured on the 78 CSIX renditions of the
+//! Xcode-built iOS app stores scanned: the magic, version 1, zeroes to
+//! 0x24, and the image's own bytes riding at 0x24, a PNG's whole. Two
+//! facts stay open, disclosed rather than hidden: Apple re-encodes some
+//! payloads (a 220214-byte rendition carries a JPEG behind its PNG), and
+//! Apple's writer's name-to-identifier hash is unmeasured, its ids read
+//! by CoreUI from the CAR's own FACETKEYS, so this compiler interns ids
+//! self-consistently (sorted names, 1-based).
 //!
 //! A build's catalogs merge into one store: the first catalog's asset
 //! wins a name a later catalog carries too, the priority order Apple's
@@ -49,8 +51,9 @@ pub fn slot_of(attr: u32) -> usize {
 }
 
 /// The name identifier attribute, the scale attribute, the appearance
-/// attribute, and the pair of type attributes every measured rendition
-/// carries (85 and 217 for a color asset, measured).
+/// attribute, and the pair of type attributes every measured facet
+/// carries: attributes 1 and 2 carry 85 and 217 in every facet of the
+/// Xcode-built iOS app stores measured — an image's and a color's alike.
 pub const ATTR_IDENTIFIER: u32 = 17;
 pub const ATTR_SCALE: u32 = 12;
 pub const ATTR_APPEARANCE: u32 = 7;
@@ -178,9 +181,10 @@ pub fn istc_color(name: &str) -> Vec<u8> {
     p
 }
 
-/// The payload of an image rendition. The CSIX inner layout is open (no
-/// measured sample exists in the corpus), so the header is the magic,
-/// version 1, and zeroes, and the PNG rides behind it, whole.
+/// The payload of an image rendition: the measured CSIX header — the
+/// magic, version 1, and zeroes to 0x24 — with the image riding behind it
+/// whole. The 78 CSIX renditions of the Xcode-built iOS app stores carry
+/// exactly this header and the input's PNG bytes at 0x24.
 pub fn csix_image(png: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(36 + png.len());
     p.extend_from_slice(b"CSIX");
@@ -739,5 +743,121 @@ mod tests {
         assert_eq!(appearance_id("dark-aqua"), 1);
         assert_eq!(appearance_id("light-aqua"), 0);
         assert_eq!(bitmap_key(0, 1, 8180), 0x1ff4_0000);
+    }
+
+    /// The layout every measured Xcode-built iOS app store carries, field
+    /// by field: every rendition key stands zero in both type slots and
+    /// names its asset and scale; every facet carries attributes 1 and 2
+    /// with 85 and 217; every bitmap key packs the identifier under the
+    /// scale; and every bitmap value is the 56-byte list with word 3 at
+    /// 9, five appearance words of all-ones, the scale words 1, 1, 2, 1
+    /// and an all-ones tail.
+    fn assert_ios_store_layout(bom: &Bom, at: &Path) {
+        let rends = bom
+            .records("RENDITIONS", true)
+            .unwrap_or_else(|e| panic!("{}: {e}", at.display()));
+        assert!(!rends.is_empty(), "{} carries no renditions", at.display());
+        for (key, _) in &rends {
+            let slot = |i: usize| u16::from_le_bytes([key[2 * i], key[2 * i + 1]]);
+            assert_eq!(
+                (slot(1), slot(2)),
+                (0, 0),
+                "{}: key {key:02x?}",
+                at.display()
+            );
+            assert_ne!(slot(3), 0, "{}: a key names no asset", at.display());
+            assert!(
+                (1..=3).contains(&slot(6)),
+                "{}: scale {}",
+                at.display(),
+                slot(6)
+            );
+        }
+        for (name, value) in bom
+            .records("FACETKEYS", true)
+            .unwrap_or_else(|e| panic!("{}: {e}", at.display()))
+        {
+            let want: Vec<u8> = [1u16, 85, 2, 217]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            assert_eq!(
+                &value[6..14],
+                want.as_slice(),
+                "{}: facet {}",
+                at.display(),
+                String::from_utf8_lossy(name)
+            );
+        }
+        for (word, value) in bom
+            .bitmap_records("BITMAPKEYS")
+            .unwrap_or_else(|e| panic!("{}: {e}", at.display()))
+        {
+            // The entry's word is read big-endian; the key it packs rides
+            // those bytes little-endian, as every measured store has it:
+            // the first asset at 1x is the word 0x100, the key 0x10000.
+            let key = word.swap_bytes();
+            assert!(key >> 30 <= 2, "{}: scale bits of {key:#x}", at.display());
+            assert!(
+                (key >> 16) & 0x3fff != 0,
+                "{}: identifier of {key:#x}",
+                at.display()
+            );
+            let words: Vec<u32> = value
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().expect("words of four")))
+                .collect();
+            assert_eq!(words.len(), 14, "{}: bitmap value", at.display());
+            assert_eq!(words[3], 9, "{}: the appearance field", at.display());
+            assert!(
+                words[4..9].iter().all(|w| *w == u32::MAX),
+                "{}: the appearance words of {key:#x}",
+                at.display()
+            );
+            assert_eq!(
+                &words[9..13],
+                &[1u32, 1, 2, 1],
+                "{}: the scale words of {key:#x}",
+                at.display()
+            );
+            assert_eq!(
+                words[13],
+                u32::MAX,
+                "{}: the tail of {key:#x}",
+                at.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_measured_ios_app_store_layout_is_matched_field_for_field() {
+        // The store xtool compiles is checked against the layout first,
+        // then the ground truth: the Xcode-built iOS app stores the chain
+        // measures against, one path per line in $XTOOL_GT_CARS. The
+        // 85-valued type slots a scan of the SDK's stores shows belong to
+        // macOS stores; the iOS app stores — the target of these builds —
+        // key every asset with zero in both type slots.
+        let dir = temp("ioslayout");
+        icon_catalog(&dir);
+        let compiled =
+            compile_catalog(&dir.join("Assets.xcassets"), "iphoneos", "17.0").expect("car");
+        let bom = Bom::parse(&compiled.car).expect("the store reads");
+        assert_ios_store_layout(&bom, Path::new("xtool's store"));
+        let Ok(list) = std::env::var("XTOOL_GT_CARS") else {
+            return;
+        };
+        let mut scanned = 0;
+        let text = std::fs::read_to_string(&list).expect("the store list");
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let path = PathBuf::from(line);
+            let bytes = std::fs::read(&path).expect("the store");
+            let bom = Bom::parse(&bytes).expect("the store reads");
+            assert_ios_store_layout(&bom, &path);
+            scanned += 1;
+        }
+        assert!(scanned > 0, "{list} names no store");
     }
 }
