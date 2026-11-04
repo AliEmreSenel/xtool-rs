@@ -144,7 +144,12 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
 /// plist, and print the diagnostics the tool prints.
 pub fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|arg| arg == "--version") {
-        print!("{IBTOOL_VERSION}");
+        // One grammar for every caller, the shim's included: Swift Build's
+        // probe names a format and decodes a plist.
+        print!(
+            "{}",
+            crate::resourcetools::version_output("ibtool", args, IBTOOL_VERSION)
+        );
         return Ok(());
     }
     let inv = parse(args)?;

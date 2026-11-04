@@ -41,6 +41,12 @@ const VERSION: &str = "xcstringstool version xtool-1.0\n";
 /// The asset compiler's own version.
 const ACTOOL_VERSION: &str = "actool version xtool-1.0\n";
 
+/// The version Swift Build's probe reads: the toolchain's own
+/// `Contents/version.plist` numbers — `CFBundleVersion` and
+/// `CFBundleShortVersionString` of the Xcode a build compiles against.
+const SDK_BUNDLE_VERSION: &str = "25183.120.5";
+const SDK_SHORT_VERSION: &str = "27.1";
+
 /// Install the compiler in the package root: a script that answers as
 /// `program` tells it to, under the tool's own name.
 ///
@@ -81,6 +87,36 @@ pub fn install_all(checkouts: &Path, program: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The `--version` answer in the format `--output-format` names. Swift
+/// Build probes the interface tools with `--version --output-format xml1`
+/// and decodes stdout as a plist naming `com.apple.<tool>.version`, whose
+/// `bundle-version` and `short-bundle-version` it reads as numbers: a text
+/// line is no plist, the decode fails, and the planning that probes the
+/// tool dies — measured on the swift-build backend as twelve "Failed to
+/// decode version info" errors killing a package's production build. A
+/// terminal asks for no format and gets the tool's own line.
+pub(crate) fn version_output(tool: &str, args: &[String], text: &str) -> String {
+    match value(args, "--output-format") {
+        Some("xml1") => format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n\
+             <dict>\n\
+             \t<key>com.apple.{tool}.version</key>\n\
+             \t<dict>\n\
+             \t\t<key>bundle-version</key>\n\
+             \t\t<string>{SDK_BUNDLE_VERSION}</string>\n\
+             \t\t<key>short-bundle-version</key>\n\
+             \t\t<string>{SDK_SHORT_VERSION}</string>\n\
+             \t</dict>\n\
+             </dict>\n\
+             </plist>\n"
+        ),
+        _ => text.to_owned(),
+    }
+}
+
 /// Answer one tool's invocation: `xtool <tool> ...`. Every tool has its own
 /// frontend; a name that carries no compiler answers that it does not, and
 /// the build that needed it fails naming the tool.
@@ -88,7 +124,7 @@ pub fn run(tool: &str, args: &[String]) -> Result<()> {
     match tool {
         "actool" => {
             if args.iter().any(|arg| arg == "--version") {
-                print!("{ACTOOL_VERSION}");
+                print!("{}", version_output("actool", args, ACTOOL_VERSION));
                 return Ok(());
             }
             return crate::actool::run(args);
@@ -109,7 +145,10 @@ pub fn run(tool: &str, args: &[String]) -> Result<()> {
         }
         "ibtool" => {
             if args.iter().any(|arg| arg == "--version") {
-                print!("{}", crate::ibtool::IBTOOL_VERSION);
+                print!(
+                    "{}",
+                    version_output("ibtool", args, crate::ibtool::IBTOOL_VERSION)
+                );
                 return Ok(());
             }
             return crate::ibtool::run(args);
@@ -743,6 +782,48 @@ mod tests {
         assert!(
             VERSION.starts_with("xcstringstool version xtool-"),
             "{VERSION}"
+        );
+    }
+
+    #[test]
+    fn a_version_probe_with_a_format_answers_the_plist_swift_build_decodes() {
+        // Swift Build runs `--version --output-format xml1` and decodes
+        // stdout as a plist naming com.apple.<tool>.version, reading both
+        // versions as numbers.
+        let args: Vec<String> = ["--version", "--output-format", "xml1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for tool in ["actool", "ibtool"] {
+            let answer = version_output(tool, &args, "text");
+            let value = plist::from_bytes::<plist::Value>(answer.as_bytes())
+                .expect("the answer is a plist");
+            let key = format!("com.apple.{tool}.version");
+            let dict = value
+                .as_dictionary()
+                .and_then(|d| d.get(&key))
+                .and_then(|d| d.as_dictionary())
+                .unwrap_or_else(|| panic!("{key}: {answer}"));
+            for field in ["bundle-version", "short-bundle-version"] {
+                let s = dict
+                    .get(field)
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_else(|| panic!("{tool}: {field}"));
+                assert!(
+                    s.split('.')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+                    "{tool}: {field} is no numeric version: {s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_probe_without_a_format_answers_the_tools_own_line() {
+        let args: Vec<String> = ["--version"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            version_output("actool", &args, ACTOOL_VERSION),
+            ACTOOL_VERSION
         );
     }
 }
