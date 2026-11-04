@@ -1917,44 +1917,24 @@ async fn tunnel(conn: Connection) -> Result<()> {
 /// handshake answers, `untrusted.tunnelservice` is InvalidService.)
 async fn rsd(conn: Connection) -> Result<()> {
     on_device(move || {
-        use std::io::Read;
-
         let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
         let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
         let params = proxy.handshake()?;
         let mut net = mobdev::tunnel::Net::open(&params, proxy.into_stream())?;
-        let mut stream = net.connect(params.server_rsd_port)?;
+        // The peer id: the reference client keeps one host-wide on disk, and every
+        // connection to one tunnel has to share it.
+        let peer_uuid = [
+            0x78, 0x74, 0x6f, 0x6f, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2a,
+        ];
+        let services = mobdev::rsd::manifest(&mut net, params.server_rsd_port, peer_uuid)?;
         println!(
-            "rsd: connected to [{}] port {}",
-            params.server_address, params.server_rsd_port
+            "rsd: [{}] port {} -- {} services",
+            params.server_address,
+            params.server_rsd_port,
+            services.len()
         );
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_secs(10) && buffer.len() < 200000 {
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-                Err(error) => {
-                    eprintln!("rsd: read: {error}");
-                    break;
-                }
-            }
-        }
-        println!(
-            "rsd: {} bytes, first: {:?}",
-            buffer.len(),
-            &buffer[..buffer.len().min(24)]
-        );
-        for (i, frame) in mobdev::h2::decode(&buffer).0.iter().enumerate() {
-            println!(
-                "  frame {i}: {} stream {} flags {:#x} body {} bytes {:?}",
-                frame.kind.name(),
-                frame.stream,
-                frame.flags,
-                frame.body.len(),
-                &frame.body[..frame.body.len().min(48)]
-            );
+        for service in &services {
+            println!("  {:<58} :{}", service.name, service.port);
         }
         Ok(())
     })

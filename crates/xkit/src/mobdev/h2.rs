@@ -138,6 +138,46 @@ pub fn headers_frame(stream: u32, body: &[u8], end_stream: bool) -> Vec<u8> {
     frame
 }
 
+/// A DATA frame on a stream. RSD's streams stay open, so no END_STREAM.
+pub fn data_frame(stream: u32, body: &[u8]) -> Vec<u8> {
+    let mut frame = vec![
+        (body.len() >> 16) as u8,
+        (body.len() >> 8) as u8,
+        body.len() as u8,
+        0x00,
+        0x00,
+        (stream >> 24) as u8,
+        (stream >> 16) as u8,
+        (stream >> 8) as u8,
+        stream as u8,
+    ];
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// A WINDOW_UPDATE granting `increment` bytes: stream 0 is the whole
+/// connection, larger ids are one stream.
+pub fn window_update_frame(stream: u32, increment: u32) -> Vec<u8> {
+    let mut frame = vec![
+        0,
+        0,
+        4,
+        0x08,
+        0,
+        (stream >> 24) as u8,
+        (stream >> 16) as u8,
+        (stream >> 8) as u8,
+        stream as u8,
+    ];
+    frame.extend_from_slice(&increment.to_be_bytes());
+    frame
+}
+
+/// The SETTINGS frame flagged as the ACK the peer's SETTINGS expects.
+pub fn settings_ack_frame() -> Vec<u8> {
+    vec![0, 0, 0, 0x04, 0x01, 0, 0, 0, 0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

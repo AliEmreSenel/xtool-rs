@@ -29,6 +29,7 @@ use crate::{Error, Result};
 pub mod h2;
 pub mod lockdown;
 pub mod pairing;
+pub mod rsd;
 pub mod services;
 pub mod tunnel;
 pub mod usbmux;
