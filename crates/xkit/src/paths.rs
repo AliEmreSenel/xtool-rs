@@ -58,6 +58,36 @@ pub fn anisette_url() -> Option<String> {
     std::env::var("XTOOL_ANISETTE_URL").ok()
 }
 
+/// A local header provider, invoked directly without a shell or inherited
+/// environment. Persist its argv in `$XTOOL_HOME/anisette.json` as `command`.
+pub fn anisette_command() -> Result<Option<Vec<String>>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Config {
+        command: Vec<String>,
+    }
+    let command = if let Some(program) = std::env::var_os("XTOOL_ANISETTE_COMMAND") {
+        vec![program.to_string_lossy().into_owned()]
+    } else {
+        let path = home()?.join("anisette.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice::<Config>(&bytes)
+                    .map_err(|e| crate::Error::msg(format!("{}: {e}", path.display())))?
+                    .command
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if command.is_empty() || !Path::new(&command[0]).is_absolute() {
+        return Err(crate::Error::msg(
+            "anisette command must name an absolute executable path",
+        ));
+    }
+    Ok(Some(command))
+}
+
 /// Where the built-in anisette provider keeps its provisioning (`adi.pb`).
 pub fn anisette_dir() -> Result<PathBuf> {
     Ok(home()?.join("anisette"))

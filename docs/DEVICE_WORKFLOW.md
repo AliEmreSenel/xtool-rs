@@ -1,0 +1,136 @@
+# Signing, installation and debugging
+
+The device workflow was exercised on the paired iPhone 13 running iOS 27.0.
+Commands assume `xtool` is on your PATH; otherwise use the path of the
+binary you built.
+
+## Build and install
+
+```sh
+xtool project build /path/to/App.xcodeproj --configuration Debug --sign --ipa --install
+xtool apps
+xtool launch <installed-bundle-id>
+```
+
+With one device connected, xtool selects and registers that device before
+requesting a provisioning profile. Use `--udid <udid>` when several devices
+are connected. Valid profiles and the saved signing identity are reused.
+A personal team's issued ID is `XTL-<team>.<original-id>`; use the installed
+ID shown by `xtool apps` for launch, uninstall and debugger commands.
+
+Existing signed bundles and archives can also be installed directly:
+
+```sh
+xtool install /path/to/App.app
+xtool install /path/to/App.ipa
+xtool uninstall <installed-bundle-id>
+```
+
+The first installation of a personal developer profile can require Trust or
+Verify App in **Settings → General → VPN & Device Management** on the phone.
+Keep the phone unlocked for launch and debugging. Successful installation
+and authorization to launch are separate device checks.
+
+The signer preserves Mach-O segment/section offsets, signs XML and DER
+entitlements in their correct slots, seals Info.plist and bundle resources,
+and includes the Apple WWDR G3 intermediate in its CMS signature. The
+intermediate came from Apple's certificate-authority endpoint and its chain
+was verified against the bundled Apple root. A linker's ad-hoc signature is
+not treated as an identity signature for installation.
+
+## Developer image
+
+```sh
+xtool ddi status
+xtool ddi mount-personalized /path/to/Restore
+```
+
+The directory must contain Apple's `BuildManifest.plist` and the image and
+trust-cache files named by its matching board/chip identity. xtool checks
+their SHA-384 digests, obtains a device-bound ticket directly from Apple's
+HTTPS TSS service, uploads the image and mounts it as `Personalized`.
+This request uses device identifiers and a nonce, and carries no Apple ID
+credentials. Mounting an already mounted image is a no-op.
+
+For this workspace, the assets were extracted as data from the existing
+Xcode installation's `Contents/Resources/Packages/XcodeSystemResources.pkg`
+and its `iOS_DDI.dmg`. No installer scripts were executed. They are cached at:
+
+```sh
+xtool ddi mount-personalized ~/.cache/xtool/ddi/27A9275/Restore
+```
+
+After mounting, the phone advertises its debugger and CoreDevice application
+services. Developer services use their manifest ports directly; debugproxy
+does not use an RSD check-in or an extra TLS upgrade. The image may need
+mounting again after a device restart.
+
+## Debugger
+
+To take a register snapshot of a running development app:
+
+```sh
+xtool debug attach <pid>
+```
+
+The command stops the process, reads ARM64 registers, and detaches. Apps must
+be development-signed with `get-task-allow`.
+
+For an interactive session, start a forwarder in one terminal:
+
+```sh
+xtool debug server --launch <installed-bundle-id> --port 12345
+# Or: xtool debug server --attach <pid> --port 12345
+```
+
+Wait for `debugger listening`. The launch variant starts the app suspended
+through CoreDevice and prepares its debugger connection. The forwarder
+accepts one client on loopback and keeps the userspace tunnel active while
+waiting. In another terminal, run a Linux LLDB with the remote-ios platform:
+
+```text
+platform select remote-ios
+settings set target.memory-module-load-level minimal
+settings set target.preload-symbols false
+target create /path/to/local/App.app/AppExecutable
+process connect connect://127.0.0.1:12345
+register read pc sp x30
+breakpoint set --name main
+continue
+thread backtrace
+process detach
+```
+
+Use the exact executable that was installed so addresses and symbols match.
+Without local system symbols, LLDB can read dyld/system metadata from device
+memory during the first session; that initial symbol loading can take time.
+
+On this host, the existing Swift LLDB is `/usr/lib/swift/usr/bin/lldb`. It
+needs the already installed Python 3.12 runtime:
+
+```sh
+PYTHONHOME="$HOME/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu" \
+LD_LIBRARY_PATH="$HOME/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu/lib" \
+  /usr/lib/swift/usr/bin/lldb
+```
+
+## Local anisette
+
+Signing reuses the saved Apple session and the configured local anisette
+provider. Its reviewed offline sandbox remains in place. See
+[LOCAL_ANISETTE.md](LOCAL_ANISETTE.md) for its source pin, isolation and SMS
+authentication setup.
+
+## Verification record
+
+The test app was signed with the real personal-team identity, installed,
+uninstalled and reinstalled. The final archive installation took 6.886 s.
+After the user trusted the profile, CoreDevice launched it and native debug
+attach read registers and detached successfully. A Linux LLDB session then
+launched suspended, connected, resolved and hit `main.swift:23`, printed the
+backtrace/registers, and detached with exit status 0. Initial system symbol
+loading reported the absence of a local shared cache; source debugging of the
+app still completed. Full Objective-C dispatch stepping was not validated.
+
+Regression checks: 279 tests passed, two ignored; formatting and clippy with
+warnings denied passed. The local device transcript and test logs are not part of the repository.

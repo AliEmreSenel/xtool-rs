@@ -69,6 +69,72 @@ pub struct Selection {
     pub identity: Identity,
 }
 
+/// Reuse valid profiles for a freshly rebuilt bundle tree, including App IDs
+/// previously assigned by xtool. Plan every selection before changing files.
+pub fn select_bundle_tree(
+    app_dir: &Path,
+    identity_id: &str,
+    udid: Option<&str>,
+    profiles: &[Mobileprovision],
+    identities: &[Identity],
+) -> Result<Selection> {
+    fn plan(
+        dir: &Path,
+        identity_id: &str,
+        udid: Option<&str>,
+        profiles: &[Mobileprovision],
+        identities: &[Identity],
+        planned: &mut Vec<(std::path::PathBuf, String, Selection)>,
+    ) -> Result<()> {
+        let original = bundle_id_of(dir)?;
+        let issued =
+            crate::provision::identifier(&crate::provision::sanitize(&original), identity_id);
+        let (id, selection) = match select(&original, udid, profiles, identities) {
+            Ok(selection) => (original, selection),
+            Err(_) => (issued.clone(), select(&issued, udid, profiles, identities)?),
+        };
+        planned.push((dir.to_owned(), id, selection));
+        for subdir in CODE_DIRS {
+            let path = dir.join(subdir);
+            if !path.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(path)? {
+                let path = entry?.path();
+                if path.is_dir()
+                    && BUNDLE_SUFFIXES
+                        .iter()
+                        .any(|suffix| path.to_string_lossy().ends_with(suffix))
+                {
+                    plan(&path, identity_id, udid, profiles, identities, planned)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut planned = Vec::new();
+    plan(
+        app_dir,
+        identity_id,
+        udid,
+        profiles,
+        identities,
+        &mut planned,
+    )?;
+    for (dir, id, selection) in &planned {
+        let mut info = Value::from_file(dir.join("Info.plist"))?;
+        info.as_dictionary_mut()
+            .ok_or_else(|| Error::msg("bundle Info.plist is not a dictionary"))?
+            .insert("CFBundleIdentifier".into(), Value::from(id.as_str()));
+        info.to_file_xml(dir.join("Info.plist"))?;
+        std::fs::write(
+            dir.join("embedded.mobileprovision"),
+            selection.profile.der(),
+        )?;
+    }
+    Ok(planned.remove(0).2)
+}
+
 /// Pick the profile that covers `udid` and `bundle_id`, and the identity whose
 /// certificate that profile authorises.
 pub fn select(
@@ -92,7 +158,7 @@ pub fn select(
             continue;
         }
         if let Some(udid) = udid {
-            if !profile.covers_device(udid) && !is_development(profile) {
+            if !profile.covers_device(udid) {
                 continue;
             }
         }
@@ -121,11 +187,6 @@ pub fn select(
     Err(Error::NoIdentity(format!(
         "no profile+identity pair for {bundle_id}: {cert_hint}"
     )))
-}
-
-fn is_development(profile: &Mobileprovision) -> bool {
-    // Development profiles embed ProvisionedDevices; App Store ones do not.
-    !profile.provisioned_devices().is_empty()
 }
 
 /// The grants a binary is signed with: the profile's entitlements, retargeted
@@ -231,13 +292,13 @@ pub fn sign_app(app_dir: &Path, selection: &Selection, debug: bool) -> Result<()
         profile: &selection.profile,
         debug,
     };
-    sign_bundle(app_dir, &recipe)?;
-
     std::fs::write(
         app_dir.join("embedded.mobileprovision"),
         recipe.profile.der(),
     )
     .map_err(|e| Error::msg(format!("cannot write embedded.mobileprovision: {e}")))?;
+    // The profile is a sealed resource and must be present before signing.
+    sign_bundle(app_dir, &recipe)?;
     // The file records what the signature carries, so it is written from the
     // entitlements that were actually used, not recomputed from the profile.
     let name = executable_of(app_dir)?;
@@ -275,12 +336,25 @@ impl Recipe<'_> {
     }
 
     fn sign(&self, path: &Path, identifier: &str, entitlements: Option<&[u8]>) -> Result<()> {
+        self.sign_sealed(path, identifier, entitlements, None, None)
+    }
+
+    fn sign_sealed(
+        &self,
+        path: &Path,
+        identifier: &str,
+        entitlements: Option<&[u8]>,
+        info_plist: Option<&[u8]>,
+        resources: Option<&[u8]>,
+    ) -> Result<()> {
         let signing = macho::Signing {
             identifier,
             team_id: (!self.team.is_empty()).then_some(self.team),
             entitlements,
             identity: Some((self.der, self.key_pem)),
             page_size: 0,
+            info_plist,
+            resources,
         };
         macho::sign_file(path, &signing).map_err(|e| {
             Error::msg(format!(
@@ -309,8 +383,115 @@ fn sign_bundle(dir: &Path, recipe: &Recipe) -> Result<()> {
     let bundle_id = bundle_id_of(dir)?;
     let executable = executable_of(dir)?;
     let xml = bundle_entitlements(dir, recipe, &bundle_id, &executable)?;
-    sign_nested(dir, &bundle_id, recipe, Some(&xml))?;
-    recipe.sign(&dir.join(&executable), &bundle_id, Some(&xml))
+    std::fs::write(dir.join(format!("{executable}.entitlements")), &xml)?;
+    sign_nested(dir, &bundle_id, recipe, None)?;
+    let resources = seal_resources(dir, &executable)?;
+    let info = std::fs::read(dir.join("Info.plist"))?;
+    recipe.sign_sealed(
+        &dir.join(&executable),
+        &bundle_id,
+        Some(&xml),
+        Some(&info),
+        Some(&resources),
+    )
+}
+
+/// Apple's v1/v2 resource envelope. Executables and Info.plist are sealed by
+/// the CodeDirectory; the envelope covers the remaining files and symlinks.
+fn seal_resources(dir: &Path, executable: &str) -> Result<Vec<u8>> {
+    use openssl::hash::{hash, MessageDigest};
+    use sha2::{Digest, Sha256};
+    fn walk(
+        root: &Path,
+        path: &Path,
+        executable: &str,
+        files: &mut Dictionary,
+        files2: &mut Dictionary,
+    ) -> Result<()> {
+        let mut entries = std::fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if name == "_CodeSignature"
+                || name == "Info.plist"
+                || name == executable
+                || name == "PkgInfo"
+                || name == "CodeResources"
+            {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                let target = std::fs::read_link(&path)?;
+                files2.insert(
+                    name,
+                    crate::plistx::dict_with(|d| {
+                        d.insert(
+                            "symlink".into(),
+                            Value::from(target.to_string_lossy().as_ref()),
+                        );
+                    }),
+                );
+            } else if kind.is_dir() {
+                walk(root, &path, executable, files, files2)?;
+            } else if kind.is_file() {
+                let bytes = std::fs::read(&path)?;
+                files.insert(
+                    name.clone(),
+                    Value::Data(hash(MessageDigest::sha1(), &bytes)?.to_vec()),
+                );
+                files2.insert(
+                    name,
+                    crate::plistx::dict_with(|d| {
+                        d.insert("hash2".into(), Value::Data(Sha256::digest(&bytes).to_vec()));
+                    }),
+                );
+            }
+        }
+        Ok(())
+    }
+    let mut files = Dictionary::new();
+    let mut files2 = Dictionary::new();
+    walk(dir, dir, executable, &mut files, &mut files2)?;
+    let envelope = crate::plistx::dict_with(|d| {
+        d.insert("files".into(), Value::Dictionary(files));
+        d.insert("files2".into(), Value::Dictionary(files2));
+        d.insert(
+            "rules".into(),
+            crate::plistx::dict_with(|r| {
+                r.insert("^.*".into(), Value::Boolean(true));
+            }),
+        );
+        d.insert(
+            "rules2".into(),
+            crate::plistx::dict_with(|r| {
+                r.insert("^.*".into(), Value::Boolean(true));
+                for pattern in [
+                    "^Info\\.plist$",
+                    "^PkgInfo$",
+                    "^CodeResources$",
+                    "^_CodeSignature/",
+                ] {
+                    r.insert(
+                        pattern.into(),
+                        crate::plistx::dict_with(|p| {
+                            p.insert("omit".into(), Value::Boolean(true));
+                            p.insert("weight".into(), Value::from(100));
+                        }),
+                    );
+                }
+            }),
+        );
+    });
+    let bytes = crate::plistx::encode_xml(&envelope)?;
+    std::fs::create_dir_all(dir.join("_CodeSignature"))?;
+    std::fs::write(dir.join("_CodeSignature/CodeResources"), &bytes)?;
+    Ok(bytes)
 }
 
 /// Sign the code a bundle contains before the bundle's own binary is hashed.
@@ -354,7 +535,15 @@ fn sign_framework(
     sign_nested(dir, container, recipe, entitlements)?;
     let identifier = framework_id(dir, container, &stem);
     let executable = executable_of(dir).unwrap_or_else(|_| stem.clone());
-    recipe.sign(&dir.join(&executable), &identifier, entitlements)
+    let resources = seal_resources(dir, &executable)?;
+    let info = std::fs::read(dir.join("Info.plist"))?;
+    recipe.sign_sealed(
+        &dir.join(&executable),
+        &identifier,
+        entitlements,
+        Some(&info),
+        Some(&resources),
+    )
 }
 
 /// A framework signs as its own bundle ID when it declares one. The dylibs
@@ -392,17 +581,26 @@ fn sign_dylib(
     )
 }
 
-/// True if `app_dir`'s Mach-O already carries a code signature load command.
+/// Whether a bundle carries an identity signature. A
+/// linker's ad-hoc LC_CODE_SIGNATURE alone cannot authorize installation.
 pub fn is_signed(app_dir: &Path, executable: &str) -> Result<bool> {
     let path = app_dir.join(executable);
     let bytes = std::fs::read(&path)
         .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
-    check_signed(&bytes).ok_or_else(|| {
+    let signed = check_signed(&bytes).ok_or_else(|| {
         Error::msg(format!(
             "{} is not a Mach-O binary (bad magic)",
             path.display()
         ))
-    })
+    })?;
+    Ok(signed
+        && macho::signature_of(&bytes)
+            .and_then(macho::blobs)
+            .is_some_and(|blobs| {
+                blobs
+                    .iter()
+                    .any(|(slot, blob)| *slot == 0x10000 && blob.len() > 8)
+            }))
 }
 
 /// Scan a Mach-O image for a code signature load command; `None` when the bytes

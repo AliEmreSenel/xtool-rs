@@ -329,13 +329,11 @@ impl<S: Read + Write> InstallationProxy<S> {
         loop {
             let reply = match super::recv_plist(&mut self.stream) {
                 Ok(reply) => reply,
-                // Measured on iPhone 13 / iOS 27.0: installation_proxy
-                // closes the connection without a word on a package it
-                // refuses (the probe appex); one it can read answers an
-                // Error plist. The close is the refusal -- name it.
+                // EOF is a transport failure unless the device returned an
+                // Error plist. Do not report it as a signature verdict.
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     return Err(Error::Message(
-                        "the device refused the package and closed the install".into(),
+                        "installation service disconnected before reporting completion".into(),
                     ));
                 }
                 Err(e) => return Err(e),
@@ -470,6 +468,21 @@ impl<S: Read + Write> InstallationProxy<S> {
             .map(str::to_owned)
             .ok_or_else(|| Error::msg(format!("{bundle_id} has no bundle path")))
     }
+
+    pub fn app_executable(&mut self, bundle_id: &str) -> Result<String> {
+        let apps = self.lookup(Some(bundle_id))?;
+        let app = apps
+            .get(bundle_id)
+            .and_then(Value::as_dictionary)
+            .ok_or_else(|| Error::msg(format!("{bundle_id} is not installed")))?;
+        let path = app
+            .str("Path")
+            .ok_or_else(|| Error::msg("installed app has no Path"))?;
+        let executable = app
+            .str("CFBundleExecutable")
+            .ok_or_else(|| Error::msg("installed app has no CFBundleExecutable"))?;
+        Ok(format!("{path}/{executable}"))
+    }
 }
 
 /// Where an `.ipa` is staged on the device before installation. Xtool uses
@@ -504,7 +517,79 @@ impl ImageMounter {
             d.insert("Command".into(), Value::from("LookupImage"));
             d.insert("ImageType".into(), Value::from(image_type));
         }))?;
-        Ok(reply.data("ImageSignature").map(|d| d.to_vec()))
+        if reply.get("ImagePresent").and_then(Value::as_boolean) == Some(false) {
+            return Ok(None);
+        }
+        Ok(reply
+            .data("ImageSignature")
+            .or_else(|| reply.array("ImageSignature")?.first()?.as_data())
+            .filter(|data| !data.is_empty())
+            .map(<[u8]>::to_vec))
+    }
+
+    /// Mounted images, including personalized developer images on iOS 17+.
+    /// On recent releases LookupImage may omit their signatures entirely.
+    pub fn mounted_images(&mut self) -> Result<Vec<Dictionary>> {
+        let reply = self.command(&plistx::dict_of(|d| {
+            d.insert("Command".into(), Value::from("CopyDevices"));
+        }))?;
+        let entries = reply
+            .array("EntryList")
+            .ok_or_else(|| Error::msg("image mounter did not return EntryList"))?;
+        Ok(entries
+            .iter()
+            .filter_map(Value::as_dictionary)
+            .cloned()
+            .collect())
+    }
+
+    pub fn personalization_identifiers(&mut self) -> Result<Dictionary> {
+        let reply = self.command(&plistx::dict_of(|d| {
+            d.insert(
+                "Command".into(),
+                Value::from("QueryPersonalizationIdentifiers"),
+            );
+        }))?;
+        reply
+            .dict("PersonalizationIdentifiers")
+            .cloned()
+            .ok_or_else(|| Error::msg("image mounter returned no personalization identifiers"))
+    }
+
+    pub fn personalization_nonce(&mut self) -> Result<Vec<u8>> {
+        let reply = self.command(&plistx::dict_of(|d| {
+            d.insert("Command".into(), Value::from("QueryNonce"));
+            d.insert(
+                "PersonalizedImageType".into(),
+                Value::from("DeveloperDiskImage"),
+            );
+        }))?;
+        reply
+            .data("PersonalizationNonce")
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| Error::msg("image mounter returned no personalization nonce"))
+    }
+
+    pub fn mount_personalized(
+        &mut self,
+        image: &[u8],
+        trust_cache: &[u8],
+        ticket: &[u8],
+    ) -> Result<()> {
+        self.upload("Personalized", ticket, image)?;
+        let reply = self.command(&plistx::dict_of(|d| {
+            d.insert("Command".into(), Value::from("MountImage"));
+            d.insert("ImageType".into(), Value::from("Personalized"));
+            d.insert("ImageSignature".into(), Value::Data(ticket.to_vec()));
+            d.insert("ImageTrustCache".into(), Value::Data(trust_cache.to_vec()));
+        }))?;
+        if reply.str("Status") != Some("Complete") {
+            return Err(Error::msg(format!(
+                "personalized image mount failed: {}",
+                plistx::summarize(&Value::Dictionary(reply))
+            )));
+        }
+        Ok(())
     }
 
     /// Upload an image. `signature` is the device's own signature file.
@@ -666,71 +751,168 @@ fn status_ok(reply: &Dictionary) -> Result<()> {
 }
 
 /// debugserver: launch and attach, over the GDB remote serial protocol.
-pub struct DebugServer {
-    stream: Stream,
+/// The lockdown service speaks RSP on the TLS stream; the tunnel's
+/// debugproxy speaks it on a bare socket, so the protocol rides any
+/// `Read + Write` and only the service doors are stream-bound.
+pub struct DebugServer<S = Stream> {
+    stream: S,
     ack: bool,
+}
+
+/// The general registers after a stop, in GDB's arm64 order: x0..x30,
+/// sp, pc (cpsr follows the pc and is not kept).
+pub struct Registers {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
 }
 
 impl DebugServer {
     /// Prefer the TLS-wrapped DVT proxy, fall back to the plain service.
     pub fn start(client: &mut Lockdown) -> Result<DebugServer> {
         let stream = client.start_debugserver()?;
-        Ok(DebugServer { stream, ack: true })
+        Ok(DebugServer::new(stream))
+    }
+
+    /// Launch `bundle_id`'s executable: look it up, then run it under
+    /// debugserver and detach.
+    pub fn launch_app(client: &mut Lockdown, bundle_id: &str, args: &[String]) -> Result<()> {
+        let mut inst = InstallationProxy::start(client)?;
+        let executable = inst.app_executable(bundle_id)?;
+        let mut argv = vec![executable];
+        argv.extend(args.iter().cloned());
+        let mut server = DebugServer::start(client)?;
+        server.launch(&argv)
+    }
+}
+
+impl<S: Read + Write> DebugServer<S> {
+    /// One debugserver session on a raw RSP socket — the tunnel's
+    /// debugproxy is debugserver, packets bare on the stream.
+    pub fn new(stream: S) -> DebugServer<S> {
+        DebugServer { stream, ack: true }
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
     }
 
     /// Send `$packet#checksum`, read the reply, acknowledge it.
     pub fn command(&mut self, packet: &str) -> Result<String> {
         let checksum: u8 = packet.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
-        let mut out = format!("${packet}#{checksum:02X}");
+        let out = format!("${packet}#{checksum:02X}");
         // debugserver wants the packet framed with `$…#`, no trailing newline.
-        super::write_all(&mut self.stream, out.as_bytes())?;
-        out.clear();
-        out.push_str(&self.receive()?);
-        Ok(out)
-    }
-
-    /// Read one `$…#xx` packet.
-    fn receive(&mut self) -> Result<String> {
-        let mut byte = [0u8; 1];
-        if self.ack {
-            self.stream.read_exact(&mut byte)?;
-            if byte[0] == b'+' {
-                // acknowledgement of our previous packet; the payload follows
-            } else if byte[0] != b'$' {
-                return Err(Error::msg(format!(
-                    "debugserver sent an unexpected byte {:#04x}",
-                    byte[0]
-                )));
-            }
-        }
-        if self.ack {
-            self.stream.read_exact(&mut byte)?;
-        }
-        if byte[0] != b'$' {
-            return Err(Error::msg("debugserver packet does not start with $"));
-        }
-        let mut body = Vec::new();
+        self.stream.write_all(out.as_bytes())?;
+        self.stream.flush()?;
         loop {
-            self.stream.read_exact(&mut byte)?;
-            if byte[0] == b'#' {
-                break;
+            let reply = self.receive_packet()?;
+            if let Some(console) = reply.strip_prefix('O').and_then(|v| hex::decode(v).ok()) {
+                std::io::stderr().write_all(&console)?;
+            } else {
+                return Ok(reply);
             }
-            body.push(byte[0]);
         }
-        let mut checksum = [0u8; 2];
-        self.stream.read_exact(&mut checksum)?;
-        if self.ack {
-            self.stream.write_all(b"+")?;
-            self.stream.flush()?;
-        }
-        let text = String::from_utf8_lossy(&body).into_owned();
-        let _ = checksum;
-        Ok(text)
     }
 
-    /// Ask for a 1 KB packet size, like Xtool's Debugger.
+    /// Read one `$…#xx` packet — including the ones debugserver sends
+    /// unasked: the stop reply that follows an attach's `OK`.
+    pub fn receive_packet(&mut self) -> Result<String> {
+        const MAX_PACKET: usize = 4 * 1024 * 1024;
+        for _ in 0..3 {
+            let mut byte = [0u8; 1];
+            loop {
+                self.stream.read_exact(&mut byte)?;
+                match byte[0] {
+                    b'$' => break,
+                    b'+' if self.ack => continue,
+                    b'-' => return Err(Error::msg("debugserver rejected the packet checksum")),
+                    other => return Err(Error::msg(format!("unexpected RSP byte {other:#04x}"))),
+                }
+            }
+            let mut wire = Vec::new();
+            loop {
+                self.stream.read_exact(&mut byte)?;
+                if byte[0] == b'#' {
+                    break;
+                }
+                if wire.len() >= MAX_PACKET {
+                    return Err(Error::msg("debugserver packet exceeds 4 MiB"));
+                }
+                wire.push(byte[0]);
+            }
+            let mut checksum = [0u8; 2];
+            self.stream.read_exact(&mut checksum)?;
+            let expected = std::str::from_utf8(&checksum)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok());
+            let actual = wire.iter().fold(0u8, |sum, b| sum.wrapping_add(*b));
+            // Apple's debugproxy uses #00 once no-ack mode is negotiated.
+            if self.ack && expected != Some(actual) {
+                self.stream.write_all(b"-")?;
+                self.stream.flush()?;
+                continue;
+            }
+            if self.ack {
+                self.stream.write_all(b"+")?;
+                self.stream.flush()?;
+            }
+            let mut body = Vec::new();
+            let mut at = 0;
+            while at < wire.len() {
+                match wire[at] {
+                    b'}' => {
+                        at += 1;
+                        body.push(
+                            *wire
+                                .get(at)
+                                .ok_or_else(|| Error::msg("truncated RSP escape"))?
+                                ^ 0x20,
+                        );
+                    }
+                    b'*' => {
+                        at += 1;
+                        let count = wire
+                            .get(at)
+                            .and_then(|b| b.checked_sub(29))
+                            .ok_or_else(|| Error::msg("invalid RSP repeat"))?;
+                        let value = *body
+                            .last()
+                            .ok_or_else(|| Error::msg("RSP repeat without a preceding byte"))?;
+                        if body.len() + usize::from(count) > MAX_PACKET {
+                            return Err(Error::msg("expanded RSP packet exceeds 4 MiB"));
+                        }
+                        body.extend(std::iter::repeat_n(value, usize::from(count)));
+                    }
+                    value => body.push(value),
+                }
+                at += 1;
+            }
+            return String::from_utf8(body).map_err(|_| Error::msg("RSP response is not UTF-8"));
+        }
+        Err(Error::msg(
+            "debugserver repeatedly sent an invalid checksum",
+        ))
+    }
+
+    /// Negotiate packet features, no-ack mode and readable device errors.
     pub fn set_max_packet_size(&mut self) -> Result<()> {
-        self.command("qSupported:qRelaxPacketInfo+#")?;
+        self.initialize(true)
+    }
+
+    /// Keep acknowledgement mode intact while preparing an attach for LLDB;
+    /// LLDB must negotiate no-ack mode on the same connection itself.
+    pub fn prepare_forwarding(&mut self) -> Result<()> {
+        self.initialize(false)
+    }
+
+    fn initialize(&mut self, no_ack: bool) -> Result<()> {
+        self.stream.write_all(b"+")?;
+        self.command("qSupported:PacketSize=4000")?;
+        if no_ack && self.command("QStartNoAckMode")? == "OK" {
+            self.ack = false;
+        }
+        self.command("QEnableErrorStrings")?;
+        self.command("QSetDetachOnError:1")?;
         Ok(())
     }
 
@@ -743,7 +925,11 @@ impl DebugServer {
                 .iter()
                 .map(|b| format!("{b:02X}"))
                 .collect::<String>();
-            packet.push_str(&format!(",{},{},", arg.len() * 2, idx));
+            if idx > 0 {
+                packet.push(',');
+            }
+            // Apple's A packet uses decimal lengths and argument indices.
+            packet.push_str(&format!("{},{idx},", hex.len()));
             packet.push_str(&hex);
         }
         let reply = self.command(&packet)?;
@@ -758,6 +944,19 @@ impl DebugServer {
     /// Launch the app: set argv, wait for the launch, detach so it keeps
     /// running without us.
     pub fn launch(&mut self, argv: &[String]) -> Result<()> {
+        self.launch_stopped(argv)?;
+        self.detach()
+    }
+
+    pub fn launch_stopped(&mut self, argv: &[String]) -> Result<u32> {
+        self.command("QSetDetachOnError:1")?;
+        if let Some(directory) = argv
+            .first()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .and_then(|p| p.to_str())
+        {
+            self.command(&format!("QSetWorkingDir:{}", hex::encode(directory)))?;
+        }
         self.set_argv(argv)?;
         let reply = self.command("qLaunchSuccess")?;
         if reply != "OK" {
@@ -765,40 +964,102 @@ impl DebugServer {
                 "the app did not launch (debugserver said {reply})"
             )));
         }
-        let _ = self.command("D");
-        Ok(())
+        self.current_pid()
     }
 
     /// Attach to a process by name and immediately detach, which is what
     /// Xtool's Debugger does to wake a suspended launch.
     pub fn attach(&mut self, process: &str) -> Result<()> {
         loop {
-            let reply = self.command(&format!("vAttachWait;{process}"))?;
+            let reply = self.command(&format!("vAttachWait;{}", hex::encode(process)))?;
             if !reply.is_empty() {
                 break;
             }
         }
-        let _ = self.command("D");
+        self.detach()
+    }
+
+    /// Attach to a running process by pid: debugserver accepts (`OK`)
+    /// and stops it with a `T` signal packet; from that stop the
+    /// registers read. (Some debugserver builds answer the attach with
+    /// the stop packet directly — both orders end the same way.)
+    pub fn attach_pid(&mut self, pid: u32) -> Result<String> {
+        let reply = self.command(&format!("vAttach;{pid:x}"))?;
+        if reply.starts_with('E') {
+            return Err(Error::msg(format!(
+                "debugserver refused pid {pid}: {reply}"
+            )));
+        }
+        if reply.starts_with(['T', 'S']) {
+            return Ok(reply);
+        }
+        if reply != "OK" {
+            return Err(Error::msg(format!("unexpected attach response: {reply}")));
+        }
+        let stop = self.receive_packet()?;
+        if !stop.starts_with(['T', 'S']) {
+            return Err(Error::msg(format!("process did not stop: {stop}")));
+        }
+        Ok(stop)
+    }
+
+    pub fn detach(&mut self) -> Result<()> {
+        let reply = self.command("D")?;
+        if reply != "OK" {
+            return Err(Error::msg(format!("debugserver detach failed: {reply}")));
+        }
         Ok(())
     }
 
-    /// Launch `bundle_id`'s executable: look it up, then run it under
-    /// debugserver and detach.
-    pub fn launch_app(client: &mut Lockdown, bundle_id: &str, args: &[String]) -> Result<()> {
-        let mut inst = InstallationProxy::start(client)?;
-        let path = inst.app_path(bundle_id)?;
-        let executable = format!(
-            "{path}/{}",
-            std::path::Path::new(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        );
-        let mut argv = vec![executable];
-        argv.extend(args.iter().cloned());
-        let mut server = DebugServer::start(client)?;
-        server.launch(&argv)
+    pub fn current_pid(&mut self) -> Result<u32> {
+        let reply = self.command("qProcessInfo")?;
+        let pid = reply
+            .split(';')
+            .find_map(|field| field.strip_prefix("pid:"))
+            .unwrap_or("");
+        u32::from_str_radix(pid, 16)
+            .map_err(|_| Error::msg(format!("debugserver returned no process id: {reply}")))
     }
+
+    /// ARM64 GPRs after a stop: 31 x registers, sp and pc, each 8 bytes.
+    pub fn registers(&mut self) -> Result<Registers> {
+        let bulk = self.command("g")?;
+        if !bulk.is_empty() {
+            return parse_registers(&bulk);
+        }
+        // Current debugproxy builds omit the bulk g packet, but implement p.
+        let mut reply = String::new();
+        for register in 0..33 {
+            let value = self.command(&format!("p{register:x}"))?;
+            if value.len() != 16 {
+                return Err(Error::msg(format!(
+                    "debugserver refused ARM64 register {register}: {value}"
+                )));
+            }
+            reply.push_str(&value);
+        }
+        parse_registers(&reply)
+    }
+}
+
+/// ARM64 GPRs are 64-bit little-endian values; SIMD registers follow them.
+fn parse_registers(reply: &str) -> Result<Registers> {
+    let bytes = hex::decode(reply)
+        .map_err(|_| Error::msg("debugserver returned a non-hex register file"))?;
+    if bytes.len() < 33 * 8 {
+        return Err(Error::msg(
+            "debugserver returned a truncated ARM64 register file",
+        ));
+    }
+    let mut words = [0u64; 33];
+    for (i, word) in words.iter_mut().enumerate() {
+        *word = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    Ok(Registers {
+        x: words[..31].try_into().unwrap(),
+        sp: words[31],
+        pc: words[32],
+    })
 }
 
 /// house_arrest: reach an app's Documents/Bundle container over AFC-style
@@ -955,13 +1216,13 @@ impl Read for Syslog {
     }
 }
 
-impl Read for DebugServer {
+impl<S: Read> Read for DebugServer<S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.stream.read(buf)
     }
 }
 
-impl Write for DebugServer {
+impl<S: Write> Write for DebugServer<S> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.stream.write(buf)
     }
@@ -1003,5 +1264,92 @@ mod tests {
             error.to_string().contains("serverRSDPort"),
             "the wall says: {error}"
         );
+    }
+
+    #[test]
+    fn the_register_file_is_x_sp_pc_little_endian() {
+        // ARM64 GPRs are 8 bytes, followed by a 4-byte CPSR and SIMD state.
+        let mut reply = String::new();
+        for word in 0..33u64 {
+            let value = 0x1000 + word;
+            for byte in value.to_le_bytes() {
+                reply.push_str(&format!("{byte:02x}"));
+            }
+        }
+        reply.push_str("00000000");
+        let regs = parse_registers(&reply).unwrap();
+        assert_eq!(regs.x[0], 0x1000);
+        assert_eq!(regs.x[30], 0x1000 + 30); // lr
+        assert_eq!(regs.sp, 0x1000 + 31);
+        assert_eq!(regs.pc, 0x1000 + 32);
+        // An answer shorter than the register file is the wall, not zeros.
+        assert!(parse_registers(&reply[..100]).is_err());
+    }
+
+    struct Wire {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+    impl Read for Wire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+    impl Write for Wire {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn server(reply: &[u8]) -> DebugServer<Wire> {
+        DebugServer::new(Wire {
+            input: std::io::Cursor::new(reply.to_vec()),
+            output: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn rsp_accepts_packets_with_or_without_a_separate_ack() {
+        for wire in [b"+$OK#9a".as_slice(), b"$OK#9a"] {
+            let mut server = server(wire);
+            assert_eq!(server.receive_packet().unwrap(), "OK");
+            assert_eq!(server.stream.output, b"+");
+        }
+    }
+
+    #[test]
+    fn rsp_rejects_a_bad_checksum_and_accepts_the_retransmission() {
+        let mut server = server(b"$OK#00$OK#9a");
+        assert_eq!(server.receive_packet().unwrap(), "OK");
+        assert_eq!(server.stream.output, b"-+");
+    }
+
+    #[test]
+    fn apple_no_ack_mode_uses_placeholder_checksums() {
+        let mut server = server(b"$OK#00$QC0#00");
+        server.ack = false;
+        assert_eq!(server.receive_packet().unwrap(), "OK");
+        assert_eq!(server.receive_packet().unwrap(), "QC0");
+        assert!(server.stream.output.is_empty());
+    }
+
+    #[test]
+    fn rsp_decodes_escaped_bytes_and_run_length_encoding() {
+        let mut server = server(b"$a}\x03#e1$0* #7a");
+        assert_eq!(server.receive_packet().unwrap(), "a#");
+        assert_eq!(server.receive_packet().unwrap(), "0000");
+    }
+
+    #[test]
+    fn apple_launch_arguments_have_decimal_lengths_and_no_leading_comma() {
+        let mut server = server(b"+$OK#9a");
+        server.set_argv(&["abcdef".into(), "x".into()]).unwrap();
+        assert!(server
+            .stream
+            .output
+            .starts_with(b"$A12,0,616263646566,2,1,78#"));
     }
 }

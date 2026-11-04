@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 
+use aes::Aes256;
 use aes_gcm::aead::{Aead, Nonce, Payload};
-use aes_gcm::Aes256Gcm;
+use aes_gcm::{aead::consts::U16, AesGcm};
 use hmac::{Hmac, KeyInit as _, Mac};
 use plist::Value;
 use sha2::Sha256;
@@ -40,9 +41,11 @@ pub fn decrypt(encrypted: &[u8], sk: &[u8]) -> Result<Vec<u8>> {
     }
     let (aad, rest) = encrypted.split_at(3);
     let (nonce_bytes, body) = rest.split_at(16);
+    // Grand Slam uses a 16-byte IV; Aes256Gcm's default is 12 bytes.
+    type AppleGcm = AesGcm<Aes256, U16>;
     let cipher =
-        Aes256Gcm::new_from_slice(sk).map_err(|e| Error::msg(format!("invalid AES key: {e}")))?;
-    let nonce = Nonce::<Aes256Gcm>::try_from(nonce_bytes)
+        AppleGcm::new_from_slice(sk).map_err(|e| Error::msg(format!("invalid AES key: {e}")))?;
+    let nonce = Nonce::<AppleGcm>::try_from(nonce_bytes)
         .map_err(|e| Error::msg(format!("invalid GCM nonce: {e}")))?;
     cipher
         .decrypt(&nonce, Payload { msg: body, aad })
@@ -129,4 +132,29 @@ pub fn is_expired(token: &AppToken) -> bool {
 /// Convenience: the anisette fetch the ds layer needs for session headers.
 pub async fn anisette(client: &GrandSlamClient) -> Result<AnisetteData> {
     AnisetteData::fetch(client.http()).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn apple_token_envelope_accepts_a_16_byte_iv_and_authenticates_its_header() {
+        let key = [0x31; 32];
+        let iv = [0x42; 16];
+        let aad = b"XYZ";
+        let plaintext = b"developer-services token payload";
+        let mut tag = [0; 16];
+        let ciphertext = openssl::symm::encrypt_aead(
+            openssl::symm::Cipher::aes_256_gcm(),
+            &key,
+            Some(&iv),
+            aad,
+            plaintext,
+            &mut tag,
+        )
+        .unwrap();
+        let mut envelope = [aad.as_slice(), &iv, &ciphertext, &tag].concat();
+        assert_eq!(super::decrypt(&envelope, &key).unwrap(), plaintext);
+        envelope[0] ^= 1;
+        assert!(super::decrypt(&envelope, &key).is_err());
+    }
 }

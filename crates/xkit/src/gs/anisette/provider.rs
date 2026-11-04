@@ -38,7 +38,7 @@ static PROVIDER: tokio::sync::OnceCell<tokio::sync::Mutex<Adi>> =
     tokio::sync::OnceCell::const_new();
 
 pub(super) async fn fetch(http: &reqwest::Client) -> Result<AnisetteData> {
-    let device = DeviceInfo::load()?;
+    let mut device = DeviceInfo::load()?;
     let mutex = PROVIDER
         .get_or_try_init(|| async {
             Adi::open(&natives(http).await?, &device).map(tokio::sync::Mutex::new)
@@ -51,6 +51,7 @@ pub(super) async fn fetch(http: &reqwest::Client) -> Result<AnisetteData> {
         // may carry $XTOOL_* overrides, and a one-off test id must not
         // become the machine's stored identity.
         DeviceInfo::update_routing_info(&routing_info)?;
+        device.routing_info = routing_info;
     }
     let (otp, machine_id) = adi.request_otp(DS_ID)?;
     let base64 = base64::engine::general_purpose::STANDARD;
@@ -62,6 +63,7 @@ pub(super) async fn fetch(http: &reqwest::Client) -> Result<AnisetteData> {
         machine_id: base64.encode(machine_id),
         local_user_id: device.local_user_id.clone(),
         one_time_password: base64.encode(otp),
+        serial_number: None,
         device,
     })
 }
@@ -120,7 +122,7 @@ async fn provision(adi: &Adi, device: &DeviceInfo, http: &reqwest::Client) -> Re
         &plistx::encode_xml(&empty)?,
     )
     .await?;
-    let spim = decode64(&response_str(&text, "spim")?);
+    let spim = decode64(&response_str(&text, "spim")?, "spim")?;
 
     let (cpim, session) = adi.start_provisioning(DS_ID, &spim)?;
     let finish = finish_provisioning(
@@ -166,12 +168,14 @@ async fn finish_provisioning(
         response
             .str("ptm")
             .ok_or_else(|| Error::msg("midFinishProvisioning returned no `ptm`"))?,
-    );
+        "ptm",
+    )?;
     let tk = decode64(
         response
             .str("tk")
             .ok_or_else(|| Error::msg("midFinishProvisioning returned no `tk`"))?,
-    );
+        "tk",
+    )?;
     let routing_info = response
         .str("X-Apple-I-MD-RINFO")
         .unwrap_or(ROUTING_INFO)
@@ -230,8 +234,8 @@ fn encode64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn decode64(text: &str) -> Vec<u8> {
+fn decode64(text: &str, field: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(text)
-        .unwrap_or_default()
+        .map_err(|_| Error::msg(format!("provisioning returned invalid base64 in `{field}`")))
 }

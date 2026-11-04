@@ -186,6 +186,11 @@ enum Command {
         #[command(subcommand)]
         cmd: CrashCmd,
     },
+    /// Debugger: attach to a running process, over the developer tunnel
+    Debug {
+        #[command(subcommand)]
+        cmd: DebugCmd,
+    },
     /// Developer disk images and developer mode
     Ddi {
         #[command(subcommand)]
@@ -222,6 +227,9 @@ enum AuthCmd {
         /// else the Apple ID password.
         #[arg(long, value_enum)]
         mode: Option<AuthMode>,
+        /// Request SMS verification for accounts without a trusted Apple device.
+        #[arg(long)]
+        sms: bool,
     },
     /// Delete the stored credentials
     Logout {
@@ -409,6 +417,12 @@ enum DsListCmd {
 enum DdiCmd {
     /// Report the mounted image and developer mode
     Status,
+    /// Personalize and mount Apple assets from a local directory containing BuildManifest.plist
+    MountPersonalized {
+        directory: PathBuf,
+        #[command(flatten)]
+        conn: Connection,
+    },
     /// Upload and mount a developer disk image
     Mount {
         image: PathBuf,
@@ -466,21 +480,23 @@ impl Connection {
             return Ok(Some(udid.clone()));
         }
         let mode = if self.usb {
-            "USB"
+            Some("USB")
         } else if self.network {
-            "Network"
+            Some("Network")
         } else {
-            return Ok(None);
+            None
         };
         let mut matches = mobdev::usbmux::devices()?
             .into_iter()
-            .filter(|d| d.connection_type.eq_ignore_ascii_case(mode))
+            .filter(|d| mode.is_none_or(|mode| d.connection_type.eq_ignore_ascii_case(mode)))
             .collect::<Vec<_>>();
         matches.sort_by_key(|d| d.device_id);
+        matches.dedup_by(|a, b| a.udid == b.udid);
         match matches.len() {
-            0 => anyhow::bail!("no {mode} devices attached"),
+            0 if mode.is_none() => Ok(None),
+            0 => anyhow::bail!("no {} devices attached", mode.unwrap()),
             1 => Ok(Some(matches.remove(0).udid)),
-            n => anyhow::bail!("{n} {mode} devices attached; pass --udid"),
+            n => anyhow::bail!("{n} devices attached; pass --udid"),
         }
     }
 }
@@ -515,6 +531,7 @@ async fn main() -> Result<()> {
                 issuer: None,
                 key_id: None,
                 mode: None,
+                sms: false,
             }))
             .await
         }
@@ -561,6 +578,7 @@ async fn main() -> Result<()> {
         Command::Tunnel { conn } => tunnel(conn).await,
         Command::Rsd { conn } => rsd(conn).await,
         Command::Crash { cmd } => crash(cmd).await,
+        Command::Debug { cmd } => debug(cmd).await,
         Command::Ddi { cmd } => ddi(cmd).await,
         Command::Profile { cmd } => profile(cmd).await,
         Command::Unpair { udid } => unpair(udid).await,
@@ -605,7 +623,10 @@ async fn setup() -> Result<()> {
     println!("usbmuxd: {}", describe(mobdev::usbmux::devices()));
     match paths::anisette_url() {
         Some(url) => println!("anisette: {url} (external server, legacy portal only)"),
-        None => println!("anisette: built in (provisions this machine on first use)"),
+        None => match paths::anisette_command()? {
+            Some(command) => println!("anisette: local helper ({})", command[0]),
+            None => println!("anisette: built in (provisions this machine on first use)"),
+        },
     }
     let token = ds::AuthToken::load()?;
     println!(
@@ -637,6 +658,7 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
             issuer,
             key_id,
             mode,
+            sms,
         } => {
             // An explicit mode is a request, not a hint: silently signing in the
             // other way would save credentials the user did not ask for.
@@ -670,19 +692,20 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
                     .interact()?,
             };
             let client = gs::GrandSlamClient::new()?;
-            let mut prompt = Prompt;
+            let mut prompt = Prompt { sms };
             let login = gs::login(&client, &username, &password, &mut prompt).await?;
             let app = gs::apptokens::xcode_token(&client, &login).await?;
             let mut token = ds::AuthToken::xcode_session(
                 username.to_lowercase(),
                 login.adsid.clone(),
-                app.value,
+                app.value.clone(),
                 app.expiry,
             );
+            token.save()?;
             println!("signed in as {}", login.adsid);
             // The team decides which certificates and profiles you can use.
             let teams = ds::LegacyClient::new()?
-                .list_teams(&login.adsid, &login.idms_token)
+                .list_teams(&login.adsid, &app.value)
                 .await?;
             match teams.as_slice() {
                 [] => println!("this Apple ID is not enrolled in the Developer Program"),
@@ -1178,7 +1201,8 @@ async fn build_app(
         .map_err(|e| anyhow::anyhow!("cannot read entitlements {path}: {e}"))?;
     }
     if sign {
-        sign_the_app(&app.dir, &target.bundle_id, None).await?;
+        let udid = Connection::default().target()?;
+        sign_the_app(&app.dir, &target.bundle_id, udid.as_deref()).await?;
     }
     let mut out = app.dir.clone();
     if ipa {
@@ -1207,7 +1231,7 @@ fn stage_ipa(app_dir: &Path) -> Result<PathBuf> {
 
 /// Sign a built bundle with the profile and identity that cover it, pulling the
 /// profiles from the developer account the caller signed in to.
-async fn sign_the_app(app_dir: &Path, bundle_id: &str, udid: Option<&str>) -> Result<()> {
+async fn sign_the_app(app_dir: &Path, _bundle_id: &str, udid: Option<&str>) -> Result<()> {
     let token = ds::AuthToken::require()?;
     let client = ds::AscClient::from_token(&token)?;
     let mut profiles = Vec::new();
@@ -1221,15 +1245,17 @@ async fn sign_the_app(app_dir: &Path, bundle_id: &str, udid: Option<&str>) -> Re
     let identities = sign::load_identities();
     // Debug signing, because a signed app that a debugger cannot attach to is
     // useless for `dev run`; distribution signing is a release-build concern.
-    let selection = match sign::select(bundle_id, udid, &profiles, &identities) {
-        Ok(selection) => selection,
-        // Nothing on the account matches the app. Register what it needs and sign
-        // with that, the way installing from Xcode provisions on the fly.
-        Err(e) => {
-            println!("no usable profile: {e}");
-            return provision_and_sign(app_dir, &client, &token, udid).await;
-        }
-    };
+    let selection =
+        match sign::select_bundle_tree(app_dir, &token.identity_id(), udid, &profiles, &identities)
+        {
+            Ok(selection) => selection,
+            // Nothing on the account matches the app. Register what it needs and sign
+            // with that, the way installing from Xcode provisions on the fly.
+            Err(e) => {
+                println!("no usable profile: {e}");
+                return provision_and_sign(app_dir, &client, &token, udid).await;
+            }
+        };
     sign::sign_app(app_dir, &selection, true)?;
     print_signed(app_dir, &selection);
     Ok(())
@@ -1354,11 +1380,7 @@ async fn dev(cmd: DevCmd) -> Result<()> {
             let (app, target) = build_app(config, false, toolchain::IOS_TRIPLE, false).await?;
             let udid = conn.target()?;
             if !sign::is_signed(&app.dir, &target.product)? {
-                // An unsigned bundle is refused at install, so sign it. A failure
-                // is a warning, not a stop: a bundle signed elsewhere installs.
-                if let Err(e) = sign_the_app(&app.dir, &target.bundle_id, udid.as_deref()).await {
-                    println!("warning: the app is unsigned: {e}");
-                }
+                sign_the_app(&app.dir, &target.bundle_id, udid.as_deref()).await?;
             }
             let staged = stage_ipa(&app.dir)?;
             let result = install_ipa(staged.clone(), udid).await;
@@ -1636,14 +1658,8 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 true => conn.target()?,
                 false => None,
             };
-            if sign {
+            if sign || (install && !sign::is_signed(&app.dir, &executable)?) {
                 sign_the_app(&app.dir, &app.bundle_id, udid.as_deref()).await?;
-            } else if install && !sign::is_signed(&app.dir, &executable)? {
-                // An unsigned bundle is refused at install, so sign it. A failure
-                // is a warning, not a stop: a bundle signed elsewhere installs.
-                if let Err(e) = sign_the_app(&app.dir, &app.bundle_id, udid.as_deref()).await {
-                    println!("warning: the app is unsigned: {e}");
-                }
             }
 
             let mut written = app.dir.clone();
@@ -1664,16 +1680,17 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
 }
 
 async fn ds(cmd: DsCmd) -> Result<()> {
-    let token = ds::AuthToken::require()?;
+    if matches!(cmd, DsCmd::Anisette) {
+        let data = gs::apptokens::anisette(&gs::GrandSlamClient::new()?).await?;
+        for (key, value) in data.dictionary() {
+            println!("{key}: {value}");
+        }
+        return Ok(());
+    }
+    let mut token = ds::AuthToken::require()?;
     let client = ds::AscClient::from_token(&token)?;
     match cmd {
-        DsCmd::Anisette => {
-            let data = gs::apptokens::anisette(&gs::GrandSlamClient::new()?).await?;
-            for (key, value) in data.dictionary() {
-                println!("{key}: {value}");
-            }
-            return Ok(());
-        }
+        DsCmd::Anisette => unreachable!("handled before loading credentials"),
         DsCmd::Teams { .. } => {
             let ds::AuthToken::XcodeSession {
                 adsid,
@@ -1684,7 +1701,14 @@ async fn ds(cmd: DsCmd) -> Result<()> {
                 println!("teams come from an Apple ID session; sign in with an Apple ID");
                 return Ok(());
             };
-            for team in ds::LegacyClient::new()?.list_teams(adsid, session).await? {
+            let teams = ds::LegacyClient::new()?.list_teams(adsid, session).await?;
+            if let [only] = teams.as_slice() {
+                if token.team_id().is_none() {
+                    token.set_team_id(&only.id);
+                    token.save()?;
+                }
+            }
+            for team in teams {
                 let free = if team.is_free { " (personal)" } else { "" };
                 println!("{}  {}{free}", team.id, team.name);
             }
@@ -1796,8 +1820,13 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
                 let stream = open_service(net, services, SVC_INSTALLATION)?;
                 let mut inst = mobdev::services::InstallationProxy::over(stream);
                 inst.install(mobdev::services::STAGING_FILE, |status| {
-                    if let Some(percent) = status.get("PercentComplete").and_then(|v| v.as_real()) {
+                    if let Some(percent) = status.get("PercentComplete").and_then(|v| {
+                        v.as_real()
+                            .or_else(|| v.as_unsigned_integer().map(|n| n as f64))
+                    }) {
                         print!("\rinstalling: {:.0}%", percent);
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
                     }
                 })
             };
@@ -1830,10 +1859,12 @@ async fn install(path: PathBuf, conn: Connection) -> Result<()> {
 }
 
 async fn uninstall(bundle_id: String, conn: Connection) -> Result<()> {
+    let udid = conn.target()?;
     on_device(move || {
-        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
-        let mut inst = mobdev::services::InstallationProxy::start(&mut client)?;
-        inst.uninstall(&bundle_id)?;
+        with_tunnel(udid.as_deref(), &mut |net, rsd| {
+            let stream = open_service(net, rsd, SVC_INSTALLATION)?;
+            mobdev::services::InstallationProxy::over(stream).uninstall(&bundle_id)
+        })?;
         println!("uninstalled {bundle_id}");
         Ok(())
     })
@@ -1841,35 +1872,49 @@ async fn uninstall(bundle_id: String, conn: Connection) -> Result<()> {
 }
 
 async fn launch(bundle_id: String, args: Vec<String>, conn: Connection) -> Result<()> {
+    let udid = conn.target()?;
     on_device(move || {
-        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
-        mobdev::services::DebugServer::launch_app(&mut client, &bundle_id, &args)?;
-        println!("launched {bundle_id}");
-        Ok(())
+        with_tunnel(udid.as_deref(), &mut |net, rsd| {
+            if rsd
+                .services
+                .iter()
+                .any(|s| s.name == "com.apple.coredevice.appservice")
+            {
+                let mut stream = open_service(net, rsd, "com.apple.coredevice.appservice")?;
+                let pid = mobdev::coredevice::launch(&mut stream, &bundle_id, &args, false)?;
+                println!("launched {bundle_id} (pid {pid})");
+                return Ok(());
+            }
+            let executable = {
+                let stream = open_service(net, rsd, SVC_INSTALLATION)?;
+                mobdev::services::InstallationProxy::over(stream).app_executable(&bundle_id)?
+            };
+            let mut server = mobdev::services::DebugServer::new(open_debug_service(net, rsd)?);
+            server.set_max_packet_size()?;
+            let mut argv = vec![executable];
+            argv.extend(args.iter().cloned());
+            let pid = server.launch_stopped(&argv)?;
+            server.detach()?;
+            println!("launched {bundle_id} (pid {pid})");
+            Ok(())
+        })
     })
     .await
 }
 
-/// Every app the device knows about: identifier and display name.
 async fn apps(conn: Connection) -> Result<()> {
+    let udid = conn.target()?;
     on_device(move || {
-        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
-        let mut inst = mobdev::services::InstallationProxy::start(&mut client)?;
-        let apps = inst.browse()?;
-        for app in &apps {
-            let id = app
-                .get("CFBundleIdentifier")
-                .and_then(|v| v.as_string())
-                .unwrap_or("-");
-            let name = app
-                .get("CFBundleName")
-                .and_then(|v| v.as_string())
-                .unwrap_or("-");
-            println!("{id}  {name}");
-        }
-        println!("{} apps", apps.len());
-        let _ = client.goodbye();
-        Ok(())
+        with_tunnel(udid.as_deref(), &mut |net, rsd| {
+            let stream = open_service(net, rsd, SVC_INSTALLATION)?;
+            let apps = mobdev::services::InstallationProxy::over(stream).browse()?;
+            for app in &apps {
+                let text = |key| app.get(key).and_then(|v| v.as_string()).unwrap_or("-");
+                println!("{}  {}", text("CFBundleIdentifier"), text("CFBundleName"));
+            }
+            println!("{} apps", apps.len());
+            Ok(())
+        })
     })
     .await
 }
@@ -1984,6 +2029,9 @@ pub enum CrashCmd {
 const SVC_CRASH_COPY: &str = "com.apple.crashreportcopymobile.shim.remote";
 const SVC_AFC: &str = "com.apple.afc.shim.remote";
 const SVC_INSTALLATION: &str = "com.apple.mobile.installation_proxy.shim.remote";
+/// The debugger is not in the manifest (measured iOS 27.0): the RSD
+/// `connect` request is the only door it has.
+const SVC_DEBUGPROXY: &str = "com.apple.internal.dt.remote.debugproxy";
 
 /// Crash reports, over the developer tunnel. (Measured on iPhone 13 /
 /// iOS 27.0: the copy service is listed in the manifest, its socket is plain
@@ -2023,16 +2071,167 @@ async fn crash(cmd: CrashCmd) -> Result<()> {
     }
 }
 
-/// What a tunnel service session carries: the published manifest, and the
-/// RSD door the RemoteXPC services are ordered through.
-struct Rsd {
-    services: Vec<mobdev::rsd::Service>,
-    port: u16,
-    peer_uuid: [u8; 16],
+/// Debugger subcommands, over the developer tunnel's debugproxy.
+#[derive(Subcommand)]
+enum DebugCmd {
+    /// Attach to a running process, print its registers, detach
+    Attach {
+        /// Process id, as the device sees it
+        pid: u32,
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Forward one LLDB/GDB session to the device (loopback only)
+    #[command(group(clap::ArgGroup::new("process").args(["attach", "launch"]).required(true)))]
+    Server {
+        #[arg(long, default_value_t = 12345)]
+        port: u16,
+        /// Attach before accepting LLDB, leaving the process stopped
+        #[arg(long, conflicts_with = "launch")]
+        attach: Option<u32>,
+        /// Launch this installed bundle suspended, then attach for LLDB
+        #[arg(long, conflicts_with = "attach")]
+        launch: Option<String>,
+        #[command(flatten)]
+        conn: Connection,
+    },
 }
 
-/// The tunnel and its RSD session: the base every tunnel service starts
-/// from.
+/// The debugger service is a raw manifest-port connection. Developer services
+/// appear after mounting the DDI and do not perform lockdown check-in or TLS.
+async fn debug(cmd: DebugCmd) -> Result<()> {
+    match cmd {
+        DebugCmd::Server {
+            port,
+            attach,
+            launch,
+            conn,
+        } => {
+            let udid = conn.target()?;
+            on_device(move || {
+                with_tunnel(udid.as_deref(), &mut |net, rsd| {
+                    let pid = if let Some(bundle_id) = &launch {
+                        let mut stream = open_service(net, rsd, "com.apple.coredevice.appservice")?;
+                        Some(mobdev::coredevice::launch(
+                            &mut stream,
+                            bundle_id,
+                            &[],
+                            true,
+                        )?)
+                    } else {
+                        attach
+                    };
+                    let mut remote = open_debug_service(net, rsd)?;
+                    if let Some(pid) = pid {
+                        let mut server = mobdev::services::DebugServer::new(remote);
+                        server.prepare_forwarding()?;
+                        server.attach_pid(pid)?;
+                        println!("attached to pid {pid}; waiting for LLDB");
+                        remote = server.into_inner();
+                    }
+                    let listener =
+                        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+                    listener.set_nonblocking(true)?;
+                    let port = listener.local_addr()?.port();
+                    println!("debugger listening on 127.0.0.1:{port}");
+                    println!("LLDB: platform select remote-ios; gdb-remote 127.0.0.1:{port}");
+                    use std::io::Write;
+                    std::io::stdout().flush()?;
+                    let (mut local, _) = loop {
+                        match listener.accept() {
+                            Ok(connection) => break connection,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                remote.pump_ms(20)
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    local.set_nonblocking(true)?;
+                    local.set_nodelay(true)?;
+                    relay_debugger(&mut local, &mut remote)
+                })
+            })
+            .await
+        }
+
+        DebugCmd::Attach { pid, conn } => {
+            let udid = conn.target()?;
+            on_device(move || {
+                with_tunnel(udid.as_deref(), &mut |net, rsd| {
+                    let conn = open_debug_service(net, rsd)?;
+                    let mut server = mobdev::services::DebugServer::new(conn);
+                    server.set_max_packet_size()?;
+                    server.attach_pid(pid)?;
+                    println!("attached to {pid}");
+                    let result = server.registers();
+                    let detached = server.detach();
+                    let regs = result?;
+                    detached?;
+                    println!(
+                        "pc = {:#014x}  sp = {:#014x}  lr = {:#014x}",
+                        regs.pc, regs.sp, regs.x[30]
+                    );
+                    Ok(())
+                })
+            })
+            .await
+        }
+    }
+}
+
+fn relay_debugger(
+    local: &mut std::net::TcpStream,
+    remote: &mut mobdev::tunnel::Conn<'_>,
+) -> XResult<()> {
+    use std::io::{ErrorKind, Read, Write};
+    let mut to_device = Vec::new();
+    let mut to_host = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        if to_device.len() < 65536 {
+            match local.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(n) => to_device.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !to_device.is_empty() {
+            match remote.try_write(&to_device) {
+                Ok(n) => {
+                    to_device.drain(..n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if to_host.len() < 65536 {
+            match remote.try_read(&mut buffer) {
+                Ok(0) => {
+                    local.write_all(&to_host)?;
+                    return Ok(());
+                }
+                Ok(n) => to_host.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !to_host.is_empty() {
+            match local.write(&to_host) {
+                Ok(n) => {
+                    to_host.drain(..n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+struct Rsd {
+    services: Vec<mobdev::rsd::Service>,
+}
+
 fn with_tunnel(
     udid: Option<&str>,
     task: &mut dyn FnMut(&mut mobdev::tunnel::Net, &Rsd) -> XResult<()>,
@@ -2041,27 +2240,24 @@ fn with_tunnel(
     let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
     let params = proxy.handshake()?;
     let mut net = mobdev::tunnel::Net::open(&params, proxy.into_stream())?;
-    // The peer id: the reference client keeps one host-wide on disk, and every
-    // connection to one tunnel has to share it.
     let peer_uuid = [
         0x78, 0x74, 0x6f, 0x6f, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2a,
     ];
     let services = mobdev::rsd::manifest(&mut net, params.server_rsd_port, peer_uuid)?;
-    task(
-        &mut net,
-        &Rsd {
-            services,
-            port: params.server_rsd_port,
-            peer_uuid,
-        },
-    )
+    task(&mut net, &Rsd { services })
 }
 
-/// One manifest service on the tunnel. A RemoteXPC service opens on the
-/// private endpoint its `connect` request orders (its manifest port is a
-/// shim that closes on the service's own protocol; measured on iOS 27.0
-/// with the AFC shim); a plain lockdown service opens on its port, past
-/// the check-in gate.
+fn open_debug_service<'a>(
+    net: &'a mut mobdev::tunnel::Net,
+    rsd: &Rsd,
+) -> XResult<mobdev::tunnel::Conn<'a>> {
+    let service = rsd.services.iter().find(|s| s.name == SVC_DEBUGPROXY)
+        .ok_or_else(|| Error::msg("debugger service unavailable; enable Developer Mode and mount the personalized developer image with `xtool ddi mount-personalized <directory>`"))?;
+    net.connect(service.port)
+}
+
+/// Lockdown shims require RSDCheckin. RemoteXPC callers receive the raw
+/// manifest-port stream and must perform their own RemoteXPC handshake.
 fn open_service<'a>(
     net: &'a mut mobdev::tunnel::Net,
     rsd: &Rsd,
@@ -2071,19 +2267,8 @@ fn open_service<'a>(
         .services
         .iter()
         .find(|s| s.name == name)
-        .ok_or_else(|| Error::Message(format!("the device manifest has no {name}")))?;
-    let port = if service.remote_xpc {
-        mobdev::rsd::start_service(net, rsd.port, rsd.peer_uuid, name)?
-    } else {
-        service.port
-    };
-    let mut stream = net.connect(port)?;
-    if std::env::var("XTOOL_RSD_DEBUG").is_ok() {
-        eprintln!(
-            "xtool: {name} on :{port} (remote-xpc: {})",
-            service.remote_xpc
-        );
-    }
+        .ok_or_else(|| Error::msg(format!("the device manifest has no {name}")))?;
+    let mut stream = net.connect(service.port)?;
     if !service.remote_xpc {
         mobdev::rsd::checkin(&mut stream)?;
     }
@@ -2102,17 +2287,60 @@ fn with_crash_service(
 }
 
 async fn ddi(cmd: DdiCmd) -> Result<()> {
+    use xkit::plistx::DictExt;
     match cmd {
+        DdiCmd::MountPersonalized { directory, conn } => {
+            let udid = conn.target()?;
+            let (mut mounter, prepared) = on_device(move || {
+                let mut client = mobdev::Lockdown::connect(udid.as_deref())?;
+                let ecid = client
+                    .value(None, "UniqueChipID")?
+                    .as_unsigned_integer()
+                    .ok_or_else(|| Error::msg("device has no ECID"))?;
+                let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
+                if mounter
+                    .mounted_images()?
+                    .iter()
+                    .any(|d| d.str("DiskImageType") == Some("Personalized"))
+                {
+                    return Ok((mounter, None));
+                }
+                if !mounter.developer_mode()? {
+                    return Err(Error::msg("enable Developer Mode on the device first"));
+                }
+                let ids = mounter.personalization_identifiers()?;
+                let nonce = mounter.personalization_nonce()?;
+                let prepared = mobdev::ddi::prepare(&directory, &ids, ecid, nonce)?;
+                Ok((mounter, Some(prepared)))
+            })
+            .await?;
+            let Some(prepared) = prepared else {
+                println!("already mounted");
+                return Ok(());
+            };
+            println!("requesting developer image ticket from Apple");
+            let ticket = mobdev::ddi::ticket(prepared.request).await?;
+            on_device(move || {
+                mounter.mount_personalized(&prepared.image, &prepared.trust_cache, &ticket)?;
+                println!("personalized developer image mounted");
+                Ok(())
+            })
+            .await
+        }
         DdiCmd::Status => {
             on_device(|| {
                 let mut client = mobdev::Lockdown::connect(None)?;
                 let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
-                match mounter.lookup(mobdev::services::DDI_TYPE)? {
-                    Some(signature) => println!(
-                        "developer image mounted (signature {} bytes)",
-                        signature.len()
-                    ),
-                    None => println!("no developer image mounted"),
+                let images = mounter.mounted_images()?;
+                if images.is_empty() {
+                    println!("no developer image mounted");
+                }
+                for image in images {
+                    println!(
+                        "{} image mounted: {}",
+                        image.str("DiskImageType").unwrap_or("unknown"),
+                        image.str("MountPath").unwrap_or("unknown path")
+                    );
                 }
                 println!("developer mode: {}", mounter.developer_mode()?);
                 Ok(())
@@ -2218,13 +2446,31 @@ async fn unpair(udid: Option<String>) -> Result<()> {
 }
 
 /// Ask the terminal for a two-factor code.
-struct Prompt;
+struct Prompt {
+    sms: bool,
+}
 
 impl gs::TwoFactorDelegate for Prompt {
+    fn prefer_sms(&self) -> bool {
+        self.sms
+    }
+    fn select_phone(&mut self, phones: &[(i64, String)]) -> XResult<i64> {
+        if let [only] = phones {
+            return Ok(only.0);
+        }
+        let labels: Vec<_> = phones.iter().map(|p| &p.1).collect();
+        let index = dialoguer::Select::new()
+            .with_prompt("Phone number for SMS")
+            .items(&labels)
+            .default(0)
+            .interact()
+            .map_err(|e| Error::msg(e.to_string()))?;
+        Ok(phones[index].0)
+    }
     fn fetch_code(&mut self) -> XResult<String> {
-        dialoguer::Input::<String>::new()
+        dialoguer::Password::new()
             .with_prompt("6-digit code")
-            .interact_text()
+            .interact()
             .map_err(|e| Error::msg(e.to_string()))
     }
 

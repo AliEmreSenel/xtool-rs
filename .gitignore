@@ -32,6 +32,11 @@ Package.swift.build/
 *.mobileprovision
 *.cer
 identities/
+/auth.json
+/device.json
+/anisette/
+/anisette-macos/
+/lockdown/
 
 *.swiftsourceinfo
 *.swiftmodule

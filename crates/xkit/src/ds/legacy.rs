@@ -41,7 +41,11 @@ pub struct LegacyClient {
 impl LegacyClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .http1_only()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(60))
+                .build()?,
         })
     }
 
@@ -161,16 +165,14 @@ impl LegacyClient {
         parameters.insert("protocolVersion".to_owned(), Value::from("QH65B2"));
         parameters.insert(
             "userLocale".to_owned(),
-            plistx::dict_with(|l| {
-                l.insert("formatString".to_owned(), Value::from("GMT"));
-                l.insert("locale".to_owned(), Value::from("en_US"));
-                l.insert("timeZone".to_owned(), Value::from("GMT"));
-            }),
+            Value::Array(vec![Value::from("en_US")]),
         );
 
         let mut builder = self
             .http
             .post(&url)
+            .header(reqwest::header::ACCEPT, "text/x-xml-plist")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US")
             .header(reqwest::header::USER_AGENT, "Xcode");
         for (key, value) in [
             ("X-Apple-I-Identity-Id".to_owned(), adsid.to_owned()),
@@ -198,7 +200,13 @@ impl LegacyClient {
             .send()
             .await?;
         let status = response.status();
-        let bytes = response.bytes().await?;
+        let encoding = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = super::decode_response_body(&encoding, &response.bytes().await?)?;
         if !status.is_success() {
             return Err(Error::Api {
                 status: status.as_u16(),

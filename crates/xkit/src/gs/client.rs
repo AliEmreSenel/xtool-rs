@@ -29,10 +29,22 @@ const GSA_CONTENT_TYPE: &str = "text/xml";
 /// per process; the built-in anisette provider calls this one directly.
 pub async fn lookup_endpoints(http: &reqwest::Client) -> Result<Endpoints> {
     let device = DeviceInfo::load()?;
+    lookup_for_device(http, &device).await
+}
+
+async fn lookup_for_device(http: &reqwest::Client, device: &DeviceInfo) -> Result<Endpoints> {
     let mut request = http
         .get(LOOKUP_URL)
         .header(reqwest::header::USER_AGENT, &device.user_agent);
-    for (key, value) in device.dictionary().into_iter().chain([
+    let mut identity = device.dictionary();
+    // The Android URL bag omits the desktop auth routes. Discovery uses a
+    // desktop profile; operations still use the provider's actual profile.
+    if device.client_info.contains("<Android;") {
+        identity[0].1 =
+            "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                .to_owned();
+    }
+    for (key, value) in identity.into_iter().chain([
         ("X-Apple-I-Locale".to_owned(), "en_US".to_owned()),
         ("X-Apple-I-TimeZone".to_owned(), "UTC".to_owned()),
         ("X-Apple-I-TimeZone-Offset".to_owned(), "0".to_owned()),
@@ -70,6 +82,7 @@ pub struct GrandSlamClient {
     http: reqwest::Client,
     device: DeviceInfo,
     endpoints: Mutex<Option<Endpoints>>,
+    sms_cookies: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl GrandSlamClient {
@@ -79,6 +92,7 @@ impl GrandSlamClient {
             http: crate::tls::apple()?.pool_max_idle_per_host(0).build()?,
             device: DeviceInfo::load()?,
             endpoints: Mutex::new(None),
+            sms_cookies: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -95,7 +109,8 @@ impl GrandSlamClient {
         if let Some(endpoints) = self.endpoints.lock().unwrap().clone() {
             return Ok(endpoints);
         }
-        let endpoints = lookup_endpoints(&self.http).await?;
+        let anisette = AnisetteData::fetch(&self.http).await?;
+        let endpoints = lookup_for_device(&self.http, &anisette.device).await?;
         *self.endpoints.lock().unwrap() = Some(endpoints.clone());
         Ok(endpoints)
     }
@@ -171,6 +186,7 @@ impl GrandSlamClient {
             .await?;
         let status = response.status();
         let bytes = response.bytes().await?;
+        tracing::debug!(operation, %status, "Grand Slam response");
         if !status.is_success() {
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -214,11 +230,7 @@ impl GrandSlamClient {
             .request(method, url)
             .headers(self.headers(&anisette, headers)?);
         if let Some(body) = body {
-            let envelope = plistx::dict_with(|d| {
-                d.insert("Header".to_owned(), plistx::dict_with(|_| {}));
-                d.insert("Request".to_owned(), Value::Dictionary(body));
-            });
-            builder = builder.body(plistx::encode_xml(&envelope)?);
+            builder = builder.body(plistx::encode_xml(&Value::Dictionary(body))?);
         }
         let response = builder.send().await?;
         let status = response.status();
@@ -253,6 +265,101 @@ impl GrandSlamClient {
         self.two_factor(reqwest::Method::POST, url, login, Some(body), extra)
             .await
     }
+
+    /// Apple's current SMS API uses JSON, numeric phone IDs and session
+    /// cookies from the `/auth` page. Keep those cookies inside this client.
+    pub(crate) async fn sms_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        login: &LoginData,
+        body: Option<serde_json::Value>,
+    ) -> Result<String> {
+        let anisette = AnisetteData::fetch(self.http()).await?;
+        let mut extra = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            (
+                "Accept".to_owned(),
+                if body.is_some() {
+                    "application/json"
+                } else {
+                    "text/html"
+                }
+                .to_owned(),
+            ),
+            ("Accept-Language".to_owned(), "en-us".to_owned()),
+            ("X-Apple-Identity-Token".to_owned(), login.identity_token()),
+            ("X-Apple-App-Info".to_owned(), XCODE_APP_INFO.to_owned()),
+            (XCODE_VERSION_KEY.to_owned(), XCODE_VERSION.to_owned()),
+        ];
+        let cookies = self
+            .sms_cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !cookies.is_empty() {
+            extra.push(("Cookie".to_owned(), cookies));
+        }
+        let mut request = self
+            .http
+            .request(method, url)
+            .headers(self.headers(&anisette, extra)?);
+        if let Some(body) = &body {
+            request = request.json(body);
+        }
+        let response = request.send().await?;
+        for cookie in response.headers().get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(cookie) = cookie.to_str() {
+                if let Some((name, value)) =
+                    cookie.split(';').next().and_then(|s| s.split_once('='))
+                {
+                    self.sms_cookies
+                        .lock()
+                        .unwrap()
+                        .insert(name.trim().to_owned(), value.to_owned());
+                }
+            }
+        }
+        let status = response.status();
+        let text = response.text().await?;
+        decode_sms_response(status.as_u16(), url, text, body.is_some())
+    }
+}
+
+fn decode_sms_response(status: u16, url: &str, text: String, expect_json: bool) -> Result<String> {
+    let json = serde_json::from_str::<serde_json::Value>(&text).ok();
+    let message = json
+        .as_ref()
+        .and_then(|json| json.get("serviceErrors"))
+        .and_then(|v| v.as_array())
+        .filter(|v| !v.is_empty())
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+    if !(200..300).contains(&status) {
+        return Err(Error::Api {
+            status,
+            url: url.to_owned(),
+            body: message
+                .unwrap_or_else(|| "Apple refused the SMS verification request".to_owned()),
+        });
+    }
+    if let Some(message) = message {
+        return Err(Error::msg(format!("Apple's SMS endpoint: {message}")));
+    }
+    if expect_json && !text.trim().is_empty() && !json.as_ref().is_some_and(|v| v.is_object()) {
+        return Err(Error::msg(
+            "Apple's SMS endpoint returned a page instead of a JSON result",
+        ));
+    }
+    Ok(text)
 }
 
 impl Default for GrandSlamClient {
@@ -279,7 +386,15 @@ fn envelope_dict(value: &Dictionary, key: &str) -> Option<Dictionary> {
 /// checked against: `0` is success, anything else is Apple's own auth error.
 pub(crate) fn check_status(value: &Dictionary) -> Result<()> {
     let empty = Dictionary::new();
-    let status = value.dict("Status").unwrap_or(&empty);
+    // Some answers carry the verdict inside `Response` and leave the top
+    // level bare (measured: `init` answers HTTP 200 with
+    // `Response.Status.ec = -80043` and no payload, which read only at the
+    // top level hid the code behind "response has no `sp`").
+    let response = value.dict("Response").unwrap_or(&empty);
+    let status = value
+        .dict("Status")
+        .or_else(|| response.dict("Status"))
+        .unwrap_or(&empty);
     let code = status.int("ec").unwrap_or(0);
     if code == 0 {
         return Ok(());
@@ -306,6 +421,23 @@ pub fn api_status(error: &Error) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sms_does_not_treat_a_successful_landing_page_or_json_error_as_delivery() {
+        let url = "https://gsa.apple.com/auth/verify/phone";
+        assert!(super::decode_sms_response(200, url, "<html>Sign in</html>".into(), true).is_err());
+        let error = super::decode_sms_response(
+            200,
+            url,
+            r#"{"serviceErrors":[{"message":"Could not send verification code"}]}"#.into(),
+            true,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Could not send verification code"));
+        assert!(super::decode_sms_response(200, url, r#"{"success":true}"#.into(), true).is_ok());
+        assert!(super::decode_sms_response(204, url, String::new(), true).is_ok());
+    }
     const SERVICE_URL: &str = "https://gsa.apple.com/grandslam/GsService2";
 
     /// The Grand Slam service, POSTed to as the repro does, status only.

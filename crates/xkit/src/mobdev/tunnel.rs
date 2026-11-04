@@ -45,6 +45,7 @@ const FIRST_LOCAL_PORT: u16 = 49152;
 pub struct Device {
     stream: Stream,
     rx: Vec<u8>,
+    pending: Vec<u8>,
     mtu: usize,
     started: Wall,
     /// The peer's last clock, echoed in every segment we send.
@@ -57,10 +58,11 @@ impl Device {
     pub fn new(mut stream: Stream, mtu: usize) -> Device {
         // A poll that finds nothing has to return; this timeout is the idle
         // tick of the whole stack.
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(20)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1)));
         Device {
             stream,
-            rx: vec![0; mtu],
+            rx: vec![0; mtu + IPV6_HEADER],
+            pending: Vec::new(),
             mtu,
             started: Wall::now(),
             peer_ts: 0,
@@ -71,18 +73,27 @@ impl Device {
     /// Read one IPv6 packet. `None` means nothing arrived, which is how the
     /// interface's poll loop learns to move on.
     fn read_packet(&mut self) -> Option<usize> {
-        let mut packet = vec![0u8; IPV6_HEADER];
-        if self.stream.read_exact(&mut packet).is_err() {
-            return None;
-        }
-        let payload = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-        if payload > self.mtu {
-            return None;
-        }
-        packet.resize(IPV6_HEADER + payload, 0);
-        if payload > 0 && self.stream.read_exact(&mut packet[IPV6_HEADER..]).is_err() {
-            return None;
-        }
+        // USB/TLS reads can split a packet at any byte. Preserve partial
+        // headers/bodies across idle timeouts, and retain coalesced packets.
+        let length = loop {
+            if self.pending.len() >= IPV6_HEADER {
+                let payload = u16::from_be_bytes([self.pending[4], self.pending[5]]) as usize;
+                if self.pending[0] >> 4 != 6 || payload > self.mtu {
+                    self.pending.clear();
+                    return None;
+                }
+                let length = IPV6_HEADER + payload;
+                if self.pending.len() >= length {
+                    break length;
+                }
+            }
+            let mut chunk = [0u8; 8192];
+            match self.stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => self.pending.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let mut packet: Vec<u8> = self.pending.drain(..length).collect();
         if let Some(ts) = strip_timestamp(&mut packet) {
             self.peer_ts = ts;
         }
@@ -141,7 +152,9 @@ impl DeviceTrait for Device {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
+        // Leave room for the timestamp option injected after smoltcp builds
+        // each TCP frame, so the result stays within the negotiated MTU.
+        caps.max_transmission_unit = self.mtu.saturating_sub(12);
         caps.max_burst_size = Some(1);
         caps
     }
@@ -326,10 +339,11 @@ impl Net {
 
     /// Connect to a port on the device through the tunnel.
     pub fn connect(&mut self, port: u16) -> Result<Conn<'_>> {
-        let socket = tcp::Socket::new(
+        let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; 1 << 16]),
             tcp::SocketBuffer::new(vec![0u8; 1 << 16]),
         );
+        socket.set_nagle_enabled(false);
         let handle = self.sockets.add(socket);
         // Every connection takes its own local port: a connect that reuses
         // the port of a session the device is still closing is a 4-tuple it
@@ -360,12 +374,17 @@ impl Net {
             }
             if state == tcp::State::Closed || Wall::now() > deadline {
                 self.sockets.get_mut::<tcp::Socket>(handle).abort();
+                self.sockets.remove(handle);
                 return Err(Error::msg(format!(
                     "the tunnel did not open port {port}: {state}"
                 )));
             }
         }
-        Ok(Conn { net: self, handle })
+        Ok(Conn {
+            net: self,
+            handle,
+            read_timeout: Duration::from_secs(10),
+        })
     }
 }
 
@@ -374,6 +393,14 @@ impl Net {
 pub struct Conn<'a> {
     net: &'a mut Net,
     handle: SocketHandle,
+    read_timeout: Duration,
+}
+
+// openssl prints the stream inside a handshake failure's message.
+impl std::fmt::Debug for Conn<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conn").finish_non_exhaustive()
+    }
 }
 
 impl Drop for Conn<'_> {
@@ -395,6 +422,45 @@ impl Drop for Conn<'_> {
 }
 
 impl Conn<'_> {
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_timeout = timeout;
+    }
+    /// Nonblocking operations for a local debugger's duplex relay. An empty
+    /// live receive buffer is WouldBlock; only a peer FIN is EOF.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.pump();
+        match self
+            .net
+            .sockets
+            .get_mut::<tcp::Socket>(self.handle)
+            .recv_slice(buf)
+        {
+            Ok(0) => Err(std::io::ErrorKind::WouldBlock.into()),
+            Ok(n) => Ok(n),
+            Err(tcp::RecvError::Finished) => Ok(0),
+            Err(tcp::RecvError::InvalidState) => Err(std::io::ErrorKind::ConnectionReset.into()),
+        }
+    }
+
+    pub fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.pump();
+        match self
+            .net
+            .sockets
+            .get_mut::<tcp::Socket>(self.handle)
+            .send_slice(buf)
+        {
+            Ok(0) => Err(std::io::ErrorKind::WouldBlock.into()),
+            Ok(n) => Ok(n),
+            Err(_) => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
     pub(crate) fn pump(&mut self) {
         self.net
             .iface
@@ -417,7 +483,10 @@ impl Conn<'_> {
 
 impl Read for Conn<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let deadline = Wall::now() + Duration::from_secs(10);
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Wall::now() + self.read_timeout;
         loop {
             self.pump();
             match self
@@ -426,8 +495,14 @@ impl Read for Conn<'_> {
                 .get_mut::<tcp::Socket>(self.handle)
                 .recv_slice(buf)
             {
-                Ok(n) => return Ok(n),
+                Ok(n) if n > 0 => return Ok(n),
                 Err(tcp::RecvError::Finished) => return Ok(0),
+                Err(tcp::RecvError::InvalidState) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "the device closed the tunnel connection",
+                    ));
+                }
                 _ => {
                     if Wall::now() > deadline {
                         return Err(std::io::Error::new(
@@ -443,6 +518,9 @@ impl Read for Conn<'_> {
 
 impl Write for Conn<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let deadline = Wall::now() + Duration::from_secs(10);
         loop {
             self.pump();
@@ -452,7 +530,15 @@ impl Write for Conn<'_> {
                 .get_mut::<tcp::Socket>(self.handle)
                 .send_slice(buf)
             {
-                Ok(n) => return Ok(n),
+                Ok(n) if n > 0 => return Ok(n),
+                Ok(_) => {
+                    if Wall::now() > deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the tunnel send buffer stayed full",
+                        ));
+                    }
+                }
                 Err(error) => {
                     if Wall::now() > deadline {
                         // The smoltcp reason is one measurement, the last
@@ -479,6 +565,25 @@ impl Write for Conn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_tunnel_packets_survive_idle_timeouts_and_coalescing() {
+        let (host, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut device = Device::new(Stream::plain(host).unwrap(), 1280);
+        let mut packet = vec![0u8; 44];
+        packet[0] = 0x60;
+        packet[6] = 17;
+        packet[4..6].copy_from_slice(&4u16.to_be_bytes());
+        packet[40..].copy_from_slice(b"test");
+        peer.write_all(&packet[..13]).unwrap();
+        assert!(device.read_packet().is_none());
+        peer.write_all(&packet[13..]).unwrap();
+        peer.write_all(&packet).unwrap();
+        assert_eq!(device.read_packet(), Some(44));
+        assert_eq!(device.debug_frame, packet);
+        assert_eq!(device.read_packet(), Some(44));
+        assert_eq!(device.debug_frame, packet);
+    }
 
     /// A TCP/IPv6 packet: 40-byte header, 20-byte TCP header, no options.
     fn packet() -> Vec<u8> {

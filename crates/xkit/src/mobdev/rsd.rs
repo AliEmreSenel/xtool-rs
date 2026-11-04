@@ -15,12 +15,9 @@
 //! (`Port`). Each frame's DATA on stream 1 is one wrapper, and the wrappers
 //! concatenate: parse what decodes, keep the rest.
 //!
-//! A service flagged `UsesRemoteXPC` is not reachable on that port: the
-//! socket is its shim's lockdown relay, which takes the RSD check-in and
-//! then closes on the service's own first packet (measured on iPhone 13 /
-//! iOS 27.0 with the AFC shim). The service itself opens on a private
-//! endpoint, ordered by the XPC `connect` request ([`start_service`]); the
-//! endpoint socket is the bare service, no check-in.
+//! Manifest ports are the actual service endpoints. Lockdown shims require
+//! RSDCheckin, developer services speak their protocol directly, and services
+//! marked UsesRemoteXPC perform the RemoteXPC opening on their advertised port.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -74,6 +71,7 @@ pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Ser
     }
 
     let mut buffer = control_open(&mut stream, peer_uuid)?;
+    stream.set_read_timeout(Duration::from_millis(200));
 
     // The manifest arrives as a burst of dictionaries; the burst ends when
     // the device goes quiet.
@@ -106,72 +104,19 @@ pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Ser
     Ok(services)
 }
 
-/// Order one RemoteXPC service's private endpoint over a fresh control
-/// stream (the reference client's `start_service`): the `connect` request answers with an
-/// `Endpoint` dictionary whose `Port` is the service, bare, on the tunnel.
-pub fn start_service(net: &mut Net, port: u16, peer_uuid: [u8; 16], service: &str) -> Result<u16> {
-    let mut stream = net.connect(port)?;
-    let mut buffer = control_open(&mut stream, peer_uuid)?;
-    let mut request = Wrapper::request(
-        1,
-        Xpc::Dict(vec![
-            ("Request".into(), Xpc::String("connect".into())),
-            (
-                "Endpoint".into(),
-                Xpc::Dict(vec![
-                    ("Service".into(), Xpc::String(service.into())),
-                    ("Type".into(), Xpc::String("host".into())),
-                ]),
-            ),
-        ]),
-        true,
-    );
-    // The daemon's own flags for this request (the reference client's `start_service`):
-    // always-set, data-present (0x40) and async messaging. The codec's
-    // request builder calls 0x100 the data flag, which is the manifest's
-    // rule; the connect request writes the daemon's number.
-    request.flags = 0x10041;
-    stream.write_all(&data_frame(ROOT, &request.encode()))?;
-    stream.flush()?;
-
-    // The answer rides the same stream as the handshake's peer info: read
-    // the wrappers until one names an endpoint.
-    let mut xpc = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut idle = Instant::now();
-    while idle.elapsed() < MANIFEST_IDLE {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                idle = Instant::now();
-                buffer.extend_from_slice(&chunk[..n]);
-                let (frames, rest) = h2::decode(&buffer);
-                buffer = rest;
-                for frame in frames {
-                    if frame.kind == Frame::Data && frame.stream == ROOT {
-                        xpc.extend_from_slice(&frame.body);
-                        while let Ok((wrapper, left)) = Wrapper::decode(&xpc) {
-                            xpc = left;
-                            if let Some(found) = endpoint_port(&wrapper.payload) {
-                                return Ok(found);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(_) => {}
-        }
-    }
-    Err(Error::Message(format!(
-        "the device gave no endpoint for {service}"
-    )))
-}
-
 /// The handshake on a connected control stream: the opening frames, the
 /// SETTINGS answer, and the handshake dictionary at message id 1. The bytes
 /// read past the SETTINGS ACK come back with the stream's own reader, so the
 /// caller's first read sees them.
-fn control_open(stream: &mut Conn<'_>, peer_uuid: [u8; 16]) -> Result<Vec<u8>> {
+fn control_open<S: Read + Write>(stream: &mut S, peer_uuid: [u8; 16]) -> Result<Vec<u8>> {
+    let buffer = remote_open(stream)?;
+    let handshake = Wrapper::request(1, handshake_dict(peer_uuid), false);
+    stream.write_all(&data_frame(ROOT, &handshake.encode()))?;
+    stream.flush()?;
+    Ok(buffer)
+}
+
+fn remote_open<S: Read + Write>(stream: &mut S) -> Result<Vec<u8>> {
     // XTOOL_RSD_DEBUG writes the opening one frame at a time and prints the
     // device's last answer between: the daemon cancels on a specific frame,
     // and that frame is what it rejects.
@@ -220,7 +165,6 @@ fn control_open(stream: &mut Conn<'_>, peer_uuid: [u8; 16]) -> Result<Vec<u8>> {
         stream.write_all(&bytes)?;
         stream.flush()?;
         if staged {
-            stream.pump_ms(150);
             eprintln!("rsd: wrote {name} ({} B)", bytes.len());
         }
     }
@@ -244,34 +188,67 @@ fn control_open(stream: &mut Conn<'_>, peer_uuid: [u8; 16]) -> Result<Vec<u8>> {
             Err(_) => {}
         }
     }
-    let handshake = Wrapper::request(1, handshake_dict(peer_uuid), false);
-    stream.write_all(&data_frame(ROOT, &handshake.encode()))?;
-    stream.flush()?;
     Ok(buffer)
 }
 
-/// The `Endpoint.Port` of one reply dictionary, when it names one.
-fn endpoint_port(payload: &Option<Xpc>) -> Option<u16> {
-    let Some(Xpc::Dict(entries)) = payload else {
-        return None;
-    };
-    let Xpc::Dict(endpoint) = &entries.iter().find(|(key, _)| key == "Endpoint")?.1 else {
-        return None;
-    };
-    match &endpoint.iter().find(|(key, _)| key == "Port")?.1 {
-        Xpc::UInt64(port) => u16::try_from(*port).ok(),
-        Xpc::String(text) => text.parse().ok(),
-        _ => None,
+/// One request to a manifest-advertised RemoteXPC service. Such services
+/// share the HTTP/2 opening but do not send RSD's peer/manifest handshake.
+pub fn remote_request<S: Read + Write>(stream: &mut S, request: Xpc) -> Result<Xpc> {
+    let mut buffer = remote_open(stream)?;
+    stream.write_all(&data_frame(
+        ROOT,
+        &Wrapper::request(1, request, true).encode(),
+    ))?;
+    stream.flush()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut payload = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let (frames, rest) = h2::decode(&buffer);
+        buffer = rest;
+        for frame in frames {
+            match frame.kind {
+                Frame::Data if frame.stream == ROOT || frame.stream == REPLY => {
+                    payload.extend_from_slice(&frame.body);
+                    while let Ok((wrapper, rest)) = Wrapper::decode(&payload) {
+                        payload = rest;
+                        if let Some(Xpc::Dict(entries)) = wrapper.payload {
+                            if entries
+                                .iter()
+                                .any(|(key, _)| key.starts_with("CoreDevice."))
+                            {
+                                return Ok(Xpc::Dict(entries));
+                            }
+                        }
+                    }
+                }
+                Frame::Rst | Frame::GoAway => {
+                    return Err(Error::msg("RemoteXPC service closed the request"))
+                }
+                _ => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::msg("RemoteXPC request timed out"));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(Error::msg("RemoteXPC service disconnected")),
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if buffer.len() + payload.len() > 32 * 1024 * 1024 {
+            return Err(Error::msg("RemoteXPC response exceeds 32 MiB"));
+        }
     }
 }
 
-/// The RSD gate every lockdown-style service socket wants first
-/// (the reference client `remote_service_discovery.py:327-360`): the check-in plist, the
-/// answer, and the `StartService` announcement that follows. Only after
-/// this does the service's own protocol (AFC, and so the crash reports)
-/// start answering. RemoteXPC services take the check-in on their shim and
-/// answer it happily, then close: they live on their endpoint instead
-/// ([`start_service`]).
+/// RSDCheckin followed by StartService opens a lockdown shim. Developer
+/// services (including debugproxy) and RemoteXPC services skip this gate.
 pub fn checkin(stream: &mut Conn<'_>) -> Result<()> {
     send_plist(
         stream,
@@ -370,7 +347,7 @@ fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
                         }
                         _ => {}
                     },
-                    "Properties" => {
+                    "Properties" | "ServerProperties" => {
                         if let Xpc::Dict(properties) = value {
                             for (p, v) in properties {
                                 match p.as_str() {
@@ -380,8 +357,8 @@ fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
                                         }
                                     }
                                     // The flag that chooses the door: a
-                                    // RemoteXPC service opens on its
-                                    // endpoint, not on the manifest port.
+                                    // RemoteXPC service speaks HTTP/2
+                                    // directly on its advertised port.
                                     "UsesRemoteXPC" => {
                                         if let Xpc::Bool(yes) = v {
                                             remote_xpc = *yes;
@@ -395,11 +372,19 @@ fn collect(payload: &Option<Xpc>, services: &mut Vec<Service>) {
                     _ => {}
                 }
             }
-            services.push(Service {
+            if port == 0 {
+                continue;
+            }
+            let service = Service {
                 name: name.clone(),
                 port,
                 remote_xpc,
-            });
+            };
+            if let Some(existing) = services.iter_mut().find(|s| s.name == *name) {
+                *existing = service;
+            } else {
+                services.push(service);
+            }
         }
     }
 }
@@ -411,8 +396,8 @@ mod tests {
     #[test]
     fn a_manifest_entry_names_the_remote_xpc_flag() {
         // Measured on iPhone 13 / iOS 27.0: every entry carries
-        // `Properties.UsesRemoteXPC` -- the shim services true, the plain
-        // lockdown ones false.
+        // `Properties.UsesRemoteXPC` distinguishes RemoteXPC from
+        // lockdown shims. Ports are used directly in either case.
         let services = Xpc::Dict(vec![(
             "Services".into(),
             Xpc::Dict(vec![(
@@ -432,19 +417,5 @@ mod tests {
         assert_eq!(out[0].name, "com.apple.afc.shim.remote");
         assert_eq!(out[0].port, 55108);
         assert!(out[0].remote_xpc);
-    }
-
-    #[test]
-    fn the_endpoint_port_is_a_number_in_its_dictionary() {
-        let reply = Xpc::Dict(vec![
-            ("Error".into(), Xpc::String(String::new())),
-            (
-                "Endpoint".into(),
-                Xpc::Dict(vec![("Port".into(), Xpc::UInt64(55109))]),
-            ),
-        ]);
-        assert_eq!(endpoint_port(&Some(reply)), Some(55109));
-        let other = Xpc::Dict(vec![("PeerInfo".into(), Xpc::String("hello".into()))]);
-        assert_eq!(endpoint_port(&Some(other)), None);
     }
 }

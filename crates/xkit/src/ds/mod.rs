@@ -31,6 +31,31 @@ use serde::{Deserialize, Serialize};
 use crate::paths;
 use crate::{Error, Result};
 
+/// The portal can send gzip even without Accept-Encoding. Session requests
+/// also advertise deflate, so decode both before parsing JSON or a plist.
+pub(crate) fn decode_response_body(encoding: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Read;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let decoder: Box<dyn Read + '_> = match encoding.trim().to_ascii_lowercase().as_str() {
+        "" | "identity" => Box::new(bytes),
+        "gzip" => Box::new(flate2::read::GzDecoder::new(bytes)),
+        "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
+        other => {
+            return Err(Error::msg(format!(
+                "unsupported developer response encoding: {other}"
+            )))
+        }
+    };
+    let mut output = Vec::new();
+    decoder.take(LIMIT + 1).read_to_end(&mut output)?;
+    if output.len() as u64 > LIMIT {
+        return Err(Error::msg(
+            "developer response exceeds 16 MiB after decompression",
+        ));
+    }
+    Ok(output)
+}
+
 /// Credentials for developer services, stored at `$XTOOL_HOME/auth.json` (0600).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -186,6 +211,29 @@ impl AuthToken {
                     .map(|d| d.to_rfc3339())
                     .unwrap_or_else(|| expiry.to_string()),
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    #[test]
+    fn portal_compression_is_decoded_before_parsing() {
+        // Independent fixtures produced by Python's gzip/zlib encoders.
+        let expected = br#"{"data":[]}"#;
+        for (encoding, fixture) in [
+            (
+                "gzip",
+                "1f8b08000000000002ffab564a492c4954b28a8ead05009464b25e0b000000",
+            ),
+            ("deflate", "789cab564a492c4954b28a8ead0500168003c9"),
+        ] {
+            let bytes = hex::decode(fixture).unwrap();
+            assert_eq!(
+                super::decode_response_body(encoding, &bytes).unwrap(),
+                expected
+            );
+            assert!(super::decode_response_body(encoding, &bytes[..8]).is_err());
         }
     }
 }

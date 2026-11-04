@@ -2,28 +2,23 @@
 //!
 //! Upstream hands signing to a native library; here it is built from Apple's
 //! own `kern/cs_blobs.h` and `mach-o/loader.h`: an `LC_CODE_SIGNATURE` SuperBlob
-//! holding a SHA-256 CodeDirectory (plus a SHA-1 alternate for older systems),
-//! the entitlements blob, and a CMS detached signature over the code directory.
+//! holding a SHA-256 CodeDirectory, XML/DER entitlements, bundle seals and a
+//! CMS detached signature over the code directory.
 //! The iOS toolchain builds thin 64-bit little-endian images, so those are what
 //! this signs; anything else reports [`crate::Error::Unsupported`].
 
 use std::path::Path;
 
 use openssl::hash::{Hasher, MessageDigest};
-use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
 use openssl::pkey::PKey;
-use openssl::stack::Stack;
+use openssl::sign::Signer;
 use openssl::x509::X509;
 
 use crate::{Error, Result};
 
 /// `LC_CODE_SIGNATURE`: the `linkedit_data_command` carrying the signature.
 pub const LC_CODE_SIGNATURE: u32 = 0x1d;
-const LC_SYMTAB: u32 = 0x2;
-const LC_DYSYMTAB: u32 = 0xb;
 const LC_SEGMENT_64: u32 = 0x19;
-const LC_DYLD_INFO: u32 = 0x22;
-const LC_DYLD_INFO_ONLY: u32 = 0x80000022;
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 
 /// `mach_header_64` is 32 bytes; load commands follow it.
@@ -39,11 +34,12 @@ const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
 const CSMAGIC_BLOBWRAPPER: u32 = 0xfade_0b01;
 const CSMAGIC_ENTITLEMENTS: u32 = 0xfade_7171;
+const CSMAGIC_DER_ENTITLEMENTS: u32 = 0xfade_7172;
 
 // SuperBlob slot indices.
 const SLOT_CODEDIRECTORY: u32 = 0;
 const SLOT_ENTITLEMENTS: u32 = 5;
-const SLOT_ALTERNATE_CODEDIRECTORY: u32 = 0x1000;
+const SLOT_DER_ENTITLEMENTS: u32 = 7;
 const SLOT_CMS: u32 = 0x10000;
 
 // CodeDirectory flags.
@@ -54,13 +50,12 @@ const CS_KILL: u32 = 0x200;
 /// code limit and an executable-segment description. Fixed header: 88 bytes.
 const CD_VERSION: u32 = 0x20400;
 const CD_HEADER: usize = 88;
-/// Special slots -1 … -6, of which slot -6 carries the entitlements digest the
-/// kernel checks against the embedded entitlements blob.
-const CD_SPECIAL_SLOTS: usize = 6;
-const SPECIAL_ENTITLEMENTS: usize = 6;
+/// cs_blobs.h: Info.plist=-1, requirements=-2, resources=-3,
+/// XML entitlements=-5, DER entitlements=-7.
+const CD_SPECIAL_SLOTS: usize = 7;
+const SPECIAL_ENTITLEMENTS: usize = 5;
 
-/// iOS on A12 and later runs on 16 KiB pages and iOS 26 requires binaries
-/// aligned to it, so signatures are built with 16 KiB code pages.
+/// Code-page size used for the ARM64 iOS images signed by xtool.
 pub const DEFAULT_PAGE_SIZE: u32 = 16 * 1024;
 
 /// Everything one signature is derived from.
@@ -76,6 +71,9 @@ pub struct Signing<'a> {
     pub identity: Option<(&'a [u8], &'a str)>,
     /// Code-page size; 0 selects [`DEFAULT_PAGE_SIZE`].
     pub page_size: u32,
+    /// Exact bytes of the enclosing bundle's Info.plist and CodeResources.
+    pub info_plist: Option<&'a [u8]>,
+    pub resources: Option<&'a [u8]>,
 }
 
 impl Signing<'_> {
@@ -318,10 +316,9 @@ impl MachO {
 
     /// Append an `LC_CODE_SIGNATURE` command to an image that has none.
     ///
-    /// The command goes at the end of the command table, which pushes every byte
-    /// of file content after it up by one command size, so each file offset in
-    /// the image moves with it.
-    fn add_signature_command(&self, bytes: &mut Vec<u8>) -> Result<()> {
+    /// Add the command in existing header padding, preserving the file's
+    /// segment offsets, virtual addresses and section contents.
+    fn add_signature_command(&self, bytes: &mut [u8]) -> Result<()> {
         if self.signature_cmd.is_some() {
             return Ok(());
         }
@@ -331,9 +328,10 @@ impl MachO {
                 "Mach-O load commands run past the end of the file",
             ));
         }
-        bytes.splice(at..at, std::iter::repeat_n(0, SIGNATURE_CMD_SIZE));
-        put_u32(bytes, 16, (self.ncmds + 1) as u32);
-        put_u32(bytes, 20, (self.sizeofcmds + SIGNATURE_CMD_SIZE) as u32);
+        // File offsets and virtual addresses must retain their alignment and
+        // relationship. Use the linker's header padding; inserting 16 bytes
+        // here corrupts every segment after __TEXT and its PC-relative code.
+        let mut first_section = bytes.len();
         let mut off = HEADER;
         for _ in 0..self.ncmds {
             let cmd = u32le(bytes, off).unwrap_or_default();
@@ -341,9 +339,26 @@ impl MachO {
             if size < 8 {
                 break;
             }
-            shift_file_offsets(cmd, bytes, off, SIGNATURE_CMD_SIZE);
+            if cmd == LC_SEGMENT_64 {
+                for i in 0..u32le(bytes, off + 64).unwrap_or(0) as usize {
+                    let section = off + SEGMENT_SIZE + i * SECTION_SIZE;
+                    let start = u32le(bytes, section + 48).unwrap_or(0) as usize;
+                    if start > 0 {
+                        first_section = first_section.min(start);
+                    }
+                }
+            }
             off += size;
         }
+        if at + SIGNATURE_CMD_SIZE > first_section
+            || bytes
+                .get(at..at + SIGNATURE_CMD_SIZE)
+                .is_none_or(|padding| padding.iter().any(|b| *b != 0))
+        {
+            return Err(Error::msg("insufficient Mach-O header padding for LC_CODE_SIGNATURE; link with -headerpad,0x1000"));
+        }
+        put_u32(bytes, 16, (self.ncmds + 1) as u32);
+        put_u32(bytes, 20, (self.sizeofcmds + SIGNATURE_CMD_SIZE) as u32);
         put_u32(bytes, at, LC_CODE_SIGNATURE);
         put_u32(bytes, at + 4, SIGNATURE_CMD_SIZE as u32);
         Ok(())
@@ -361,64 +376,13 @@ impl MachO {
             let end = dataoff + len;
             if end > fileoff {
                 put_u64(bytes, seg + 48, (end - fileoff) as u64);
+                let size = u64le(bytes, seg + 32)
+                    .unwrap_or(0)
+                    .max(align(end - fileoff, DEFAULT_PAGE_SIZE as usize) as u64);
+                put_u64(bytes, seg + 32, size);
             }
         }
         Ok(())
-    }
-}
-
-/// Add `delta` to every field of a load command that holds a file offset.
-fn shift_file_offsets(cmd: u32, bytes: &mut [u8], at: usize, delta: usize) {
-    match cmd {
-        LC_SEGMENT_64 => {
-            shift_u64(bytes, at + 40, delta);
-            let nsects = u32le(bytes, at + 64).unwrap_or(0) as usize;
-            for i in 0..nsects {
-                shift_u32(bytes, at + SEGMENT_SIZE + i * SECTION_SIZE + 48, delta);
-            }
-        }
-        LC_SYMTAB => {
-            shift_u32(bytes, at + 8, delta);
-            shift_u32(bytes, at + 16, delta);
-        }
-        LC_DYSYMTAB => {
-            for field in [32usize, 40, 48, 56, 64, 72] {
-                shift_u32(bytes, at + field, delta);
-            }
-        }
-        LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
-            // Each entry is an (offset, size) pair: the offsets are 8 bytes apart.
-            for field in [8usize, 16, 24, 32, 40] {
-                shift_u32(bytes, at + field, delta);
-            }
-        }
-        // Every `linkedit_data_command` names exactly one file offset:
-        // signature, split info, function starts, data-in-code, code-signing
-        // DRs, linker hints, exports trie, chained fixups.
-        0x1d | 0x1e | 0x26 | 0x29 | 0x2b | 0x2e | 0x8000_0033 | 0x8000_0034 => {
-            shift_u32(bytes, at + 8, delta);
-        }
-        // LC_ENCRYPTION_INFO(_64) `cryptoff`.
-        0x21 | 0x2c => shift_u32(bytes, at + 8, delta),
-        // LC_MAIN `entryoff`.
-        0x8000_0028 => shift_u64(bytes, at + 8, delta),
-        _ => {}
-    }
-}
-
-fn shift_u32(bytes: &mut [u8], at: usize, delta: usize) {
-    if let Some(v) = u32le(bytes, at) {
-        if v > 0 {
-            put_u32(bytes, at, v + delta as u32);
-        }
-    }
-}
-
-fn shift_u64(bytes: &mut [u8], at: usize, delta: usize) {
-    if let Some(v) = u64le(bytes, at) {
-        if v > 0 {
-            put_u64(bytes, at, v + delta as u64);
-        }
     }
 }
 
@@ -432,17 +396,35 @@ fn segment_name(bytes: &[u8], at: usize) -> Option<String> {
 /// for a real identity, a CMS signature over the code directory.
 fn build_signature(code: &[u8], signing: &Signing) -> Result<Vec<u8>> {
     let entitlements = signing.entitlements.map(|e| blob(CSMAGIC_ENTITLEMENTS, e));
-    let directory = code_directory_blob(code, signing, HashAlg::Sha256, entitlements.as_deref());
+    let der_entitlements = signing
+        .entitlements
+        .map(|xml| {
+            let value = crate::plistx::decode(xml)?;
+            Ok::<_, Error>(blob(CSMAGIC_DER_ENTITLEMENTS, &der_plist(&value)?))
+        })
+        .transpose()?;
+    let mut special = vec![(2, blob(0xfade_0c01, &0u32.to_be_bytes()))];
+    if let Some(ent) = &entitlements {
+        special.push((SPECIAL_ENTITLEMENTS, ent.clone()));
+    }
+    if let Some(ent) = &der_entitlements {
+        special.push((7, ent.clone()));
+    }
+    if let Some(info) = signing.info_plist {
+        special.push((1, info.to_vec()));
+    }
+    if let Some(resources) = signing.resources {
+        special.push((3, resources.to_vec()));
+    }
+    let directory = code_directory_blob(code, signing, HashAlg::Sha256, &special);
     let mut parts = vec![(SLOT_CODEDIRECTORY, directory.clone())];
+    parts.push((2, special[0].1.clone()));
     if let Some(ent) = &entitlements {
         parts.push((SLOT_ENTITLEMENTS, ent.clone()));
     }
-    // Older systems only know SHA-1. The alternate keeps an image readable
-    // there without changing the SHA-256 digest a modern device validates.
-    parts.push((
-        SLOT_ALTERNATE_CODEDIRECTORY,
-        code_directory_blob(code, signing, HashAlg::Sha1, entitlements.as_deref()),
-    ));
+    if let Some(ent) = der_entitlements {
+        parts.push((SLOT_DER_ENTITLEMENTS, ent));
+    }
     if let Some((der, key_pem)) = signing.identity {
         parts.push((
             SLOT_CMS,
@@ -456,7 +438,7 @@ fn code_directory_blob(
     code: &[u8],
     signing: &Signing,
     alg: HashAlg,
-    entitlements: Option<&[u8]>,
+    special: &[(usize, Vec<u8>)],
 ) -> Vec<u8> {
     let ident = signing.identifier.as_bytes();
     let team = signing.team_id.unwrap_or_default().as_bytes();
@@ -494,6 +476,22 @@ fn code_directory_blob(
     out[39] = signing.page_size().trailing_zeros() as u8;
     put_be_u32(&mut out, 48, team_offset.unwrap_or(0) as u32);
     put_be_u64(&mut out, 56, limit as u64);
+    // The executable segment is the file-backed __TEXT region.
+    if let Ok(image) = MachO::parse(code) {
+        let mut at = HEADER;
+        for _ in 0..image.ncmds {
+            if u32le(code, at) == Some(LC_SEGMENT_64)
+                && segment_name(code, at).as_deref() == Some("__TEXT")
+            {
+                put_be_u64(&mut out, 64, u64le(code, at + 40).unwrap_or(0));
+                put_be_u64(&mut out, 72, u64le(code, at + 48).unwrap_or(0));
+            }
+            at += u32le(code, at + 4).unwrap_or(0) as usize;
+        }
+    }
+    if u32le(code, 12) == Some(2) {
+        put_be_u64(&mut out, 80, 1);
+    }
     out[ident_offset..ident_offset + ident.len()].copy_from_slice(ident);
     if let Some(at) = team_offset {
         out[at..at + team.len()].copy_from_slice(team);
@@ -501,9 +499,9 @@ fn code_directory_blob(
 
     // Special slots run backwards from the page hashes: slot -k lives at
     // hash_offset - k*hash_size.
-    if let Some(entitlements) = entitlements {
-        let at = hash_offset - SPECIAL_ENTITLEMENTS * hash_size;
-        out[at..at + hash_size].copy_from_slice(&alg.hash(entitlements));
+    for (slot, bytes) in special {
+        let at = hash_offset - slot * hash_size;
+        out[at..at + hash_size].copy_from_slice(&alg.hash(bytes));
     }
     for page in 0..pages {
         let from = (page * page_size).min(limit);
@@ -514,96 +512,142 @@ fn code_directory_blob(
     out
 }
 
-/// A detached PKCS#7 signature over the code directory, as Apple's verifier
-/// expects it.
+/// A detached CMS signature with Apple's hash-agility attributes binding the
+/// SHA-256 code directory. The content type stays pkcs7-data throughout.
 fn cms(directory: &[u8], cert_der: &[u8], key_pem: &str) -> Result<Vec<u8>> {
+    use plist::Value;
     let cert = X509::from_der(cert_der)?;
     let key = PKey::private_key_from_pem(key_pem.as_bytes())?;
-    // No intermediate certificates: Apple's certificate chain roots in a
-    // certificate the device already trusts.
-    let intermediates: Stack<X509> = Stack::new()?;
-    let pkcs7 = Pkcs7::sign(
-        &cert,
-        &key,
-        &intermediates,
-        directory,
-        Pkcs7Flags::DETACHED | Pkcs7Flags::BINARY | Pkcs7Flags::NOSMIMECAP,
-    )?;
-    let mut der = pkcs7.to_der()?;
-    apple_content_type(&mut der)?;
-    Ok(der)
+    if !cert.public_key()?.public_eq(&key) {
+        return Err(Error::msg("signing certificate and key do not match"));
+    }
+    if key.id() != openssl::pkey::Id::RSA {
+        return Err(Error::msg("code signing requires an RSA identity"));
+    }
+    const DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+    const SIGNED: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+    const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+    let sha256 = HashAlg::Sha256.hash(directory);
+    let hashes = crate::plistx::encode_xml(&crate::plistx::dict_with(|d| {
+        d.insert(
+            "cdhashes".into(),
+            Value::Array(vec![Value::Data(sha256[..20].to_vec())]),
+        );
+    }))?;
+    let attribute = |oid: &[u8], value: Vec<u8>| der_sequence(&[der(0x06, oid), der(0x31, &value)]);
+    let mut attrs = vec![
+        attribute(
+            &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03],
+            der(0x06, DATA),
+        ),
+        attribute(
+            &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04],
+            der(0x04, &sha256),
+        ),
+        attribute(
+            &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x09, 0x01],
+            der(0x04, &hashes),
+        ),
+    ];
+    let agility = [der_sequence(&[der(0x06, SHA256), der(0x04, &sha256)])];
+    attrs.push(attribute(
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x09, 0x02],
+        agility.concat(),
+    ));
+    attrs.sort();
+    let mut signer = Signer::new(MessageDigest::sha256(), &key)?;
+    signer.update(&der(0x31, &attrs.concat()))?;
+    let signature = signer.sign_to_vec()?;
+    let algorithm = der_sequence(&[der(0x06, SHA256), der(0x05, &[])]);
+    let mut serial = cert.serial_number().to_bn()?.to_vec();
+    if serial.first().is_none_or(|b| b & 0x80 != 0) {
+        serial.insert(0, 0);
+    }
+    let issuer_serial = der_sequence(&[cert.issuer_name().to_der()?, der(0x02, &serial)]);
+    let signer_info = der_sequence(&[
+        der(0x02, &[1]),
+        issuer_serial,
+        algorithm.clone(),
+        der(0xa0, &attrs.concat()),
+        der_sequence(&[
+            der(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
+            ),
+            der(0x05, &[]),
+        ]),
+        der(0x04, &signature),
+    ]);
+    let mut certs = vec![cert_der.to_vec()];
+    let wwdr = X509::from_der(include_bytes!("../assets/apple/apple-wwdr-g3.der"))?;
+    let wwdr_key = wwdr.public_key()?;
+    if cert.issuer_name().to_der()? == wwdr.subject_name().to_der()? && cert.verify(&wwdr_key)? {
+        certs.push(wwdr.to_der()?);
+    }
+    certs.sort();
+    let signed_data = der_sequence(&[
+        der(0x02, &[1]),
+        der(0x31, &algorithm),
+        der_sequence(&[der(0x06, DATA)]),
+        der(0xa0, &certs.concat()),
+        der(0x31, &signer_info),
+    ]);
+    Ok(der_sequence(&[der(0x06, SIGNED), der(0xa0, &signed_data)]))
 }
 
-/// The eight leading content bytes of the `1.2.840.113549.1.7` arc.
-const OID_PKCS7: [u8; 8] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07];
-
-/// Apple's CMS blobs declare their enveloped content as `signedData`
-/// (`…1.7.2`); OpenSSL emits `data` (`…1.7.1`). The two OIDs are the same
-/// length, so the last content byte is swapped in place.
-fn apple_content_type(der: &mut [u8]) -> Result<()> {
-    // ContentInfo ::= SEQUENCE { contentType OID, [0] SignedData }
-    let (tag, _, at, _) = der_at(der, 0)?;
-    if tag != 0x30 {
-        return Err(Error::msg("CMS is not an ASN.1 sequence"));
-    }
-    let (tag, _, _, next) = der_at(der, at)?;
-    if tag != 0x06 {
-        return Err(Error::msg("CMS has no content type"));
-    }
-    let (tag, _, signed, _) = der_at(der, next)?;
-    if tag != 0xA0 {
-        return Err(Error::msg("CMS content is not [0] SignedData"));
-    }
-    let (tag, _, body, _) = der_at(der, signed)?;
-    if tag != 0x30 {
-        return Err(Error::msg("SignedData is not an ASN.1 sequence"));
-    }
-    // SignedData ::= SEQUENCE { version, digestAlgorithms, encapContentInfo, … }
-    let mut at = body;
-    for _ in 0..2 {
-        at = der_at(der, at)?.3;
-    }
-    let (tag, _, encap, _) = der_at(der, at)?;
-    if tag != 0x30 {
-        return Err(Error::msg("encapContentInfo is not an ASN.1 sequence"));
-    }
-    let (tag, len, oid, end) = der_at(der, encap)?;
-    if tag != 0x06 || len != OID_PKCS7.len() + 1 {
-        return Err(Error::msg("encapContentInfo has no pkcs7 OID"));
-    }
-    if der
-        .get(oid..end - 1)
-        .map(|prefix| *prefix != OID_PKCS7)
-        .unwrap_or(true)
-    {
-        return Err(Error::msg("encapContentInfo is not a pkcs7 type"));
-    }
-    der[end - 1] = 2;
-    Ok(())
-}
-
-/// `(tag, content length, content offset, offset after the content)` at `at`.
-fn der_at(bytes: &[u8], at: usize) -> Result<(u8, usize, usize, usize)> {
-    let bad = || Error::msg("truncated ASN.1 in a CMS signature");
-    let tag = *bytes.get(at).ok_or_else(bad)?;
-    let first = *bytes.get(at + 1).ok_or_else(bad)?;
-    let (len, body) = if first < 0x80 {
-        (first as usize, at + 2)
+fn der(tag: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if bytes.len() < 128 {
+        out.push(bytes.len() as u8);
     } else {
-        let count = (first & 0x7f) as usize;
-        if count == 0 || count > 4 {
-            return Err(Error::msg("unsupported ASN.1 length in a CMS signature"));
-        }
-        let mut len = 0usize;
-        for i in 0..count {
-            len = (len << 8) | *bytes.get(at + 2 + i).ok_or_else(bad)? as usize;
-        }
-        (len, at + 2 + count)
-    };
-    if body + len > bytes.len() {
-        return Err(bad());
+        let length = bytes.len().to_be_bytes();
+        let start = length.iter().position(|b| *b != 0).unwrap();
+        out.push(0x80 | (length.len() - start) as u8);
+        out.extend_from_slice(&length[start..]);
     }
-    Ok((tag, len, body, body + len))
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn der_sequence(values: &[Vec<u8>]) -> Vec<u8> {
+    der(0x30, &values.concat())
+}
+
+fn der_plist(value: &plist::Value) -> Result<Vec<u8>> {
+    use plist::Value;
+    Ok(match value {
+        Value::Boolean(v) => der(0x01, &[u8::from(*v)]),
+        Value::String(v) => der(0x0c, v.as_bytes()),
+        Value::Data(v) => der(0x04, v),
+        Value::Integer(v) => {
+            let bytes = v
+                .as_signed()
+                .map(i64::to_be_bytes)
+                .unwrap_or_else(|| v.as_unsigned().unwrap().to_be_bytes());
+            let mut start = 0;
+            while start < 7
+                && ((bytes[start] == 0 && bytes[start + 1] & 0x80 == 0)
+                    || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0))
+            {
+                start += 1;
+            }
+            let mut integer = bytes[start..].to_vec();
+            if v.as_signed().is_none() && integer[0] & 0x80 != 0 {
+                integer.insert(0, 0);
+            }
+            der(0x02, &integer)
+        }
+        Value::Array(v) => der_sequence(&v.iter().map(der_plist).collect::<Result<Vec<_>>>()?),
+        Value::Dictionary(v) => {
+            let mut entries = v
+                .iter()
+                .map(|(k, v)| Ok(der_sequence(&[der(0x0c, k.as_bytes()), der_plist(v)?])))
+                .collect::<Result<Vec<_>>>()?;
+            entries.sort();
+            der(0x31, &entries.concat())
+        }
+        _ => return Err(Error::msg("unsupported entitlement value for DER encoding")),
+    })
 }
 
 /// A generic blob: magic, length, payload.
@@ -640,28 +684,24 @@ fn super_blob(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
 
 #[derive(Clone, Copy)]
 enum HashAlg {
-    Sha1,
     Sha256,
 }
 
 impl HashAlg {
     fn id(self) -> u8 {
         match self {
-            HashAlg::Sha1 => 1,
             HashAlg::Sha256 => 2,
         }
     }
 
     fn size(self) -> usize {
         match self {
-            HashAlg::Sha1 => 20,
             HashAlg::Sha256 => 32,
         }
     }
 
     fn hash(self, data: &[u8]) -> Vec<u8> {
         let digest = match self {
-            HashAlg::Sha1 => MessageDigest::sha1(),
             HashAlg::Sha256 => MessageDigest::sha256(),
         };
         let mut hasher = Hasher::new(digest).expect("the hash algorithm is available");

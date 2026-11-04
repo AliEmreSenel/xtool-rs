@@ -43,6 +43,15 @@ impl LoginData {
 
 /// Prompts the user for a 2FA code; implemented by the CLI.
 pub trait TwoFactorDelegate {
+    fn prefer_sms(&self) -> bool {
+        false
+    }
+    fn select_phone(&mut self, phones: &[(i64, String)]) -> Result<i64> {
+        phones
+            .first()
+            .map(|p| p.0)
+            .ok_or_else(|| Error::msg("Apple returned no trusted phone numbers"))
+    }
     fn fetch_code(&mut self) -> Result<String>;
     fn notify(&mut self, message: &str);
 }
@@ -58,8 +67,21 @@ pub async fn login(
     let attempt = authenticate(client, &username, password).await?;
     match attempt {
         LoginResult::Success(login) => Ok(login),
-        LoginResult::TwoFactor { login, mode } => {
-            two_factor(client, &login, mode.as_deref(), twofa).await?;
+        LoginResult::TwoFactor {
+            login,
+            mode,
+            code_sent,
+        } => {
+            if twofa.prefer_sms() {
+                let phone = request_sms(client, &login, twofa).await?;
+                validate_sms(client, &login, phone, twofa).await?;
+            } else if code_sent {
+                twofa.notify("Apple requires a verification code; use --sms if this account has no trusted Apple device.");
+                let endpoints = client.endpoints().await?;
+                validate_code(client, &login, &endpoints.validate_code, twofa).await?;
+            } else {
+                two_factor(client, &login, mode.as_deref(), twofa).await?;
+            }
             match authenticate(client, &username, password).await? {
                 LoginResult::Success(login) => Ok(login),
                 LoginResult::TwoFactor { .. } => Err(Error::msg(
@@ -75,6 +97,7 @@ enum LoginResult {
     TwoFactor {
         login: LoginData,
         mode: Option<String>,
+        code_sent: bool,
     },
 }
 
@@ -180,13 +203,31 @@ async fn authenticate(
             .to_vec(),
     };
 
-    if dict.int("status-code").unwrap_or_default() == 409 {
+    if let Some((mode, code_sent)) = two_factor_challenge(&complete, &dict) {
         return Ok(LoginResult::TwoFactor {
             login,
-            mode: dict.str("url").map(str::to_owned),
+            mode,
+            code_sent,
         });
     }
     Ok(LoginResult::Success(login))
+}
+
+fn two_factor_challenge(
+    response: &plist::Dictionary,
+    payload: &plist::Dictionary,
+) -> Option<(Option<String>, bool)> {
+    let status = response.dict("Status");
+    let code_sent = status.and_then(|s| s.int("hsc")) == Some(409);
+    let mode = status
+        .and_then(|s| s.str("au"))
+        .filter(|s| !s.is_empty())
+        .or_else(|| payload.str("url").filter(|s| !s.is_empty()));
+    if code_sent || mode.is_some() || payload.int("status-code") == Some(409) {
+        Some((mode.map(str::to_owned), code_sent))
+    } else {
+        None
+    }
 }
 
 /// Ask Apple for a code, then validate it. Mirrors
@@ -200,8 +241,8 @@ async fn two_factor(
 ) -> Result<()> {
     let endpoints = client.endpoints().await?;
     match mode {
-        Some("secondaryAuth") => match request_sms(client, login).await {
-            Ok(()) => validate_sms(client, login, delegate).await,
+        Some("secondaryAuth") => match request_sms(client, login, delegate).await {
+            Ok(phone) => validate_sms(client, login, phone, delegate).await,
             Err(e) if api_status(&e) == Some(403) => {
                 delegate.notify("could not send an SMS code; falling back to a trusted device");
                 trusted_device(client, login, &endpoints, delegate).await
@@ -216,52 +257,88 @@ async fn two_factor(
     }
 }
 
-async fn request_sms(client: &GrandSlamClient, login: &LoginData) -> Result<()> {
-    let body = plistx::dict_of(|d| {
-        d.insert(
-            "serverInfo".to_owned(),
-            plistx::dict_with(|s| {
-                s.insert("phoneNumber.id".to_owned(), Value::from("1"));
-            }),
-        );
-    });
-    client
-        .post_two_factor(
-            "https://gsa.apple.com/auth/verify/phone/put?mode=sms",
+async fn request_sms(
+    client: &GrandSlamClient,
+    login: &LoginData,
+    delegate: &mut dyn TwoFactorDelegate,
+) -> Result<i64> {
+    let page = client
+        .sms_request(
+            reqwest::Method::GET,
+            "https://gsa.apple.com/auth",
             login,
-            body,
-            vec![],
+            None,
         )
-        .await
+        .await?;
+    let phones = sms_phone_numbers(&page)?;
+    let phone = delegate.select_phone(&phones)?;
+    client
+        .sms_request(
+            reqwest::Method::PUT,
+            "https://gsa.apple.com/auth/verify/phone",
+            login,
+            Some(serde_json::json!({"phoneNumber": {"id": phone}, "mode": "sms"})),
+        )
+        .await?;
+    delegate.notify("Apple's SMS endpoint accepted the verification request.");
+    Ok(phone)
+}
+
+fn sms_phone_numbers(page: &str) -> Result<Vec<(i64, String)>> {
+    for script in page.split("<script").skip(1) {
+        let Some((attributes, rest)) = script.split_once('>') else {
+            continue;
+        };
+        if !attributes.contains("boot_args") {
+            continue;
+        }
+        let Some((body, _)) = rest.split_once("</script>") else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_str(body)?;
+        let phones = value
+            .pointer("/direct/phoneNumberVerification/trustedPhoneNumbers")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| Error::msg("Apple's auth page returned no trusted phone numbers"))?;
+        let phones: Vec<_> = phones
+            .iter()
+            .filter_map(|phone| {
+                let id = phone.get("id")?.as_i64().filter(|id| *id > 0)?;
+                let label = phone
+                    .get("numberWithDialCode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Trusted phone number");
+                Some((id, label.to_owned()))
+            })
+            .collect();
+        if phones.is_empty() {
+            return Err(Error::msg("Apple returned no usable trusted phone numbers"));
+        }
+        return Ok(phones);
+    }
+    Err(Error::msg(
+        "Apple's auth page did not include phone verification data",
+    ))
 }
 
 async fn validate_sms(
     client: &GrandSlamClient,
     login: &LoginData,
+    phone: i64,
     delegate: &mut dyn TwoFactorDelegate,
 ) -> Result<()> {
     for attempt in 1..=3 {
         let code = delegate.fetch_code()?;
-        let body = plistx::dict_of(|d| {
-            d.insert("securityCode.code".to_owned(), Value::from(code));
-            d.insert(
-                "serverInfo".to_owned(),
-                plistx::dict_with(|s| {
-                    s.insert("mode".to_owned(), Value::from("sms"));
-                    s.insert("phoneNumber.id".to_owned(), Value::from("1"));
-                }),
-            );
-        });
         match client
-            .post_two_factor(
-                "https://gsa.apple.com/auth/verify/phone/securitycode?referrer=/auth/verify/phone/put",
+            .sms_request(
+                reqwest::Method::POST,
+                "https://gsa.apple.com/auth/verify/phone/securitycode",
                 login,
-                body,
-                vec![],
+                Some(serde_json::json!({"phoneNumber": {"id": phone}, "securityCode": {"code": code}, "mode": "sms"})),
             )
             .await
         {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(e) if api_status(&e) == Some(403) && attempt < 3 => {
                 delegate.notify("that code was not accepted");
             }
@@ -311,4 +388,56 @@ async fn validate_code(
         }
     }
     Err(Error::msg("verification code rejected"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sms_discovery_uses_apples_numeric_phone_id() {
+        let page = r#"<html><script type="application/json" class="boot_args">
+            {"direct":{"phoneNumberVerification":{"trustedPhoneNumbers":[
+                {"id":7,"numberWithDialCode":"+** *** **42"}
+            ]}}}
+            </script></html>"#;
+        assert_eq!(
+            sms_phone_numbers(page).unwrap(),
+            vec![(7, "+** *** **42".into())]
+        );
+        assert!(sms_phone_numbers("<html>Sign in</html>").is_err());
+        assert!(sms_phone_numbers(r#"<script class="boot_args">{"direct":{"phoneNumberVerification":{"trustedPhoneNumbers":[]}}}</script>"#).is_err());
+    }
+
+    #[test]
+    fn a_modern_complete_requires_verification_without_an_au_or_spd_status_code() {
+        let response = plistx::expect_dict(plistx::from_json(&serde_json::json!({
+            "Status": {"ec": 0, "hsc": 409}
+        })))
+        .unwrap();
+        assert_eq!(
+            two_factor_challenge(&response, &plist::Dictionary::new()),
+            Some((None, true))
+        );
+        let success = plistx::expect_dict(plistx::from_json(&serde_json::json!({
+            "Status": {"ec": 0, "hsc": 200, "au": ""}
+        })))
+        .unwrap();
+        assert_eq!(
+            two_factor_challenge(&success, &plist::Dictionary::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_legacy_payload_can_select_sms() {
+        let payload = plistx::expect_dict(plistx::from_json(&serde_json::json!({
+            "status-code": 409, "url": "secondaryAuth"
+        })))
+        .unwrap();
+        assert_eq!(
+            two_factor_challenge(&plist::Dictionary::new(), &payload),
+            Some((Some("secondaryAuth".into()), false))
+        );
+    }
 }

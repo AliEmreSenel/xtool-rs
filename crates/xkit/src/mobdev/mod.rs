@@ -27,6 +27,8 @@ use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
 pub mod afc;
+pub mod coredevice;
+pub mod ddi;
 pub mod h2;
 pub mod lockdown;
 pub mod pairing;
@@ -96,39 +98,7 @@ impl Stream {
         host_cert_pem: &[u8],
         root_key_pem: &[u8],
     ) -> Result<Stream> {
-        use openssl::ssl::{Ssl, SslContextBuilder, SslMethod};
-        use openssl::x509::X509;
-
-        let mut builder = SslContextBuilder::new(SslMethod::tls())?;
-        builder.set_verify(SslVerifyMode::NONE);
-        // TLS 1.0/1.2 only, and permissive enough for the device's stack.
-        builder.set_options(
-            SslOptions::NO_TLSV1_1
-                | SslOptions::NO_TLSV1_3
-                // SSL_OP_LEGACY_SERVER_CONNECT has no named constant.
-                | SslOptions::from_bits_retain(0x4)
-                | SslOptions::IGNORE_UNEXPECTED_EOF,
-        );
-        builder.set_security_level(0);
-        // The reference library's chain: the root certificate in the leaf slot
-        // (matching the root private key), the host certificate after it.
-        let root = X509::from_pem(root_cert_pem)?;
-        let host = X509::from_pem(host_cert_pem)?;
-        let key = openssl::pkey::PKey::private_key_from_pem(root_key_pem)?;
-        builder.set_certificate(&root)?;
-        builder.add_extra_chain_cert(host)?;
-        builder.set_private_key(&key)?;
-
-        let ssl = Ssl::new(&builder.build())?;
-        // The handshake runs right after StartSession; SslStream::new leaves
-        // the session uninitialized and the first write fails with
-        // ssl_write_internal:uninitialized (measured on the iPhone14,7 iOS
-        // 27.0). Ssl::connect sends the ClientHello. The blocking socket only
-        // answers with success or failure.
-        match ssl.connect(stream) {
-            Ok(tls) => Ok(Stream::Tls(tls)),
-            Err(e) => Err(Error::msg(format!("the device TLS handshake failed: {e}"))),
-        }
+        tls_connect(stream, root_cert_pem, host_cert_pem, root_key_pem).map(Stream::Tls)
     }
 
     /// Take back the raw socket, dropping any TLS wrapper.    ///
@@ -212,6 +182,57 @@ fn read_exact(stream: &mut Stream, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// The TLS client context pairing requires: the root certificate in the
+/// leaf slot (matching the root private key), the host certificate in the
+/// chain, and tolerance for the very old TLS the device speaks. Lockdown's
+/// session socket rides it, and so does the tunnel's RemoteXPC TLS upgrade —
+/// every TLS door on a paired device presents the same chain.
+pub fn tls_context(
+    root_cert_pem: &[u8],
+    host_cert_pem: &[u8],
+    root_key_pem: &[u8],
+) -> Result<openssl::ssl::SslContext> {
+    use openssl::ssl::{SslContextBuilder, SslMethod};
+    use openssl::x509::X509;
+
+    let mut builder = SslContextBuilder::new(SslMethod::tls())?;
+    builder.set_verify(SslVerifyMode::NONE);
+    // TLS 1.0/1.2 only, and permissive enough for the device's stack.
+    builder.set_options(
+        SslOptions::NO_TLSV1_1
+            | SslOptions::NO_TLSV1_3
+            // SSL_OP_LEGACY_SERVER_CONNECT has no named constant.
+            | SslOptions::from_bits_retain(0x4)
+            | SslOptions::IGNORE_UNEXPECTED_EOF,
+    );
+    builder.set_security_level(0);
+    // The reference library's chain: the root certificate in the leaf slot
+    // (matching the root private key), the host certificate after it.
+    let root = X509::from_pem(root_cert_pem)?;
+    let host = X509::from_pem(host_cert_pem)?;
+    let key = openssl::pkey::PKey::private_key_from_pem(root_key_pem)?;
+    builder.set_certificate(&root)?;
+    builder.add_extra_chain_cert(host)?;
+    builder.set_private_key(&key)?;
+    Ok(builder.build())
+}
+
+/// Open a client TLS session over any stream. The handshake runs right
+/// away: `Ssl::connect` sends the ClientHello, while `SslStream::new`
+/// alone leaves the session uninitialized and the first write fails with
+/// ssl_write_internal:uninitialized (measured on the iPhone14,7 iOS 27.0).
+pub fn tls_connect<S: Read + Write + std::fmt::Debug>(
+    stream: S,
+    root_cert_pem: &[u8],
+    host_cert_pem: &[u8],
+    root_key_pem: &[u8],
+) -> Result<SslStream<S>> {
+    let ctx = tls_context(root_cert_pem, host_cert_pem, root_key_pem)?;
+    let ssl = openssl::ssl::Ssl::new(&ctx)?;
+    ssl.connect(stream)
+        .map_err(|e| Error::msg(format!("the device TLS handshake failed: {e}")))
+}
+
 fn write_all(stream: &mut Stream, buf: &[u8]) -> Result<()> {
     stream.write_all(buf)?;
     stream.flush()?;
@@ -222,8 +243,10 @@ fn write_all(stream: &mut Stream, buf: &[u8]) -> Result<()> {
 /// plist bytes. Lockdownd's [`Stream`] and the tunnel's `Conn` both carry
 /// it, so the services speak through one pair of helpers.
 pub(crate) fn send_frame<S: Write>(stream: &mut S, body: &[u8]) -> Result<()> {
-    stream.write_all(&(body.len() as u32).to_be_bytes())?;
-    stream.write_all(body)?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(body);
+    stream.write_all(&frame)?;
     stream.flush()?;
     Ok(())
 }

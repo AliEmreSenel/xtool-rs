@@ -194,6 +194,7 @@ pub struct AnisetteData {
     pub machine_id: String,
     pub local_user_id: String,
     pub one_time_password: String,
+    pub serial_number: Option<String>,
     pub device: DeviceInfo,
 }
 
@@ -203,19 +204,70 @@ impl AnisetteData {
     pub async fn fetch(http: &reqwest::Client) -> Result<Self> {
         match paths::anisette_url() {
             Some(base) => Self::from_server(http, &base).await,
-            None => provider::fetch(http).await,
+            None => match paths::anisette_command()? {
+                Some(command) => Self::from_command(http, &command).await,
+                None => provider::fetch(http).await,
+            },
         }
     }
 
-    /// `GET {anisette}/anisette` on an external server.
+    async fn from_command(http: &reqwest::Client, command: &[String]) -> Result<Self> {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+        let mut child = tokio::process::Command::new(&command[0])
+            .args(&command[1..])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = child.stdout.take().unwrap().take(1024 * 1024 + 1);
+        let mut stderr = child.stderr.take().unwrap().take(4097);
+        let (mut bytes, mut errors) = (Vec::new(), Vec::new());
+        let (_, _, status) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::try_join!(
+                stdout.read_to_end(&mut bytes),
+                stderr.read_to_end(&mut errors),
+                child.wait()
+            )
+        })
+        .await
+        .map_err(|_| Error::msg("local anisette helper timed out after 30 seconds"))??;
+        if !status.success() {
+            return Err(Error::msg(format!(
+                "local anisette helper failed ({status}): {}",
+                String::from_utf8_lossy(&errors)
+            )));
+        }
+        if bytes.len() > 1024 * 1024 {
+            return Err(Error::msg("local anisette helper output exceeds 1 MiB"));
+        }
+        let json = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::msg(format!("local anisette helper returned invalid JSON: {e}")))?;
+        Self::from_json(http, json, None).await
+    }
+
+    /// `GET {anisette}/anisette` on an external server, falling back to
+    /// `GET {anisette}`: servers fork on the path. The Anisette-v3 family
+    /// answers `/anisette`; mac-ani.jkcoxson.com answers the root with the
+    /// header JSON and `/anisette` with 404 (measured) — asking only one
+    /// spelling loses the other family.
     async fn from_server(http: &reqwest::Client, base: &str) -> Result<Self> {
-        let url = format!("{}/anisette", base.trim_end_matches('/'));
-        let response = http.get(&url).send().await.map_err(|e| {
+        let base = base.trim_end_matches('/');
+        let mut url = format!("{base}/anisette");
+        let mut response = http.get(&url).send().await.map_err(|e| {
             Error::msg(format!(
                 "cannot reach the anisette server at {base}: {e}\n\
                  Start it, then set $XTOOL_ANISETTE_URL if it is not on {base}."
             ))
         })?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            url = base.to_string();
+            response = http.get(&url).send().await.map_err(|e| {
+                Error::msg(format!("cannot reach the anisette server at {url}: {e}"))
+            })?;
+        }
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -231,6 +283,12 @@ impl AnisetteData {
             ))
         })?;
 
+        Self::from_json(http, json, Some(base)).await
+    }
+
+    async fn from_json(http: &reqwest::Client, json: Json, server: Option<&str>) -> Result<Self> {
+        let base = server.unwrap_or("local helper");
+
         let field = |key: &str| -> Option<String> {
             match json.get(key) {
                 // An empty string is an answer that says nothing: accept it
@@ -241,15 +299,32 @@ impl AnisetteData {
             }
         };
 
+        if server.is_none() {
+            for key in [
+                "X-MMe-Client-Info",
+                "User-Agent",
+                "X-Mme-Device-Id",
+                "X-Apple-I-MD-LU",
+                "X-Apple-I-Client-Time",
+            ] {
+                if field(key).is_none() {
+                    return Err(Error::msg(format!(
+                        "local anisette helper omitted {key}; refusing to mix device identities"
+                    )));
+                }
+            }
+        }
         let mut device = DeviceInfo::load()?;
         let mut identity = (field("X-MMe-Client-Info"), field("User-Agent"));
-        if identity.0.is_none() {
+        if identity.0.is_none() || identity.1.is_none() {
+            let server = server
+                .ok_or_else(|| Error::msg("local anisette helper omitted its client identity"))?;
             // A server that keeps its identity to itself publishes it at the
             // v3 client-info endpoint, and that is the identity its data is
             // minted for — ask it. Failing to
             // ask is fatal: our client-info under the server's OTP is the
             // mixed-identity request the edge refuses, per request, silently.
-            let info_url = format!("{}/v3/client_info", base.trim_end_matches('/'));
+            let info_url = format!("{}/v3/client_info", server.trim_end_matches('/'));
             let json: Json = http
                 .get(&info_url)
                 .send()
@@ -268,10 +343,14 @@ impl AnisetteData {
             // (mac-ani.jkcoxson.com answers /v3/client_info in snake_case);
             // accepting one spelling silently keeps the Mac identity the
             // data is minted for. The device id is the identity's third leg.
-            identity = (
-                get("clientInfo").or_else(|| get("client_info")),
-                get("userAgent").or_else(|| get("user_agent")),
-            );
+            identity.0 = identity
+                .0
+                .or_else(|| get("clientInfo"))
+                .or_else(|| get("client_info"));
+            identity.1 = identity
+                .1
+                .or_else(|| get("userAgent"))
+                .or_else(|| get("user_agent"));
             if let Some(id) = get("deviceID").or_else(|| get("device_id")) {
                 device.device_id = id;
             }
@@ -301,10 +380,12 @@ impl AnisetteData {
         // back to our own derivation when the server keeps it to itself.
         let local_user_id =
             field("X-Apple-I-MD-LU").unwrap_or_else(|| local_user_id(&device.device_id));
+        device.local_user_id = local_user_id.clone();
+        device.routing_info = routing_info.clone();
 
         Ok(Self {
-            locale: "en_US".to_owned(),
-            timezone: "UTC".to_owned(),
+            locale: field("X-Apple-Locale").unwrap_or_else(|| "en_US".to_owned()),
+            timezone: field("X-Apple-I-TimeZone").unwrap_or_else(|| "UTC".to_owned()),
             // The OTP was minted in the server's 30-second window: prefer
             // its timestamp, so the pair belongs to one clock.
             client_time: field("X-Apple-I-Client-Time")
@@ -313,6 +394,7 @@ impl AnisetteData {
             machine_id,
             local_user_id,
             one_time_password,
+            serial_number: field("X-Apple-I-SRL-NO"),
             device,
         })
     }
@@ -329,6 +411,9 @@ impl AnisetteData {
             ("X-Apple-I-MD".to_owned(), self.one_time_password.clone()),
         ];
         out.extend(self.device.dictionary());
+        if let Some(serial) = &self.serial_number {
+            out.push(("X-Apple-I-SRL-NO".to_owned(), serial.clone()));
+        }
         out
     }
 }

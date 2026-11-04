@@ -498,7 +498,10 @@ async fn create_profile(
     // to the user, so they are left alone.
     let existing = client.profiles_of_bundle_id(bundle_id).await?;
     if existing.len() == 1 {
-        client.delete_profile(&existing[0]).await?;
+        let profile = client.profile(&existing[0]).await?;
+        if profile.name() == format!("XTL profile {app_id_id}") {
+            client.delete_profile(&existing[0]).await?;
+        }
     }
 
     // Serials are matched locally: the API lists them with a leading zero nibble

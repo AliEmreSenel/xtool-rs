@@ -1001,6 +1001,7 @@ fn ad_hoc_signing_hashes_the_bytes_that_are_on_disk() {
             entitlements: Some(&entitlements),
             identity: None,
             page_size: 0,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1009,8 +1010,8 @@ fn ad_hoc_signing_hashes_the_bytes_that_are_on_disk() {
     let signature = macho::signature_of(&image).unwrap();
     let blobs = macho::blobs(signature).unwrap();
     let slots: Vec<u32> = blobs.iter().map(|(kind, _)| *kind).collect();
-    // Code directory, entitlements, SHA-1 alternate — and no CMS: ad-hoc.
-    assert_eq!(slots, [0, 5, 0x1000]);
+    // Code directory, requirements and both entitlement encodings; no CMS.
+    assert_eq!(slots, [0, 2, 5, 7]);
 
     let cd = macho::code_directory(blobs[0].1).unwrap();
     assert_eq!(cd.identifier, "com.example.app");
@@ -1036,20 +1037,25 @@ fn ad_hoc_signing_hashes_the_bytes_that_are_on_disk() {
             "page {index}"
         );
     }
-    // Slot -6 is the entitlements digest, and the kernel compares it against
+    // Slot -5 is the entitlements digest, and the kernel compares it against
     // the entitlements blob. Slots run backwards from the page hashes, so the
     // lowest slot is the first entry in memory.
     assert_eq!(
-        &cd.special_hashes[0..32],
+        &cd.special_hashes[2 * 32..3 * 32],
         sha256(&cs_blob(0xfade_7171, &entitlements)).as_slice()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("AdHoc"), &image).unwrap();
+    assert!(
+        !sign::is_signed(dir.path(), "AdHoc").unwrap(),
+        "ad-hoc signatures cannot authorize device installation"
     );
 }
 
 #[test]
 fn signing_keeps_load_command_offsets_consistent() {
-    // Adding a load command moves every byte after it, so each file offset in
-    // the image has to move by the same amount, and __LINKEDIT has to grow to
-    // cover the signature the loader will read.
+    // Adding a signature uses existing header padding. Segment/section file
+    // offsets must retain their original relation to virtual addresses.
     let mut image = synthetic_binary(0x4400);
     let before = image.clone();
     macho::sign_bytes(
@@ -1060,6 +1066,7 @@ fn signing_keeps_load_command_offsets_consistent() {
             entitlements: None,
             identity: None,
             page_size: 0,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1085,8 +1092,8 @@ fn signing_keeps_load_command_offsets_consistent() {
     assert_eq!(u32::from_le_bytes(image[20..24].try_into().unwrap()), 336);
     assert_eq!(
         offset(&image, "__LINKEDIT", 40),
-        offset(&before, "__LINKEDIT", 40) + 16,
-        "the linkedit file offset moved with the content"
+        offset(&before, "__LINKEDIT", 40),
+        "the linkedit file offset stays aligned"
     );
     let linkedit_end = offset(&image, "__LINKEDIT", 40) + offset(&image, "__LINKEDIT", 48);
     assert_eq!(
@@ -1099,7 +1106,9 @@ fn signing_keeps_load_command_offsets_consistent() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(section_offset, 0x1000 + 16, "the section offset moved too");
+    assert_eq!(section_offset, 0x1000, "the section offset is preserved");
+    assert_eq!(&image[0x1000..0x1040], &before[0x1000..0x1040]);
+    assert!(offset(&image, "__LINKEDIT", 32) >= offset(&image, "__LINKEDIT", 48));
 }
 
 #[test]
@@ -1121,6 +1130,7 @@ fn signing_with_an_identity_attaches_a_cms_signature_over_the_code_directory() {
             entitlements: Some(&entitlements),
             identity: Some((certificate.der(), &key_pem)),
             page_size: 0,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1128,7 +1138,7 @@ fn signing_with_an_identity_attaches_a_cms_signature_over_the_code_directory() {
     let signature = macho::signature_of(&image).unwrap();
     let blobs = macho::blobs(signature).unwrap();
     let slots: Vec<u32> = blobs.iter().map(|(kind, _)| *kind).collect();
-    assert_eq!(slots, [0, 5, 0x1000, 0x10000]);
+    assert_eq!(slots, [0, 2, 5, 7, 0x10000]);
 
     let cms_blob = blobs
         .iter()
@@ -1140,12 +1150,11 @@ fn signing_with_an_identity_attaches_a_cms_signature_over_the_code_directory() {
         0xfade_0b01
     );
     let der = &cms_blob[8..];
-    // Apple declares the signed content as pkcs7-signedData (1.2.840.113549.1.7.2);
-    // OpenSSL defaults to pkcs7-data (…1.7.1).
+    // The outer CMS ContentInfo is signedData; its detached inner content is data.
     let signed_data: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02];
     assert!(
         der.windows(9).any(|w| w == signed_data),
-        "eContentType is not signedData"
+        "outer ContentInfo is not signedData"
     );
 
     // The signature is detached and covers the code directory blob's bytes.
@@ -1246,6 +1255,32 @@ fn write_bundle(dir: &Path, bundle_id: &str, executable: &str) {
 }
 
 #[test]
+fn signing_selection_requires_the_actual_target_device() {
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let profile = Mobileprovision::from_der(&test_profile(certificate.der(), &key_pem)).unwrap();
+    let identities = [sign::Identity {
+        team_id: "TEAMID1234".into(),
+        certificate,
+        key_pem,
+    }];
+    assert!(sign::select(
+        "com.example.app",
+        Some(UDID),
+        &[Mobileprovision::from_der(profile.der()).unwrap()],
+        &identities
+    )
+    .is_ok());
+    assert!(sign::select(
+        "com.example.app",
+        Some("another-device"),
+        &[profile],
+        &identities
+    )
+    .is_err());
+}
+
+#[test]
 fn signing_a_bundle_signs_nested_code_under_the_right_identifier() {
     let (cert_pem, key_pem) = self_signed_identity();
     let certificate = Certificate::from_pem(&cert_pem).unwrap();
@@ -1255,6 +1290,7 @@ fn signing_a_bundle_signs_nested_code_under_the_right_identifier() {
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("Hello.app");
     write_bundle(&app, "com.example.app", "Hello");
+    std::fs::write(app.join("resource.txt"), b"sealed resource").unwrap();
     let appex = app.join("PlugIns/Editor.appex");
     write_bundle(&appex, "com.example.app.editor", "Editor");
     let framework = app.join("Frameworks/Kit.framework");
@@ -1271,6 +1307,34 @@ fn signing_a_bundle_signs_nested_code_under_the_right_identifier() {
         },
     };
     sign::sign_app(&app, &selection, true).unwrap();
+
+    let image = std::fs::read(app.join("Hello")).unwrap();
+    let blobs = macho::blobs(macho::signature_of(&image).unwrap()).unwrap();
+    let cd = macho::code_directory(blobs[0].1).unwrap();
+    for (slot, file) in [(1, "Info.plist"), (3, "_CodeSignature/CodeResources")] {
+        let offset = (cd.n_special_slots as usize - slot) * usize::from(cd.hash_size);
+        assert_eq!(
+            &cd.special_hashes[offset..offset + 32],
+            sha256(&std::fs::read(app.join(file)).unwrap()).as_slice()
+        );
+    }
+    let resources = Value::from_file(app.join("_CodeSignature/CodeResources")).unwrap();
+    let resource_hash = resources
+        .as_dictionary()
+        .unwrap()
+        .get("files2")
+        .unwrap()
+        .as_dictionary()
+        .unwrap()
+        .get("resource.txt")
+        .unwrap()
+        .as_dictionary()
+        .unwrap()
+        .get("hash2")
+        .unwrap()
+        .as_data()
+        .unwrap();
+    assert_eq!(resource_hash, sha256(b"sealed resource"));
 
     // The profile and the entitlements file describe the signature, so they
     // describe the one that is now on disk.
@@ -1437,7 +1501,7 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
     sign::sign_app(&app, &selection, true).unwrap();
 
     // The entitlements that were signed are the ones written next to the binary.
-    // Slot -6 hashes the whole embedded blob: magic, big-endian length, payload.
+    // Slot -5 hashes the whole embedded blob: magic, big-endian length, payload.
     let on_disk = std::fs::read(app.join("Hello.entitlements")).unwrap();
     let signed = std::fs::read(app.join("Hello")).unwrap();
     let signature = macho::signature_of(&signed).unwrap();
@@ -1445,9 +1509,9 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
     let cd = macho::code_directory(blobs[0].1).unwrap();
     let digest = sha256(&cs_blob(0xfade_7171, &on_disk));
     assert_eq!(
-        &cd.special_hashes[..usize::from(cd.hash_size)],
+        &cd.special_hashes[2 * usize::from(cd.hash_size)..3 * usize::from(cd.hash_size)],
         digest.as_slice(),
-        "slot -6 is the SHA-256 of the entitlements blob on disk"
+        "slot -5 is the SHA-256 of the entitlements blob on disk"
     );
 
     let xml = String::from_utf8(on_disk).unwrap();

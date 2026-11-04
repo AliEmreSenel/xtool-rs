@@ -54,5 +54,7 @@ pub(crate) fn apple() -> Result<ClientBuilder> {
         .map_err(|e| Error::msg(format!("cannot build Apple's trust store: {e}")))?;
     Ok(ClientBuilder::new()
         .tls_backend_preconfigured(connector)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
         .http1_only())
 }

@@ -235,13 +235,24 @@ impl AscClient {
         }
         let response = builder.send().await?;
         let status = response.status();
-        let text = response.text().await?;
+        let encoding = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = super::decode_response_body(&encoding, &response.bytes().await?)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| Error::msg("developer services returned invalid UTF-8"))?;
         if !status.is_success() {
             return Err(Error::Api {
                 status: status.as_u16(),
                 url,
                 body: text,
             });
+        }
+        if method == "DELETE" && text.trim().is_empty() {
+            return Ok(Json::Null);
         }
         let value: Json = serde_json::from_str(&text).map_err(|e| {
             Error::msg(format!("developer services returned non-JSON: {e}\n{text}"))
@@ -388,7 +399,10 @@ impl AscClient {
     /// The capabilities registered on an App ID.
     pub async fn capabilities(&self, bundle_id_id: &str) -> Result<Vec<AscCapability>> {
         let items = self
-            .paginate(&format!("/v1/bundleIds/{bundle_id_id}/capabilities"), &[])
+            .paginate(
+                &format!("/v1/bundleIds/{bundle_id_id}/bundleIdCapabilities"),
+                &[],
+            )
             .await?;
         Ok(items.iter().map(capability_of).collect())
     }

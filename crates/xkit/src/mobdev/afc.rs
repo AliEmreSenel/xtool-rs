@@ -348,8 +348,8 @@ impl Afc<'_> {
                 .collect();
             eprintln!("afc: op {op:#x} payload {} B [{text}]", payload.len());
         }
+        header.extend_from_slice(payload);
         self.stream.write_all(&header)?;
-        self.stream.write_all(payload)?;
         self.stream.flush()?;
         Ok(want)
     }

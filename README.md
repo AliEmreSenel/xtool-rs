@@ -21,8 +21,9 @@ which is written in Swift.
 | App Store Connect API (ES256 JWT) and the legacy portal (anisette) | works |
 | Teams, certificates, devices, bundle ids, provisioning profiles | works |
 | Device enumeration, pairing, lockdown sessions over TLS | works |
-| File transfer (AFC), install/uninstall, launch (debugserver) | works |
-| Developer disk image upload/mount, developer-mode status, profiles on device | works |
+| File transfer (AFC), signed install/uninstall, CoreDevice launch | device verified |
+| Personalized developer image mounting, developer-mode status | device verified |
+| Debugger attach and local LLDB forwarding | works |
 | Mach-O code signing: SuperBlob, code directory, CMS, nested code | works |
 | Provisioning on sign: device, certificate, App ID, profile, `XTL-` ids | works |
 | App extensions: built, packed into `PlugIns/`, signed under their own ids | works |
@@ -52,6 +53,13 @@ which is written in Swift.
   so it is verified through the system OpenSSL with Apple's public roots added;
   every other connection stays on rustls.
 
+For current Apple ID login on Linux, configure the
+[local macOS ADI helper](docs/LOCAL_ANISETTE.md). Apple's service currently
+rejects the in-process Android provider during login even though it can still
+provision and generate OTPs. The saved helper configuration is shared by login
+and signing requests. Accounts without a trusted Apple device use
+`xtool auth login --sms`.
+
 No libimobiledevice, no libimobiledevice-glue: the usbmuxd, lockdownd, AFC,
 installation_proxy, mobile_image_mounter, misagent and debugserver protocols are
 implemented in Rust in `crates/xkit/src/mobdev/`. The only FFI in the port is
@@ -69,6 +77,7 @@ target/release/xtool setup
 
 # Sign in (Apple ID with 2FA, or an App Store Connect API key)
 target/release/xtool auth login
+target/release/xtool auth login --sms  # accounts with SMS verification only
 target/release/xtool auth login --key AuthKey_XXXXXXXXXX.p8 --issuer <issuer> --key-id <key-id>
 
 # Build and install the Darwin Swift SDK from an Xcode installer
@@ -98,9 +107,12 @@ xtool project list|info|build [path]   read and build a real .xcodeproj
 xtool devices [--usb|--network] [--no-wait]
 xtool install <path.ipa|.app>     upload through AFC and install
 xtool uninstall <bundleID>
-xtool launch <bundleID> [args…]   launch through debugserver
+xtool launch <bundleID> [args…]   launch through CoreDevice on iOS 17+
+xtool debug attach <pid>         read ARM64 registers and detach
+xtool debug server --launch <bundleID> [--port 12345]
+xtool debug server --attach <pid> [--port 12345]
 xtool ds teams|certificates|identifiers|devices|register|profiles|anisette
-xtool ddi status|mount|unmount    developer disk image and developer mode
+xtool ddi status|mount|mount-personalized|unmount
 xtool profile list|install|remove provisioning profiles on the device
 xtool unpair [--udid <udid>]      forget this computer's pairing record
 ```
@@ -134,6 +146,10 @@ frameworks, and the bundle carries the project's own Info.plist (its `$(VAR)`
 settings expanded), its resources and its entitlements. `--sign` provisions and
 signs the bundle and `--install` puts it on a device, as `dev` does for SwiftPM
 projects.
+
+See [device signing and debugging](docs/DEVICE_WORKFLOW.md) for the verified
+iOS device workflow, developer profile trust, personalized image assets and
+LLDB connection commands.
 
 Three Xcode build tools have no Linux equivalent, so a bundle that needs them
 hears it as a build warning, never as a silent gap: an asset catalog is not
@@ -174,6 +190,7 @@ touched, and `skipLSP: true` in `xtool.yml` turns this off.
 | `XTOOL_LOCKDOWN_DIR` | `/var/lib/lockdown` | pairing records (`<UDID>.plist`) |
 | `XTOOL_USBMUXD_SOCKET` | `/var/run/usbmuxd` | usbmuxd control socket |
 | `XTOOL_ANISETTE_URL` | unset: minted in-process | anisette server to delegate to |
+| `XTOOL_ANISETTE_COMMAND` | `$XTOOL_HOME/anisette.json`, then built-in | absolute executable providing local header JSON |
 | `XTOOL_ANISETTE_LIBS` | cached from Apple | directory already holding both attestation natives |
 | `XTOOL_CLIENT_INFO` / `XTOOL_USER_AGENT` / `XTOOL_DEVICE_ID` | the built-in machine identity | `X-MMe-Client-Info` / `User-Agent` / `X-Mme-Device-Id` |
 | `XTOOL_SWIFT` | `swift` on `PATH` | the Swift driver to run |
