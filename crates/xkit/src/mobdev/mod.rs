@@ -32,6 +32,7 @@ pub mod pairing;
 pub mod services;
 pub mod tunnel;
 pub mod usbmux;
+pub mod xpc;
 
 pub use lockdown::Lockdown;
 
