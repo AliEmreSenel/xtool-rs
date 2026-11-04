@@ -526,6 +526,61 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(path) = value(args, "--output-partial-info-plist") {
         write_partial_plist(Path::new(path), args, &names)?;
     }
+    // Swift Build's engine reads the dependency file after the compile:
+    // its absence fails the job with "unable to open dependencies file".
+    if let Some(path) = value(args, "--export-dependency-info") {
+        write_dependency_info(Path::new(path), &file, &inputs)?;
+    }
+    Ok(())
+}
+
+/// The dependency file's record opcodes, measured in llbuild's parser
+/// (DependencyInfoParser.cpp): a sequence of opcode bytes with C-string
+/// operands, the version record first and once, the file ending at a
+/// null byte. A text rule fails the reader — "missing null terminator"
+/// — which is what killed a package build at its
+/// catalog.
+const DEP_VERSION: u8 = 0x00;
+const DEP_INPUT: u8 = 0x10;
+const DEP_OUTPUT: u8 = 0x40;
+
+/// The dependency file: the listing Swift Build's engine loads after the
+/// compile, in the binary format its parser reads. The producer's version
+/// rides the first record; the store inside the `--compile` directory is
+/// the output; every file of the input catalogs is an input.
+fn write_dependency_info(path: &Path, car: &Path, inputs: &[&Path]) -> Result<()> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for input in inputs {
+        list_files(input, &mut files)?;
+    }
+    files.sort();
+    let mut out: Vec<u8> = Vec::new();
+    let mut record = |opcode: u8, operand: &Path| {
+        out.push(opcode);
+        out.extend_from_slice(operand.as_os_str().as_encoded_bytes());
+        out.push(0);
+    };
+    record(DEP_VERSION, Path::new("actool-xtool-1.0"));
+    record(DEP_OUTPUT, car);
+    for f in &files {
+        record(DEP_INPUT, f);
+    }
+    std::fs::write(path, out)
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))
+}
+
+/// Every file under a directory, for the dependency rule.
+fn list_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", dir.display())))?;
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            list_files(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
     Ok(())
 }
 
@@ -648,6 +703,74 @@ mod tests {
             .find(|(key, _)| u16::from_le_bytes([key[6], key[7]]) == 3)
             .expect("the shared name's rendition");
         assert!(shared.1.ends_with(b"APNG"), "the first catalog wins");
+    }
+
+    #[test]
+    fn a_build_that_asks_for_dependency_info_gets_the_records_the_engine_parses() {
+        // llbuild's parser (DependencyInfoParser.cpp) reads the file as a
+        // sequence of opcode records with C-string operands, the version
+        // record standing first and once, the file ending at a null byte.
+        // A text rule fails it — "missing null terminator" — measured on
+        // a package build's catalog.
+        let dir = temp("depinfo");
+        icon_catalog(&dir);
+        let out = dir.join("thinned");
+        std::fs::create_dir(&out).expect("the output dir");
+        let deps = dir.join("assetcatalog_dependencies");
+        run(&[
+            "--compile".to_owned(),
+            out.display().to_string(),
+            "--export-dependency-info".to_owned(),
+            deps.display().to_string(),
+            dir.join("Assets.xcassets").display().to_string(),
+        ])
+        .expect("the compile leaves the dependency file");
+        let bytes = std::fs::read(&deps).expect("the dependency file");
+        assert_eq!(
+            *bytes.last().expect("a non-empty file"),
+            0,
+            "the file ends at a null byte"
+        );
+        let mut records: Vec<(u8, String)> = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let opcode = bytes[at];
+            let start = at + 1;
+            let end = start
+                + bytes[start..]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .expect("a terminated operand");
+            records.push((
+                opcode,
+                String::from_utf8(bytes[start..end].to_vec()).expect("a path"),
+            ));
+            at = end + 1;
+        }
+        assert_eq!(records[0].0, DEP_VERSION, "the version stands first");
+        assert!(
+            records.iter().skip(1).all(|(op, _)| *op != DEP_VERSION),
+            "one version record: {records:?}"
+        );
+        let car = out.join("Assets.car");
+        assert!(
+            records
+                .iter()
+                .any(|(op, v)| *op == DEP_OUTPUT && v == &car.display().to_string()),
+            "the store rides an output record: {records:?}"
+        );
+        for dep in [
+            "Assets.xcassets/Contents.json",
+            "Assets.xcassets/AppIcon.appiconset/Contents.json",
+            "Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+        ] {
+            assert!(
+                records
+                    .iter()
+                    .any(|(op, v)| *op == DEP_INPUT && v.ends_with(dep)),
+                "{dep} rides no input record: {records:?}"
+            );
+        }
     }
 
     #[test]
