@@ -268,6 +268,7 @@ impl Project {
     /// `path` is on disk; its `name` is display-only, so only `path` joins.
     fn group_chain(&self, id: &str) -> Vec<String> {
         let mut chain = Vec::new();
+        let mut variant: Option<String> = None;
         let mut current = id.to_owned();
         // Every group in the chain contributes, including the outermost one,
         // whose source tree decides where the chain starts.
@@ -277,11 +278,17 @@ impl Project {
             };
             // A variant group's `path` names the resource, not a directory:
             // its files live off the group's parent, each in a locale's
-            // `.lproj` directory, which the child's own path carries.
-            if group.str("isa") != Some("PBXVariantGroup") {
-                if let Some(path) = group.str("path") {
-                    chain.push(path.to_owned());
+            // `.lproj` directory, which the child's own path carries. Where
+            // the path names a directory on disk it is the group's place on
+            // disk - one app's Localizable.strings stands in "Supporting
+            // Files", its children carrying only the locale's part - and
+            // joins the chain as the innermost directory.
+            if group.str("isa") == Some("PBXVariantGroup") {
+                if variant.is_none() {
+                    variant = group.str("path").map(str::to_owned);
                 }
+            } else if let Some(path) = group.str("path") {
+                chain.push(path.to_owned());
             }
             if group.str("sourceTree") != Some("<group>") {
                 break;
@@ -289,6 +296,16 @@ impl Project {
             current = parent_id.clone();
         }
         chain.reverse();
+        if let Some(path) = variant {
+            let mut dir = self.src_root.clone();
+            for part in &chain {
+                dir.push(part);
+            }
+            dir.push(&path);
+            if dir.is_dir() {
+                chain.push(path);
+            }
+        }
         chain
     }
 
@@ -3291,5 +3308,114 @@ mod tests {
         // The header is there for a source to name; the source is not a header,
         // and a reference to a file that is not on disk names nothing.
         assert_eq!(project.headers(), vec![dir.path().join("config.h")]);
+    }
+    #[test]
+    fn a_localized_resource_finds_its_directory() {
+        // One app's wall: the Localizable.strings variant group stands in
+        // "Supporting Files" - its `path` names the directory, its children
+        // carry only the locale's part - while the stringsdict group's
+        // children carry the full path from the root, its `path` naming the
+        // resource. The build reads each child where the disk stands it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("iOSClient/Supporting Files/en.lproj")).unwrap();
+        std::fs::write(
+            root.join("iOSClient/Supporting Files/en.lproj/Localizable.strings"),
+            "key = value;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("Supporting Files/de.lproj")).unwrap();
+        std::fs::write(
+            root.join("Supporting Files/de.lproj/Localizable.stringsdict"),
+            "<plist/>\n",
+        )
+        .unwrap();
+        let text = r#"// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		AA01 = {
+			isa = PBXProject;
+			attributes = {};
+			buildConfigurationList = AA10;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = AA20;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA02);
+		};
+		AA02 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA10;
+			buildPhases = (AA30);
+			dependencies = ();
+			name = App;
+			productName = App;
+			productReference = AA50;
+			productType = "com.apple.product-type.application";
+		};
+		AA30 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA32, AA33);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA32 = {isa = PBXBuildFile; fileRef = AA60 /* Localizable.strings */; };
+		AA33 = {isa = PBXBuildFile; fileRef = AA70 /* Localizable.stringsdict */; };
+		AA50 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA60 = {
+			isa = PBXVariantGroup;
+			children = (AA61);
+			name = Localizable.strings;
+			path = "Supporting Files";
+			sourceTree = "<group>";
+		};
+		AA61 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		AA70 = {
+			isa = PBXVariantGroup;
+			children = (AA71);
+			path = Localizable.stringsdict;
+			sourceTree = "<group>";
+		};
+		AA71 = {isa = PBXFileReference; lastKnownFileType = text.plist.stringsdict; name = de; path = "Supporting Files/de.lproj/Localizable.stringsdict"; sourceTree = "<group>"; };
+		AA10 = {isa = XCConfigurationList; buildConfigurations = (AA11); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		AA11 = {isa = XCBuildConfiguration; buildSettings = {PRODUCT_NAME = App; }; name = Release; };
+		AA20 = {
+			isa = PBXGroup;
+			children = (AA80 /* iOSClient */, AA90 /* Localizations */);
+			sourceTree = "<group>";
+		};
+		AA80 = {isa = PBXGroup; children = (AA60 /* Localizable.strings */); path = iOSClient; sourceTree = "<group>"; };
+		AA90 = {isa = PBXGroup; children = (AA70 /* Localizable.stringsdict */); name = Localizations; sourceTree = "<group>"; };
+	};
+	rootObject = AA01;
+}
+"#;
+        let project = Project::parse(text, &root.join("App.xcodeproj/project.pbxproj")).unwrap();
+        let target = project.target("App").expect("App");
+        let resources: Vec<(PathBuf, Option<String>)> = target
+            .resources(&settings(Dictionary::new()))
+            .into_iter()
+            .map(|resource| (resource.path, resource.locale))
+            .collect();
+        assert_eq!(
+            resources,
+            [
+                (
+                    root.join("iOSClient/Supporting Files/en.lproj/Localizable.strings"),
+                    Some("en".to_owned()),
+                ),
+                (
+                    root.join("Supporting Files/de.lproj/Localizable.stringsdict"),
+                    Some("de".to_owned()),
+                ),
+            ],
+            "each locale's file rides its group's place on disk"
+        );
     }
 }

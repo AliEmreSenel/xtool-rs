@@ -639,20 +639,40 @@ pub fn write_asset_symbols(
     // first underscore - measured on a package's layout, the pattern
     // every SwiftPM resource bundle carries. Its absence fails the
     // compile with "error opening input file".
-    if let Some(products) = store.parent().and_then(|p| p.parent()) {
-        let module = store
+    if let Some(bundle) = store.parent() {
+        // Only a SwiftPM resource bundle names a code target beside it: a
+        // project's store rides inside the .app, whose tree names no such
+        // target, and no copy belongs there.
+        let named_bundle = bundle
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(".bundle"));
+        let module = bundle
             .file_stem()
-            .map(|s| s.to_string_lossy().split('_').next().unwrap_or("").to_owned())
+            .map(|s| {
+                s.to_string_lossy()
+                    .split('_')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            })
             .unwrap_or_default();
-        let variant = store.parent().and_then(|p| p.file_name());
-        if !module.is_empty() {
-            if let (Some(variant), Some(out)) = (variant, products.parent()) {
+        let variant = bundle.parent().and_then(|p| p.file_name());
+        let out = bundle
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent());
+        if named_bundle && !module.is_empty() {
+            if let (Some(variant), Some(out)) = (variant, out) {
                 let code = out
                     .join("Intermediates.noindex")
                     .join(format!("{module}.build"))
                     .join(variant)
                     .join(format!("{module}-t.build"))
                     .join("DerivedSources/GeneratedAssetSymbols.swift");
+                // The dir is made here: the code target's compile job,
+                // which lists the file, stands it only after this store
+                // job - measured on the chain, where 16 of 18 packages'
+                // dirs are absent when actool runs.
                 write(&code)?;
             }
         }
