@@ -19,6 +19,12 @@ use super::LoginData;
 
 const LOOKUP_URL: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 
+/// The content type of a Grand Slam plist. Apple's edge answers the older
+/// `text/x-xml-plist` with a bare 403 since October 2026 (blog.illixion.com
+/// -80046 post-mortem; upstream xtool sends what its plist encoder types:
+/// `text/xml` for operations, `application/x-plist` for the 2FA endpoints).
+const GSA_CONTENT_TYPE: &str = "text/xml";
+
 /// The service URLs the Grand Slam lookup publishes. The client caches these
 /// per process; the built-in anisette provider calls this one directly.
 pub async fn lookup_endpoints(http: &reqwest::Client) -> Result<Endpoints> {
@@ -94,16 +100,12 @@ impl GrandSlamClient {
         Ok(endpoints)
     }
 
-    fn headers(
-        &self,
-        anisette: &AnisetteData,
-        mut extra: Vec<(String, String)>,
-    ) -> Result<HeaderMap> {
+    fn headers(&self, anisette: &AnisetteData, extra: Vec<(String, String)>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
         headers.insert(
             reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/x-xml-plist"),
+            HeaderValue::from_static(GSA_CONTENT_TYPE),
         );
         headers.insert(
             reqwest::header::USER_AGENT,
@@ -112,7 +114,6 @@ impl GrandSlamClient {
         for (key, value) in anisette.dictionary() {
             headers.insert(header_name(&key)?, header_value(&value)?);
         }
-        extra.push(("Content-Type".to_owned(), "text/x-xml-plist".to_owned()));
         for (key, value) in extra {
             headers.insert(header_name(&key)?, header_value(&value)?);
         }
@@ -200,6 +201,9 @@ impl GrandSlamClient {
         let anisette = AnisetteData::fetch(self.http()).await?;
         let mut headers = vec![
             ("Accept".to_owned(), "application/x-buddyml".to_owned()),
+            // The 2FA endpoints are plain-plist RPC; measured reports types
+            // their body `application/x-plist`.
+            ("Content-Type".to_owned(), "application/x-plist".to_owned()),
             ("X-Apple-App-Info".to_owned(), XCODE_APP_INFO.to_owned()),
             (XCODE_VERSION_KEY.to_owned(), XCODE_VERSION.to_owned()),
             ("X-Apple-Identity-Token".to_owned(), login.identity_token()),
