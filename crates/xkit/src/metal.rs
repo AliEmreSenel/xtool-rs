@@ -519,7 +519,8 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let text = std::fs::read_to_string(source)
         .map_err(|e| Error::msg(format!("cannot read {source}: {e}")))?;
-    let module = crate::airc::compile_with(&text, source, &include_dirs(args))?;
+    let module =
+        crate::airc::compile_with(&text, source, &include_dirs(args), value(args, "-target"))?;
     let out = value(args, "-o")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(source).with_extension("air"));
@@ -542,6 +543,11 @@ fn include_dirs(args: &[String]) -> Vec<PathBuf> {
         } else if let Some(rest) = arg.strip_prefix("-I") {
             dirs.push(PathBuf::from(rest));
         }
+    }
+    // The SDK's own headers (`TargetConditionals.h` among them) answer
+    // angle includes through the `-isysroot` sysroot's include tree.
+    if let Some(sysroot) = value(args, "-isysroot") {
+        dirs.push(PathBuf::from(sysroot).join("usr/include"));
     }
     dirs
 }

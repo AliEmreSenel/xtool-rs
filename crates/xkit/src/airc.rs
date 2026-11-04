@@ -87,8 +87,16 @@
 //! the includer's own directory and the `-I` search paths, and an angle
 //! include answers a module the compiler carries (`metal_stdlib`,
 //! `simd/simd.h` and friends, whose semantics the compiler holds
-//! natively). An include nothing answers fails naming its header, so no
-//! source compiles missing the declarations it opened.
+//! natively) or a text header the search paths answer. An include
+//! nothing answers fails naming its header, so no source compiles
+//! missing the declarations it opened.
+//!
+//! The preprocessor runs before the lexer: `#if`/`#ifdef`/`#ifndef`/
+//! `#elif`/`#else`/`#endif` select the text, `#define`/`#undef` name the
+//! macros they read, and `#error` fails with its message. The target
+//! triple's arch, OS and environment seed the predefined macros and
+//! answer the `__is_target_*` and `__has_*` builtins. Macro text is not
+//! expanded in code, and a function-like macro stands at the wall.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -114,13 +122,26 @@ const TEX_READ: u8 = 2;
 /// Compile MSL text to an AIR module. `file` names the source in every
 /// message: an unsupported construct fails naming itself and its file.
 pub fn compile(text: &str, file: &str) -> Result<Module> {
-    compile_with(text, file, &[])
+    compile_with(text, file, &[], None)
 }
 
-/// Compile with the driver's include search paths: `#include` and
-/// `#import` are expanded textually before the lexer sees the source.
-pub fn compile_with(text: &str, file: &str, dirs: &[PathBuf]) -> Result<Module> {
-    let text = expand_includes(text, Path::new(file), dirs, 0)?;
+/// Compile with the driver's include search paths and target triple:
+/// `#include`/`#import` are expanded textually, `#define`/`#undef` name
+/// the macros the conditionals read, `#if`/`#ifdef`/`#ifndef`/`#elif`/
+/// `#else`/`#endif` select the text, and `#error` fails with its
+/// message, all before the lexer sees the source. `target` is the
+/// driver's triple (`-target`; device arm64 iOS when absent): its arch,
+/// OS and environment answer the `__is_target_*` builtins and seed the
+/// predefined macros. Macro text is not expanded in code — macros name
+/// conditions, not code — and function-like macros stand at the wall.
+pub fn compile_with(
+    text: &str,
+    file: &str,
+    dirs: &[PathBuf],
+    target: Option<&str>,
+) -> Result<Module> {
+    let target = Target::parse(target.unwrap_or("air64-apple-ios13.0"));
+    let text = preprocess(text, Path::new(file), dirs, &target, 0, &mut target.seeds())?;
     let toks = lex(&text, file)?;
     let stem = Path::new(file)
         .file_stem()
@@ -143,80 +164,679 @@ const BUILT_IN_MODULES: [&str; 6] = [
     "simd/simd.h",
 ];
 
-/// One textual pass of inclusion. A quoted header is read from the
-/// includer's own directory, then from each search path, and its text
-/// joins the source; an angle include answers only a carried module.
-/// A header nothing answers, an include with no name and a nest past
-/// 16 files all fail naming the header, never a source that compiles
-/// with the declarations it opened gone missing.
-fn expand_includes(text: &str, file: &Path, dirs: &[PathBuf], depth: usize) -> Result<String> {
+/// The driver's target: the architecture, OS and environment the
+/// compiler's predefined macros and the `__is_target_*` builtins answer,
+/// read from the driver's triple (`air64-apple-ios13.0`).
+struct Target {
+    arch: String,
+    os: String,
+    env: String,
+}
+
+impl Target {
+    fn parse(triple: &str) -> Target {
+        let mut parts = triple.split('-');
+        let arch = match parts.next().unwrap_or("air64") {
+            "air64" | "air64e" | "arm64" | "arm64e" => "arm64",
+            "air32" | "arm" => "arm",
+            "x86_64" => "x86_64",
+            other => other,
+        }
+        .to_owned();
+        parts.next(); // the vendor: apple
+        let os = parts
+            .next()
+            .unwrap_or("ios")
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+            .to_owned();
+        let env = if triple.contains("simulator") {
+            "simulator"
+        } else if triple.contains("macabi") {
+            "macabi"
+        } else if triple.contains("kernelkit") {
+            "kernelkit"
+        } else if triple.contains("driverkit") {
+            "driverkit"
+        } else {
+            "kernel"
+        }
+        .to_owned();
+        Target { arch, os, env }
+    }
+
+    /// The macros the compiler predefines for the target: the Metal
+    /// language it compiles (the module's own language version), the
+    /// architecture's and the SDK headers' own compiler checks. The set
+    /// is the shader tree's and the SDK's usage — Apple's metal binary
+    /// does not run on this host, so its byte-for-byte macro set is not
+    /// measured here. `__HAVE_COLOR_ARGUMENTS__` stays undefined: the
+    /// device family that carries color-argument writes is not measured.
+    fn seeds(&self) -> Vec<(String, String)> {
+        let mut macros: Vec<(String, String)> = vec![
+            ("__METAL_VERSION__".to_owned(), "310".to_owned()),
+            ("__APPLE_CC__".to_owned(), "6000".to_owned()),
+            ("__GNUC__".to_owned(), "4".to_owned()),
+            ("__BYTE_ORDER__".to_owned(), "1234".to_owned()),
+            ("__ORDER_LITTLE_ENDIAN__".to_owned(), "1234".to_owned()),
+        ];
+        match self.arch.as_str() {
+            "arm64" | "x86_64" => macros.push(("__LP64__".to_owned(), "1".to_owned())),
+            _ => {}
+        }
+        if self.arch == "arm64" {
+            macros.push(("__arm64__".to_owned(), "1".to_owned()));
+        }
+        if self.arch == "x86_64" {
+            macros.push(("__x86_64__".to_owned(), "1".to_owned()));
+        }
+        if self.os == "ios" {
+            macros.push(("__METAL_IOS__".to_owned(), "1".to_owned()));
+        }
+        macros
+    }
+
+    /// One of the `__is_target_*` builtins' answer.
+    fn is_target(&self, what: &str, arg: &str) -> bool {
+        match what {
+            "__is_target_arch" => arg == self.arch,
+            "__is_target_vendor" => arg == "apple",
+            "__is_target_os" => arg == self.os,
+            _ => arg == self.env,
+        }
+    }
+}
+
+/// The builtins a `#if` expression may ask about the target, and the
+/// ones whose name `defined` and `__has_builtin` answer.
+const TARGET_BUILTINS: [&str; 4] = [
+    "__is_target_arch",
+    "__is_target_vendor",
+    "__is_target_os",
+    "__is_target_environment",
+];
+const FEATURE_BUILTINS: [&str; 3] = ["__has_builtin", "__has_feature", "__has_extension"];
+
+/// Join the lines a trailing backslash continues, so a directive
+/// spanning them reads as one.
+fn join_continuations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if let Some(body) = line.strip_suffix('\\') {
+            out.push_str(body);
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Remove the comments from a directive's text: `//` reaches the line's
+/// end, a `/* */` leaves a space.
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('/') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        if tail.starts_with('/') {
+            return out.trim().to_owned();
+        }
+        if let Some(star) = tail.strip_prefix('*') {
+            match star.find("*/") {
+                Some(end) => {
+                    out.push(' ');
+                    rest = &star[2 + end..];
+                }
+                None => return out.trim().to_owned(),
+            }
+        } else {
+            out.push('/');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
+/// One preprocessor pass, run before the lexer: includes expand
+/// textually (a carried module reads as its name and its text stays
+/// unread; a quoted header is read from the includer's directory then
+/// each search path, an angle header from the search paths), the
+/// conditionals select the text, `#define`/`#undef` keep the macros the
+/// conditionals read, `#error` fails naming its message, and an unknown
+/// directive stands at the wall. Text outside the directives passes
+/// unchanged: a macro's expansion in code is not carried.
+fn preprocess(
+    text: &str,
+    file: &Path,
+    dirs: &[PathBuf],
+    target: &Target,
+    depth: usize,
+    macros: &mut Vec<(String, String)>,
+) -> Result<String> {
     let name = file.display();
     if depth > 16 {
         return Err(Error::msg(format!(
             "{name}: an include nests past 16 files, a cycle"
         )));
     }
+    let joined = join_continuations(text);
     let mut out = String::new();
-    for line in text.lines() {
-        let t = line.trim_start();
+    // One entry per open conditional: (this branch active, a branch of
+    // the chain taken).
+    let mut conds: Vec<(bool, bool)> = Vec::new();
+    for raw in joined.lines() {
+        let t = raw.trim_start();
         let Some(rest) = t.strip_prefix('#') else {
-            out.push_str(line);
-            out.push('\n');
+            if conds.iter().all(|(active, _)| *active) {
+                out.push_str(raw);
+                out.push('\n');
+            }
             continue;
         };
         let d = rest.trim_start();
         let word: String = d.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-        if word != "include" && word != "import" {
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-        let spec = d[word.len()..].trim();
-        let (header, quoted) = match spec
-            .strip_prefix('<')
-            .and_then(|s| s.strip_suffix('>'))
-            .map(|inner| (inner.trim().to_owned(), false))
-            .or_else(|| {
-                spec.strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .map(|inner| (inner.trim().to_owned(), true))
-            }) {
-            Some(pair) => pair,
-            None => {
+        let arg = strip_comments(d[word.len()..].trim());
+        let active = conds.iter().all(|(a, _)| *a);
+        match word.as_str() {
+            "include" | "import" => {
+                if active {
+                    out.push_str(&include_text(&arg, file, dirs, target, depth, macros)?);
+                    out.push('\n');
+                }
+            }
+            "define" => {
+                if active {
+                    let head: String = arg
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if head.is_empty() {
+                        return Err(Error::msg(format!("{name}: a #define with no macro name")));
+                    }
+                    // A function-like macro's `(` stands right after
+                    // its name; a space makes it an object's value.
+                    if arg[head.len()..].starts_with('(') {
+                        return Err(Error::msg(format!(
+                            "{name}: the function-like macro {head} is not carried by the Metal compiler"
+                        )));
+                    }
+                    let value = arg[head.len()..].trim().to_owned();
+                    macros.retain(|(n, _)| n != &head);
+                    macros.push((head, value));
+                }
+            }
+            "undef" => {
+                if active {
+                    macros.retain(|(n, _)| n != arg.trim());
+                }
+            }
+            "ifdef" | "ifndef" => {
+                let want = macros.iter().any(|(n, _)| n == arg.trim());
+                let v = active && want == (word == "ifdef");
+                conds.push((v, v));
+            }
+            "if" => {
+                let v = active && eval_cond(&arg, macros, target, 0)? != 0;
+                conds.push((v, v));
+            }
+            "elif" => {
+                if conds.is_empty() {
+                    return Err(Error::msg(format!("{name}: an #elif with no #if")));
+                }
+                let above = conds[..conds.len() - 1].iter().all(|(a, _)| *a);
+                let top = conds.last_mut().unwrap();
+                if above {
+                    let v = !top.1 && eval_cond(&arg, macros, target, 0)? != 0;
+                    top.0 = v;
+                    top.1 |= v;
+                }
+            }
+            "else" => {
+                if conds.is_empty() {
+                    return Err(Error::msg(format!("{name}: an #else with no #if")));
+                }
+                let above = conds[..conds.len() - 1].iter().all(|(a, _)| *a);
+                let top = conds.last_mut().unwrap();
+                if above {
+                    top.0 = !top.1;
+                    top.1 = true;
+                }
+            }
+            "endif" => {
+                conds
+                    .pop()
+                    .ok_or_else(|| Error::msg(format!("{name}: an #endif with no #if")))?;
+            }
+            "error" => {
+                if active {
+                    return Err(Error::msg(format!("{name}: #error {arg}")));
+                }
+            }
+            "pragma" => {}
+            _ => {
                 return Err(Error::msg(format!(
-                    "{name}: an include with no header name stands at the wall"
+                    "{name}: a preprocessor directive is not carried by the Metal compiler"
                 )))
             }
-        };
-        if !quoted {
-            if BUILT_IN_MODULES.contains(&header.as_str()) {
-                continue;
-            }
+        }
+    }
+    if !conds.is_empty() {
+        return Err(Error::msg(format!("{name}: a conditional with no #endif")));
+    }
+    Ok(out)
+}
+
+/// Resolve one include's header name and return its preprocessed text:
+/// a quoted header from the includer's own directory then each search
+/// path; an angle header is a carried module (its text stays unread) or
+/// a file the search paths answer as text. A header nothing answers and
+/// an include with no name fail naming the header; a nest past 16 files
+/// fails as a cycle.
+fn include_text(
+    spec: &str,
+    file: &Path,
+    dirs: &[PathBuf],
+    target: &Target,
+    depth: usize,
+    macros: &mut Vec<(String, String)>,
+) -> Result<String> {
+    let name = file.display();
+    let (header, quoted) = match spec
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .map(|inner| (inner.trim().to_owned(), false))
+        .or_else(|| {
+            spec.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .map(|inner| (inner.trim().to_owned(), true))
+        }) {
+        Some(pair) => pair,
+        None => {
             return Err(Error::msg(format!(
-                "{name}: an #include of <{header}> names a module the Metal compiler does not carry"
-            )));
+                "{name}: an include with no header name stands at the wall"
+            )))
         }
-        let mut found = file
-            .parent()
+    };
+    if !quoted && BUILT_IN_MODULES.contains(&header.as_str()) {
+        return Ok(String::new());
+    }
+    let mut found = if quoted {
+        file.parent()
             .map(|dir| dir.join(&header))
-            .filter(|p| p.is_file());
-        if found.is_none() {
-            found = dirs
-                .iter()
-                .map(|dir| dir.join(&header))
-                .find(|p| p.is_file());
-        }
-        let path = found.ok_or_else(|| {
+            .filter(|p| p.is_file())
+    } else {
+        None
+    };
+    if found.is_none() {
+        found = dirs
+            .iter()
+            .map(|dir| dir.join(&header))
+            .find(|p| p.is_file());
+    }
+    let path = found.ok_or_else(|| {
+        if quoted {
             Error::msg(format!(
                 "{name}: an #include of \"{header}\" that the source's directory and no -I path answers"
             ))
-        })?;
-        let inner = std::fs::read_to_string(&path)
-            .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
-        out.push_str(&expand_includes(&inner, &path, dirs, depth + 1)?);
-        out.push('\n');
+        } else {
+            Error::msg(format!(
+                "{name}: an #include of <{header}> that no -I path and no carried module answers"
+            ))
+        }
+    })?;
+    let inner = std::fs::read_to_string(&path)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", path.display())))?;
+    preprocess(&inner, &path, dirs, target, depth + 1, macros)
+}
+
+/// One `#if` expression's answer, as the C preprocessor counts it:
+/// integers, `defined`, the `__is_target_*` and `__has_*` builtins, the
+/// arithmetic, bitwise, comparison and logic operators. A bare name is
+/// its macro's value when defined and 0 when not.
+fn eval_cond(
+    text: &str,
+    macros: &[(String, String)],
+    target: &Target,
+    depth: usize,
+) -> Result<i64> {
+    let toks = tokenize_cond(text)?;
+    let mut p = CondParser {
+        toks,
+        i: 0,
+        macros,
+        target,
+        depth,
+    };
+    let v = p.or()?;
+    if p.i != p.toks.len() {
+        return Err(Error::msg(format!(
+            "a #if expression that does not parse: {text:?}"
+        )));
     }
-    Ok(out)
+    Ok(v)
+}
+
+#[derive(Clone, PartialEq)]
+enum CTok {
+    Num(i64),
+    Word(String),
+    LParen,
+    RParen,
+    Op(&'static str),
+}
+
+fn tokenize_cond(text: &str) -> Result<Vec<CTok>> {
+    const TWO: [&str; 8] = ["<<", ">>", "==", "!=", "<=", ">=", "&&", "||"];
+    const ONE: [&str; 14] = [
+        "!", "(", ")", "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "~",
+    ];
+    let b = text.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !text.is_char_boundary(i) {
+            return Err(Error::msg(
+                "a #if expression's non-ASCII byte is not carried by the Metal compiler",
+            ));
+        }
+        let c = b[i] as char;
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let end = b[i..]
+                .iter()
+                .position(|x| {
+                    !(x.is_ascii_hexdigit()
+                        || *x == b'x'
+                        || *x == b'X'
+                        || *x == b'u'
+                        || *x == b'U'
+                        || *x == b'l'
+                        || *x == b'L')
+                })
+                .map(|p| i + p)
+                .unwrap_or(b.len());
+            let word = &text[i..end];
+            let num = parse_cond_num(word).ok_or_else(|| {
+                Error::msg(format!(
+                    "the #if number {word:?} is not carried by the Metal compiler"
+                ))
+            })?;
+            toks.push(CTok::Num(num));
+            i = end;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let end = b[i..]
+                .iter()
+                .take_while(|x| x.is_ascii_alphanumeric() || **x == b'_')
+                .count();
+            toks.push(CTok::Word(text[i..i + end].to_owned()));
+            i += end;
+            continue;
+        }
+        if c == '(' {
+            toks.push(CTok::LParen);
+            i += 1;
+            continue;
+        }
+        if c == ')' {
+            toks.push(CTok::RParen);
+            i += 1;
+            continue;
+        }
+        if let Some(op) = TWO.iter().find(|op| text[i..].starts_with(**op)) {
+            toks.push(CTok::Op(op));
+            i += 2;
+            continue;
+        }
+        if let Some(op) = ONE.iter().find(|op| text[i..].starts_with(**op)) {
+            toks.push(CTok::Op(op));
+            i += 1;
+            continue;
+        }
+        return Err(Error::msg(format!(
+            "a #if expression's {c:?} is not carried by the Metal compiler"
+        )));
+    }
+    Ok(toks)
+}
+
+fn parse_cond_num(word: &str) -> Option<i64> {
+    let t = word.trim_end_matches(['u', 'U', 'l', 'L']);
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else if t.len() > 1 && t.starts_with('0') {
+        i64::from_str_radix(&t[1..], 8).ok()
+    } else {
+        t.parse().ok()
+    }
+}
+
+struct CondParser<'a> {
+    toks: Vec<CTok>,
+    i: usize,
+    macros: &'a [(String, String)],
+    target: &'a Target,
+    depth: usize,
+}
+
+impl CondParser<'_> {
+    fn eat(&mut self, tok: CTok) -> bool {
+        if self.toks.get(self.i) == Some(&tok) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn fail<T>(what: &str) -> Result<T> {
+        Err(Error::msg(format!(
+            "a #if expression with {what} is not carried by the Metal compiler"
+        )))
+    }
+
+    fn or(&mut self) -> Result<i64> {
+        let mut v = self.and()?;
+        while self.eat(CTok::Op("||")) {
+            v |= self.and()?;
+        }
+        Ok(v)
+    }
+
+    fn and(&mut self) -> Result<i64> {
+        let mut v = self.bitor()?;
+        while self.eat(CTok::Op("&&")) {
+            v &= self.bitor()?;
+        }
+        Ok(v)
+    }
+
+    fn bitor(&mut self) -> Result<i64> {
+        let mut v = self.eq()?;
+        loop {
+            if self.eat(CTok::Op("|")) {
+                v |= self.eq()?;
+            } else if self.eat(CTok::Op("^")) {
+                v ^= self.eq()?;
+            } else if self.eat(CTok::Op("&")) {
+                v &= self.eq()?;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn eq(&mut self) -> Result<i64> {
+        let mut v = self.relop()?;
+        loop {
+            if self.eat(CTok::Op("==")) {
+                v = (v == self.relop()?) as i64;
+            } else if self.eat(CTok::Op("!=")) {
+                v = (v != self.relop()?) as i64;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn relop(&mut self) -> Result<i64> {
+        let mut v = self.shift()?;
+        loop {
+            if self.eat(CTok::Op("<")) {
+                v = (v < self.shift()?) as i64;
+            } else if self.eat(CTok::Op("<=")) {
+                v = (v <= self.shift()?) as i64;
+            } else if self.eat(CTok::Op(">")) {
+                v = (v > self.shift()?) as i64;
+            } else if self.eat(CTok::Op(">=")) {
+                v = (v >= self.shift()?) as i64;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn shift(&mut self) -> Result<i64> {
+        let mut v = self.add()?;
+        loop {
+            if self.eat(CTok::Op("<<")) {
+                v <<= self.add()?;
+            } else if self.eat(CTok::Op(">>")) {
+                v >>= self.add()?;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn add(&mut self) -> Result<i64> {
+        let mut v = self.mul()?;
+        loop {
+            if self.eat(CTok::Op("+")) {
+                v += self.mul()?;
+            } else if self.eat(CTok::Op("-")) {
+                v -= self.mul()?;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn mul(&mut self) -> Result<i64> {
+        let mut v = self.unary()?;
+        loop {
+            if self.eat(CTok::Op("*")) {
+                v = v.wrapping_mul(self.unary()?);
+            } else if self.eat(CTok::Op("/")) {
+                let d = self.unary()?;
+                if d == 0 {
+                    return Self::fail("a division by zero");
+                }
+                v /= d;
+            } else if self.eat(CTok::Op("%")) {
+                let d = self.unary()?;
+                if d == 0 {
+                    return Self::fail("a remainder by zero");
+                }
+                v %= d;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn unary(&mut self) -> Result<i64> {
+        if self.eat(CTok::Op("!")) {
+            return Ok((self.unary()? == 0) as i64);
+        }
+        if self.eat(CTok::Op("~")) {
+            return Ok(!self.unary()?);
+        }
+        if self.eat(CTok::Op("-")) {
+            return Ok(self.unary()?.wrapping_neg());
+        }
+        if self.eat(CTok::Op("+")) {
+            return self.unary();
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Result<i64> {
+        match self.toks.get(self.i).cloned() {
+            Some(CTok::Num(n)) => {
+                self.i += 1;
+                Ok(n)
+            }
+            Some(CTok::Word(w)) => {
+                self.i += 1;
+                self.word(&w)
+            }
+            Some(CTok::LParen) => {
+                self.i += 1;
+                let v = self.or()?;
+                if !self.eat(CTok::RParen) {
+                    return Self::fail("a ( with no )");
+                }
+                Ok(v)
+            }
+            _ => Self::fail("a missing operand"),
+        }
+    }
+
+    /// A builtin's argument: `(name)`'s name, its bare name where the
+    /// parens are absent.
+    fn builtin_arg(&mut self) -> Result<String> {
+        let paren = self.eat(CTok::LParen);
+        let w = match self.toks.get(self.i).cloned() {
+            Some(CTok::Word(w)) => {
+                self.i += 1;
+                w
+            }
+            _ => return Self::fail("a name where a builtin's argument stands"),
+        };
+        if paren && !self.eat(CTok::RParen) {
+            return Self::fail("a builtin's ( with no )");
+        }
+        Ok(w)
+    }
+
+    fn word(&mut self, w: &str) -> Result<i64> {
+        if w == "defined" {
+            let name = self.builtin_arg()?;
+            let known = TARGET_BUILTINS.contains(&name.as_str())
+                || FEATURE_BUILTINS.contains(&name.as_str());
+            return Ok((known || self.macros.iter().any(|(n, _)| n == &name)) as i64);
+        }
+        if TARGET_BUILTINS.contains(&w) {
+            let arg = self.builtin_arg()?;
+            return Ok(self.target.is_target(w, &arg) as i64);
+        }
+        if w == "__has_builtin" {
+            let arg = self.builtin_arg()?;
+            return Ok((TARGET_BUILTINS.contains(&arg.as_str())
+                || FEATURE_BUILTINS.contains(&arg.as_str())) as i64);
+        }
+        if w == "__has_feature" || w == "__has_extension" {
+            self.builtin_arg()?;
+            return Ok(0);
+        }
+        if let Some((_, value)) = self.macros.iter().find(|(n, _)| n == w) {
+            if self.depth >= 16 {
+                return Self::fail("a macro nesting past 16 expansions");
+            }
+            if value.trim().is_empty() {
+                return Ok(0);
+            }
+            return eval_cond(value, self.macros, self.target, self.depth + 1);
+        }
+        Ok(0)
+    }
 }
 
 // ===== types =====
@@ -304,9 +924,9 @@ fn lex(text: &str, file: &str) -> Result<Vec<Tok>> {
             continue;
         }
         if c == '#' {
-            // A .metal source opens by including the standard library:
-            // the line is skipped. Every other directive stands at the
-            // wall — the compiler carries no preprocessor.
+            // The preprocessor ran before the lexer, so a directive line
+            // reaching here is a stray `#` in the source's text: every
+            // one stands at the wall.
             let mut j = i + 1;
             while matches!(b.get(j), Some(x) if (*x as char).is_whitespace()) {
                 j += 1;
@@ -4669,6 +5289,128 @@ mod tests {
             air::module_names(&b).unwrap(),
             ["wipe_canvas", "scatter_sparks"]
         );
+    }
+
+    /// Compile with search paths and a target triple, and write.
+    fn build_with(tag: &str, text: &str, dirs: &[PathBuf], target: Option<&str>) -> Vec<u8> {
+        let m =
+            compile_with(text, &format!("{tag}.metal"), dirs, target).expect("the source compiles");
+        air::write(&m)
+    }
+
+    #[test]
+    fn the_conditionals_select_their_text() {
+        let b = build(
+            "pp",
+            "#define N 2\n\
+             #define TAIL (1 + \\\n  1)\n\
+             #define GUARD 1 /* set */\n\
+             #if N + 1 == 3 && defined(GUARD) && TAIL == 2\n\
+             kernel void chosen(device float *o [[buffer(0)]]) { *o = 1.0; }\n\
+             #else\n\
+             kernel void dropped(device float *o [[buffer(0)]]) { *o = 0.0; }\n\
+             #endif\n\
+             #ifdef __METAL_VERSION__\n\
+             kernel void versioned(device float *o [[buffer(0)]]) { *o = 2.0; }\n\
+             #endif\n\
+             #ifndef __METAL_VERSION__\n\
+             kernel void unseen(device float *o [[buffer(0)]]) { *o = 3.0; }\n\
+             #endif\n\
+             #if __is_target_os(ios)\n\
+             kernel void onios(device float *o [[buffer(0)]]) { *o = 4.0; }\n\
+             #elif __is_target_os(macosx)\n\
+             kernel void onmac(device float *o [[buffer(0)]]) { *o = 5.0; }\n\
+             #endif\n\
+             #if 0\n\
+             #error not reached\n\
+             #endif",
+        );
+        assert_eq!(
+            air::module_names(&b).unwrap(),
+            ["chosen", "versioned", "onios"]
+        );
+    }
+
+    #[test]
+    fn the_target_triple_seeds_the_macros() {
+        let b = build_with(
+            "tri",
+            "#if __is_target_arch(x86_64) && __is_target_environment(simulator)\n\
+             kernel void simu(device float *o [[buffer(0)]]) { *o = 1.0; }\n\
+             #endif",
+            &[],
+            Some("x86_64-apple-ios17.0-simulator"),
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["simu"]);
+        let b = build_with(
+            "mac",
+            "#if __is_target_os(macosx) && !defined(__METAL_IOS__) && __is_target_arch(arm64)\n\
+             kernel void macos(device float *o [[buffer(0)]]) { *o = 1.0; }\n\
+             #endif",
+            &[],
+            Some("air64-apple-macosx14.0"),
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["macos"]);
+    }
+
+    #[test]
+    fn the_error_directive_fails_naming_its_message() {
+        let e = compile(
+            "#if __is_target_os(ios)\n#error shader says stop\n#endif",
+            "err.metal",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("#error shader says stop"), "{e}");
+    }
+
+    #[test]
+    fn an_included_guard_keeps_one_copy() {
+        let dir = std::env::temp_dir().join(format!("xtool-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("kd.h"),
+            "#ifndef KD_H\n#define KD_H\nkernel void k(device float *o [[buffer(0)]]) { *o = 1.0; }\n#endif\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ka.h"),
+            "kernel void a(device float *o [[buffer(0)]]) { *o = 2.0; }\n",
+        )
+        .unwrap();
+        // The guard keeps the second, angle include of the same header
+        // from adding a second kernel; the angle text header answers
+        // from the search paths.
+        let b = build_with(
+            "guard",
+            "#include \"kd.h\"\n#include <kd.h>\n#include <ka.h>\n",
+            std::slice::from_ref(&dir),
+            None,
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["k", "a"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_conditional_without_its_endif_fails() {
+        let e = compile(
+            "#ifdef ANY\nkernel void k(device float *o [[buffer(0)]]) { *o = 1.0; }\n",
+            "u.metal",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("a conditional with no #endif"), "{e}");
+    }
+
+    #[test]
+    fn a_function_like_macro_stands_at_the_wall() {
+        let e = compile(
+            "#define F(x) (x)\nkernel void k(device float *o [[buffer(0)]]) { *o = 1.0; }",
+            "f.metal",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("function-like macro F"), "{e}");
     }
 
     #[test]
