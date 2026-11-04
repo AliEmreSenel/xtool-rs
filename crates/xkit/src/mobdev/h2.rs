@@ -175,3 +175,31 @@ mod tests {
         assert_eq!(frames[0].body, b"x");
     }
 }
+
+/// The frame walker, on a stream shaped like the one RSD opens.
+///
+/// Measured on iPhone 13 / iOS 27.0 (port 62027): the first 34 bytes are a
+/// SETTINGS frame (MAX_CONCURRENT_STREAMS 100, INITIAL_WINDOW_SIZE 65536) and
+/// a WINDOW_UPDATE on stream 0 -- see `the_first_read_is_two_frames`.
+#[cfg(test)]
+mod measured {
+    use super::*;
+
+    #[test]
+    fn the_first_read_is_two_frames() {
+        let mut settings = Vec::new();
+        settings.extend_from_slice(&[0, 3, 0, 0, 0, 100]); // MAX_CONCURRENT_STREAMS 100
+        settings.extend_from_slice(&[0, 4, 0, 16, 0, 0]); // INITIAL_WINDOW_SIZE 65536
+        let stream = [
+            settings_frame(&settings),
+            settings_frame(&[0, 0x10, 0, 0]), // WINDOW_UPDATE, 1 MiB
+        ]
+        .concat();
+        let (frames, rest) = decode(&stream);
+        assert!(rest.is_empty(), "every byte is a frame: {rest:?}");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].kind, Frame::Settings);
+        assert_eq!(frames[0].body, settings);
+        assert_eq!(frames[1].kind, Frame::Settings);
+    }
+}
