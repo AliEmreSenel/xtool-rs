@@ -47,37 +47,50 @@ pub struct Service {
 pub fn manifest(net: &mut Net, port: u16, peer_uuid: [u8; 16]) -> Result<Vec<Service>> {
     let mut stream = net.connect(port)?;
 
+    // XTOOL_RSD_DEBUG writes the opening one frame at a time and prints the
+    // device's last answer between: the daemon cancels on a specific frame,
+    // and that frame is what it rejects.
+    let staged = std::env::var("XTOOL_RSD_DEBUG").is_ok();
     let settings: [u8; 12] = [
         0, 3, 0, 0, 0, 100, // MAX_CONCURRENT_STREAMS 100
         0, 4, 0, 16, 0, 0, // INITIAL_WINDOW_SIZE 65536
     ];
-    let mut opening = Vec::new();
-    opening.extend_from_slice(PREFACE);
-    opening.extend_from_slice(&settings_frame(&settings));
-    opening.extend_from_slice(&window_update_frame(0, 1 << 20));
-    opening.extend_from_slice(&headers_frame(ROOT, &[], false));
-    // The init request: an empty dictionary at message id 0, flags ALWAYS_SET.
     let init = Wrapper {
         flags: 1,
         message_id: 0,
         payload: Some(Xpc::Dict(vec![])),
     };
-    opening.extend_from_slice(&data_frame(ROOT, &init.encode()));
-    opening.extend_from_slice(&headers_frame(REPLY, &[], false));
     let marker = Wrapper {
         flags: MARKER,
         message_id: 0,
         payload: None,
     };
-    opening.extend_from_slice(&data_frame(ROOT, &marker.encode()));
     let init_handshake = Wrapper {
         flags: INIT_HANDSHAKE,
         message_id: 0,
         payload: None,
     };
-    opening.extend_from_slice(&data_frame(REPLY, &init_handshake.encode()));
-    stream.write_all(&opening)?;
-    stream.flush()?;
+    let opening: Vec<(&str, Vec<u8>)> = vec![
+        ("preface", PREFACE.to_vec()),
+        ("settings", settings_frame(&settings)),
+        ("window-update", window_update_frame(0, 1 << 20)),
+        ("headers#1", headers_frame(ROOT, &[], false)),
+        ("init", data_frame(ROOT, &init.encode())),
+        ("headers#3", headers_frame(REPLY, &[], false)),
+        ("marker", data_frame(ROOT, &marker.encode())),
+        (
+            "init-handshake",
+            data_frame(REPLY, &init_handshake.encode()),
+        ),
+    ];
+    for (name, bytes) in opening {
+        stream.write_all(&bytes)?;
+        stream.flush()?;
+        if staged {
+            stream.pump_ms(150);
+            eprintln!("rsd: wrote {name} ({} B)", bytes.len());
+        }
+    }
 
     // The device opens with SETTINGS (and window grants); answer the ACK,
     // then send the handshake dictionary at message id 1.

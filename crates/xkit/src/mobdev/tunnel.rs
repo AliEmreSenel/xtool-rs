@@ -364,10 +364,18 @@ pub struct Conn<'a> {
 }
 
 impl Conn<'_> {
-    fn pump(&mut self) {
+    pub(crate) fn pump(&mut self) {
         self.net
             .iface
             .poll(Instant::now(), &mut self.net.device, &mut self.net.sockets);
+    }
+
+    /// Pump for a while, so the device's answer arrives.
+    pub fn pump_ms(&mut self, ms: u64) {
+        let until = Wall::now() + Duration::from_millis(ms);
+        while Wall::now() < until {
+            self.pump();
+        }
     }
 
     /// The last frame the device sent, for measuring.
