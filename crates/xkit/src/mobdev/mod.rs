@@ -26,9 +26,11 @@ use openssl::ssl::{SslOptions, SslStream, SslVerifyMode};
 use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
+pub mod h2;
 pub mod lockdown;
 pub mod pairing;
 pub mod services;
+pub mod tunnel;
 pub mod usbmux;
 
 pub use lockdown::Lockdown;
@@ -69,6 +71,17 @@ pub enum Stream {
 impl Stream {
     pub fn plain(stream: UnixStream) -> Result<Stream> {
         Ok(Stream::Plain(stream))
+    }
+
+    /// Bound how long a read may block. The tunnel's poll loop runs on this
+    /// clock: without an idle tick a stack with nothing to do never returns.
+    pub fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<()> {
+        match self {
+            Stream::Plain(stream) => stream.set_read_timeout(timeout)?,
+            Stream::Tls(stream) => stream.get_mut().set_read_timeout(timeout)?,
+            Stream::Closed => {}
+        }
+        Ok(())
     }
 
     /// Wrap `stream` in the client TLS session pairing requires: present the
@@ -115,8 +128,7 @@ impl Stream {
         }
     }
 
-    /// Take back the raw socket, dropping any TLS wrapper.
-    ///
+    /// Take back the raw socket, dropping any TLS wrapper.    ///
     /// Instruments services talk RawSocket on the bare tunnel, so they need
     /// the socket itself.
     pub fn into_plain(self) -> Result<UnixStream> {

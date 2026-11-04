@@ -866,6 +866,12 @@ impl Tunnel {
         })
     }
 
+    /// Hand the stream over: after the handshake it carries IPv6 packets, and
+    /// the tunnel's own stack takes it from here.
+    pub fn into_stream(self) -> Stream {
+        self.stream
+    }
+
     /// Ask for the tunnel. After this the stream carries IPv6 packets, one per
     /// read; the endpoint sizes them, so a frame is never coalesced.
     pub fn handshake(&mut self) -> Result<TunnelParams> {

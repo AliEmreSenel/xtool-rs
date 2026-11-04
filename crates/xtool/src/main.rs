@@ -176,6 +176,11 @@ enum Command {
         #[command(flatten)]
         conn: Connection,
     },
+    /// Open the tunnel and read what the developer services answer with
+    Rsd {
+        #[command(flatten)]
+        conn: Connection,
+    },
     /// Developer disk images and developer mode
     Ddi {
         #[command(subcommand)]
@@ -549,6 +554,7 @@ async fn main() -> Result<()> {
         Command::Apps { conn } => apps(conn).await,
         Command::Logs { conn, grep } => logs(conn, grep).await,
         Command::Tunnel { conn } => tunnel(conn).await,
+        Command::Rsd { conn } => rsd(conn).await,
         Command::Ddi { cmd } => ddi(cmd).await,
         Command::Profile { cmd } => profile(cmd).await,
         Command::Unpair { udid } => unpair(udid).await,
@@ -1899,6 +1905,57 @@ async fn tunnel(conn: Connection) -> Result<()> {
             "tunnel: host   [{}] mtu {}",
             params.client_address, params.mtu
         );
+        Ok(())
+    })
+    .await
+}
+
+/// The tunnel the developer services hide behind on iOS 17+. Asking for it
+/// measures the device: the handshake names the two IPv6 ends of the link and
+/// the RemoteServiceDiscovery port where install, crash files and the debugger
+/// live. (Measured on iPhone 13 / iOS 27.0: the service answers TLS, the
+/// handshake answers, `untrusted.tunnelservice` is InvalidService.)
+async fn rsd(conn: Connection) -> Result<()> {
+    on_device(move || {
+        use std::io::Read;
+
+        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+        let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
+        let params = proxy.handshake()?;
+        let mut net = mobdev::tunnel::Net::open(&params, proxy.into_stream())?;
+        let mut stream = net.connect(params.server_rsd_port)?;
+        println!(
+            "rsd: connected to [{}] port {}",
+            params.server_address, params.server_rsd_port
+        );
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(10) && buffer.len() < 200000 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                Err(error) => {
+                    eprintln!("rsd: read: {error}");
+                    break;
+                }
+            }
+        }
+        println!(
+            "rsd: {} bytes, first: {:?}",
+            buffer.len(),
+            &buffer[..buffer.len().min(24)]
+        );
+        for (i, frame) in mobdev::h2::decode(&buffer).0.iter().enumerate() {
+            println!(
+                "  frame {i}: {} stream {} flags {:#x} body {} bytes {:?}",
+                frame.kind.name(),
+                frame.stream,
+                frame.flags,
+                frame.body.len(),
+                &frame.body[..frame.body.len().min(48)]
+            );
+        }
         Ok(())
     })
     .await
