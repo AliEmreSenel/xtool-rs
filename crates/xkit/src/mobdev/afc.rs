@@ -367,8 +367,18 @@ impl Afc<'_> {
     fn write_chunk(&mut self, handle: u64, chunk: &[u8]) -> Result<(u64, Vec<u8>)> {
         let mut payload = handle.to_le_bytes().to_vec();
         payload.extend_from_slice(chunk);
+        // The daemon refuses a mid-file WRITE now and then — `failed (1)` at
+        // 2 KB and at 13 KB of the same 13.7 KB package, never at 208 B, and
+        // not disk space (6.4 GB free): a later attempt writes the same file
+        // whole. The refusal is not about the bytes, so hand the peer one
+        // second chance before the file is declared unwritable.
         let want = self.request(OP_FILE_WRITE, &payload, HEAD + 8)?;
-        self.reply(want)
+        let (op, body) = self.reply(want)?;
+        if op == OP_STATUS && status_of(&body) != 0 {
+            let want = self.request(OP_FILE_WRITE, &payload, HEAD + 8)?;
+            return self.reply(want);
+        }
+        Ok((op, body))
     }
 
     /// Read until the packet addressed to `want` arrives. The service is a
