@@ -6,9 +6,7 @@
 
 use plist::{Dictionary, Value};
 
-use crate::gs::anisette::{
-    AnisetteData, DeviceInfo, XCODE_APP_INFO, XCODE_VERSION, XCODE_VERSION_KEY,
-};
+use crate::gs::anisette::{AnisetteData, XCODE_APP_INFO, XCODE_VERSION, XCODE_VERSION_KEY};
 use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
@@ -38,14 +36,12 @@ pub struct AppGroup {
 
 pub struct LegacyClient {
     http: reqwest::Client,
-    device: DeviceInfo,
 }
 
 impl LegacyClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::new(),
-            device: DeviceInfo::load()?,
         })
     }
 
@@ -184,10 +180,9 @@ impl LegacyClient {
         ] {
             builder = builder.header(key, value);
         }
+        // reqwest's builder appends: a second identity here puts two device
+        // ids and two client-infos in every portal request.
         for (key, value) in anisette.dictionary() {
-            builder = builder.header(key, value);
-        }
-        for (key, value) in self.device.dictionary() {
             builder = builder.header(key, value);
         }
 

@@ -38,7 +38,7 @@ static PROVIDER: tokio::sync::OnceCell<tokio::sync::Mutex<Adi>> =
     tokio::sync::OnceCell::const_new();
 
 pub(super) async fn fetch(http: &reqwest::Client) -> Result<AnisetteData> {
-    let mut device = DeviceInfo::load()?;
+    let device = DeviceInfo::load()?;
     let mutex = PROVIDER
         .get_or_try_init(|| async {
             Adi::open(&natives(http).await?, &device).map(tokio::sync::Mutex::new)
@@ -47,10 +47,10 @@ pub(super) async fn fetch(http: &reqwest::Client) -> Result<AnisetteData> {
     let adi = mutex.lock().await;
     if !adi.is_provisioned(DS_ID)? {
         let routing_info = provision(&adi, &device, http).await?;
-        if routing_info != device.routing_info {
-            device.routing_info = routing_info;
-            device.store()?;
-        }
+        // Persist onto the durable record's own values: the in-memory copy
+        // may carry $XTOOL_* overrides, and a one-off test id must not
+        // become the machine's stored identity.
+        DeviceInfo::update_routing_info(&routing_info)?;
     }
     let (otp, machine_id) = adi.request_otp(DS_ID)?;
     let base64 = base64::engine::general_purpose::STANDARD;

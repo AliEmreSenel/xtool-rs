@@ -186,3 +186,47 @@ async fn the_builtin_provider_mints_real_headers() {
 fn natives() -> Option<PathBuf> {
     std::env::var_os("XTOOL_ANISETTE_LIBS").map(PathBuf::from)
 }
+
+/// A corrupt `device.json` is not "absent": minting a fresh device id over a
+/// file we failed to parse leaves the key material bound to the old one, and
+/// every later request attests for a device Apple never provisioned, forever.
+#[test]
+fn a_corrupt_device_file_fails_loudly() {
+    let _turn = ENV.lock().unwrap();
+    std::env::remove_var("XTOOL_DEVICE_ID");
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("XTOOL_HOME", home.path());
+    std::fs::write(home.path().join("device.json"), b"{").unwrap();
+    let error = xkit::gs::DeviceInfo::load().unwrap_err().to_string();
+    assert!(error.contains("corrupt"), "{error}");
+}
+
+/// The user id is SHA-256 of the device id, always: a file that pairs a
+/// device id with another device's user id (a persisted override) must not
+/// ship two identities in one request.
+#[test]
+fn a_stale_user_id_is_rederived_on_load() {
+    let _turn = ENV.lock().unwrap();
+    std::env::remove_var("XTOOL_DEVICE_ID");
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("XTOOL_HOME", home.path());
+    let first = xkit::gs::DeviceInfo::load().unwrap();
+    std::fs::write(
+        home.path().join("device.json"),
+        format!(
+            "{{\"device_id\":\"0A9A1F8C-4A4F-4E37-9C52-000000000001\",\"client_info\":\"{}\",\"user_agent\":\"{}\",\"local_user_id\":\"{}\",\"routing_info\":\"17106176\"}}",
+            first.client_info, first.user_agent, first.local_user_id
+        ),
+    )
+    .unwrap();
+    let device = xkit::gs::DeviceInfo::load().unwrap();
+    let digest = sha2::Sha256::digest(device.device_id.as_bytes());
+    assert_eq!(
+        device.local_user_id,
+        digest
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<String>(),
+        "the user id is re-derived from the device id it names"
+    );
+}

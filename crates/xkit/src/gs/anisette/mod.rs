@@ -77,9 +77,20 @@ impl DeviceInfo {
     /// `$XTOOL_CLIENT_INFO`, `$XTOOL_USER_AGENT` and `$XTOOL_DEVICE_ID` override.
     pub fn load() -> Result<Self> {
         let path = device_path()?;
-        let stored: Option<Self> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        // "Absent" is fresh; "unreadable or corrupt" is an error. Minting a
+        // new device id over a file we failed to read leaves the provisioning
+        // key material bound to the old identifier, and every later request
+        // attests for a device that was never provisioned, forever.
+        let stored: Option<Self> = match std::fs::read(&path) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| {
+                Error::msg(format!(
+                    "{} is corrupt ({e}) — move it away to start over with a fresh identity",
+                    path.display()
+                ))
+            })?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         let fresh = stored.is_none();
         let mut info = stored.unwrap_or_else(|| Self {
             device_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
@@ -97,8 +108,11 @@ impl DeviceInfo {
         if let Ok(v) = std::env::var("XTOOL_DEVICE_ID") {
             info.device_id = v;
         }
-        // Files written before the built-in provider have no user id.
-        let derived = info.local_user_id.is_empty();
+        // The user id is SHA-256 of the device id, always. Files written
+        // before the built-in provider have none, and a stored pair that
+        // disagrees (a persisted $XTOOL_DEVICE_ID override) would name two
+        // devices in every request.
+        let derived = info.local_user_id != local_user_id(&info.device_id);
         if derived {
             info.local_user_id = local_user_id(&info.device_id);
         }
@@ -121,9 +135,19 @@ impl DeviceInfo {
         Ok(info)
     }
 
-    /// Persist to `$XTOOL_HOME/device.json`.
-    pub(crate) fn store(&self) -> Result<()> {
-        paths::write_atomic(&device_path()?, &serde_json::to_vec_pretty(self)?)
+    /// Persist the routing class onto the durable record's own values, so
+    /// in-memory `$XTOOL_*` overrides never become the stored identity.
+    pub(crate) fn update_routing_info(routing_info: &str) -> Result<()> {
+        let path = device_path()?;
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(());
+        };
+        let mut info: Self = serde_json::from_slice(&bytes)?;
+        if info.routing_info != routing_info {
+            info.routing_info = routing_info.to_owned();
+            paths::write_atomic(&path, &serde_json::to_vec_pretty(&info)?)?;
+        }
+        Ok(())
     }
 
     pub fn dictionary(&self) -> Vec<(String, String)> {
@@ -209,31 +233,47 @@ impl AnisetteData {
 
         let field = |key: &str| -> Option<String> {
             match json.get(key) {
-                Some(Json::String(s)) => Some(s.clone()),
+                // An empty string is an answer that says nothing: accept it
+                // and we send a legal header carrying no attestation.
+                Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
                 Some(Json::Number(n)) => Some(n.to_string()),
                 _ => None,
             }
         };
 
         let mut device = DeviceInfo::load()?;
-        // A server that keeps its identity to itself publishes it at the v3
-        // client-info endpoint, and that is the identity its data is minted
-        // for — ask it.
         let mut identity = (field("X-MMe-Client-Info"), field("User-Agent"));
-        if identity.0.is_none() && identity.1.is_none() {
+        if identity.0.is_none() {
+            // A server that keeps its identity to itself publishes it at the
+            // v3 client-info endpoint, and that is the identity its data is
+            // minted for — ask it. Failing to
+            // ask is fatal: our client-info under the server's OTP is the
+            // mixed-identity request the edge refuses, per request, silently.
             let info_url = format!("{}/v3/client_info", base.trim_end_matches('/'));
-            if let Ok(json) = http.get(&info_url).send().await {
-                if let Ok(json) = json.json::<Json>().await {
-                    let get = |key: &str| json.get(key).and_then(Json::as_str).map(str::to_owned);
-                    // Servers name the pair both ways: camelCase and snake_case
-                    // (mac-ani.jkcoxson.com answers /v3/client_info in
-                    // snake_case); accepting one spelling silently keeps the
-                    // Mac identity the data is minted for.
-                    identity = (
-                        get("clientInfo").or_else(|| get("client_info")),
-                        get("userAgent").or_else(|| get("user_agent")),
-                    );
-                }
+            let json: Json = http
+                .get(&info_url)
+                .send()
+                .await
+                .map_err(|e| Error::msg(format!("cannot read the identity at {info_url}: {e}")))?
+                .json()
+                .await
+                .map_err(|e| Error::msg(format!("{info_url} returned a non-JSON response: {e}")))?;
+            let get = |key: &str| {
+                json.get(key)
+                    .and_then(Json::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            };
+            // Servers name the pair both ways: camelCase and snake_case
+            // (mac-ani.jkcoxson.com answers /v3/client_info in snake_case);
+            // accepting one spelling silently keeps the Mac identity the
+            // data is minted for. The device id is the identity's third leg.
+            identity = (
+                get("clientInfo").or_else(|| get("client_info")),
+                get("userAgent").or_else(|| get("user_agent")),
+            );
+            if let Some(id) = get("deviceID").or_else(|| get("device_id")) {
+                device.device_id = id;
             }
         }
         if let Some(v) = identity.0 {
@@ -265,7 +305,10 @@ impl AnisetteData {
         Ok(Self {
             locale: "en_US".to_owned(),
             timezone: "UTC".to_owned(),
-            client_time: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            // The OTP was minted in the server's 30-second window: prefer
+            // its timestamp, so the pair belongs to one clock.
+            client_time: field("X-Apple-I-Client-Time")
+                .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
             routing_info,
             machine_id,
             local_user_id,
