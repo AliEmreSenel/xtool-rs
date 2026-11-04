@@ -2,11 +2,11 @@
 //!
 //! The compiler carries a Metal subset — compute kernels, vertex and
 //! fragment functions over scalars, vectors, matrices, qualified pointers,
-//! arrays, user structs, the statement set of `if`/`for`/`while`/`return`,
-//! and the `air.*` builtins Apple's compiler calls — and emits
-//! [`crate::air`] modules for it. Every construct outside the subset stops
-//! the compile naming itself and its file: the wall stands at the
-//! construct, never behind the tool.
+//! arrays, user structs, typedefs and namespaces, the statement set of
+//! `if`/`for`/`while`/`return`, and the `air.*` builtins Apple's compiler
+//! calls — and emits [`crate::air`] modules for it. Every construct
+//! outside the subset stops the compile naming itself and its file: the
+//! wall stands at the construct, never behind the tool.
 //!
 //! Measured against Apple's own modules (Icon Composer's `glassHighlight`,
 //! CoreRE's `generateBrdfMap`, `generateMultiscatterBrdfAvgTable`,
@@ -77,11 +77,15 @@
 //! and tbaa metadata, and function attribute groups are not emitted;
 //! buffer/texture/sampler locations without an explicit attribute count up
 //! per kind; integer builtins carry scalar measured shapes only; grid
-//! properties are kernels' alone. `[[stage_in]]`, `simdgroup_id`, sampler
-//! construction, texture writes, atomics, switches, do-while, templates,
-//! typedefs, namespaces, user functions, `&&`/`||`, ternaries, address-of,
-//! double arithmetic, matrix constructors and arithmetic, `vector<...>`,
-//! threadgroup memory and double builtins stand at the wall.
+//! properties are kernels' alone. simd/simd.h's spellings — `vector_float4`,
+//! `matrix_float3x3`, `packed_float2` — name the type under the prefix (a
+//! packed vector's alignment is not carried). A `namespace` binds its
+//! declarations; a kernel inside one is named for its `::` path, Apple's
+//! Itanium mangling standing at the wall, disclosed. `simdgroup_id`,
+//! sampler construction, texture writes, atomics, switches, do-while,
+//! templates, address-of, double arithmetic, matrix constructors and
+//! arithmetic, `vector<...>`, threadgroup memory and double builtins stand
+//! at the wall.
 //!
 //! `#include` and `#import` are textual: a quoted header is inlined from
 //! the includer's own directory and the `-I` search paths, and an angle
@@ -881,10 +885,12 @@ impl Mt {
     }
 }
 
-/// One user struct: the fields, their names, and their attributes.
+/// One user struct: the fields, their names, their attributes, and the
+/// namespace it stands in.
 #[derive(Clone)]
 struct Sdef {
     name: String,
+    ns: Vec<String>,
     fields: Vec<(Mt, String, Vec<String>)>,
 }
 
@@ -1134,6 +1140,10 @@ struct Cg {
     file: String,
     m: Module,
     structs: Vec<Sdef>,
+    /// The typedefs: a name, the namespace it binds in, and its type.
+    aliases: Vec<(String, Vec<String>, Mt)>,
+    /// The namespace the declarations are being parsed in.
+    ns: Vec<String>,
     kind: Kind,
     ps: Vec<P>,
     /// Grid properties materialized by a getter call: property -> param.
@@ -1209,6 +1219,8 @@ impl Cg {
             file: file.to_owned(),
             m: Module::air(&stem),
             structs: Vec::new(),
+            aliases: Vec::new(),
+            ns: Vec::new(),
             kind: Kind::Kernel,
             ps: Vec::new(),
             grid: HashMap::new(),
@@ -1466,6 +1478,18 @@ impl Cg {
 
     fn base_ty(&mut self) -> Option<Mt> {
         let w = self.word()?.to_owned();
+        // simd/simd.h names the same types under a prefix: vector_float4
+        // is float4, matrix_float3x3 is float3x3, packed_float2 is the
+        // float2 without its padding. The type under the name is the one
+        // carried; a packed vector's alignment is not (disclosed).
+        let w = match w
+            .strip_prefix("vector_")
+            .or_else(|| w.strip_prefix("matrix_"))
+            .or_else(|| w.strip_prefix("packed_"))
+        {
+            Some(rest) => rest.to_owned(),
+            None => w,
+        };
         let scalar = |w: &str| -> Option<Mt> {
             Some(match w {
                 "bool" => Mt::Bool,
@@ -1553,11 +1577,47 @@ impl Cg {
                 return Some(Mt::Vec(u32::from(n), Box::new(e)));
             }
         }
-        if let Some(i) = self.structs.iter().position(|s| s.name == w) {
+        if let Some(i) = self.lookup_struct(&w) {
             self.pos += 1;
             return Some(Mt::Struct(i));
         }
+        if let Some((_, _, mt)) = self
+            .aliases
+            .iter()
+            .rev()
+            .find(|(n, ns, _)| *n == w && self.in_ns(ns))
+        {
+            self.pos += 1;
+            return Some(mt.clone());
+        }
         None
+    }
+
+    /// Does a namespace path carry the current one? A global name stands
+    /// in every namespace; `::` names it, and the prefix rule resolves it.
+    fn in_ns(&self, ns: &[String]) -> bool {
+        ns.len() <= self.ns.len() && ns == &self.ns[..ns.len()]
+    }
+
+    /// The symbol name a function carries: the source name in the
+    /// global namespace, the namespace's path before it inside one.
+    /// Apple's Itanium mangling stands at the wall, disclosed.
+    fn qualified(&self, name: &str) -> String {
+        if self.ns.is_empty() {
+            return name.to_owned();
+        }
+        let mut s = self.ns.join("::");
+        s.push_str("::");
+        s.push_str(name);
+        s
+    }
+
+    /// The struct a name names: the last definition the current
+    /// namespace sees — the innermost one, the global name behind it.
+    fn lookup_struct(&self, w: &str) -> Option<usize> {
+        self.structs
+            .iter()
+            .rposition(|s| s.name == w && self.in_ns(&s.ns))
     }
 
     /// A type, with the wall for a non-type.
@@ -1571,6 +1631,7 @@ impl Cg {
             Some(Tok::Word(w)) if w == "vector" => Err(self.wall("'vector<...>'")),
             Some(Tok::Word(w)) if w == "threadgroup" => Err(self.wall("threadgroup memory")),
             Some(Tok::Word(w)) if w == "sampler" => Err(self.wall("a sampler declaration")),
+            Some(Tok::Word(w)) => Err(self.wall(&format!("the type {w:?}"))),
             _ => Err(self.wall("a type")),
         }
     }
@@ -1587,12 +1648,26 @@ impl Cg {
     // ----- module -----
 
     fn program(&mut self) -> Result<()> {
+        self.decls(false)?;
+        if self.entries.is_empty() {
+            return Err(self.wall("no kernel, vertex or fragment function"));
+        }
+        Ok(())
+    }
+
+    /// The declarations at this level: to the file's end, or — inside a
+    /// namespace — to its closing brace.
+    fn decls(&mut self, nested: bool) -> Result<()> {
         loop {
             if self.eat(";") {
                 continue;
             }
+            if nested && self.eat("}") {
+                return Ok(());
+            }
             let w = match self.word() {
-                None => break,
+                None if nested => return Err(self.wall("an unterminated namespace")),
+                None => return Ok(()),
                 Some(w) => w.to_owned(),
             };
             match w.as_str() {
@@ -1608,22 +1683,37 @@ impl Cg {
                 "kernel" => self.function(Kind::Kernel)?,
                 "vertex" => self.function(Kind::Vertex)?,
                 "fragment" => self.function(Kind::Fragment)?,
-                "typedef" => return Err(self.wall("a typedef")),
+                "typedef" => self.typedef_def()?,
+                "namespace" => {
+                    self.pos += 1;
+                    let name = self.name()?;
+                    self.expect("{")?;
+                    self.ns.push(name);
+                    self.decls(true)?;
+                    self.ns.pop();
+                }
                 "template" => return Err(self.wall("a template")),
                 _ if self.is_type_start() => self.function(Kind::Func)?,
                 _ => return Err(self.wall(&format!("the top-level definition of '{w}'"))),
             }
         }
-        if self.entries.is_empty() {
-            return Err(self.wall("no kernel, vertex or fragment function"));
-        }
-        Ok(())
     }
 
     fn struct_def(&mut self) -> Result<()> {
         self.pos += 1;
         let name = self.name()?;
         self.expect("{")?;
+        let fields = self.struct_fields()?;
+        self.structs.push(Sdef {
+            name,
+            ns: self.ns.clone(),
+            fields,
+        });
+        Ok(())
+    }
+
+    /// A struct's field list, read to the closing brace.
+    fn struct_fields(&mut self) -> Result<Vec<(Mt, String, Vec<String>)>> {
         let mut fields = Vec::new();
         while !self.eat("}") {
             let mt = self.ty_need()?;
@@ -1632,7 +1722,44 @@ impl Cg {
             self.expect(";")?;
             fields.push((mt, fname, attrs));
         }
-        self.structs.push(Sdef { name, fields });
+        Ok(fields)
+    }
+
+    /// `typedef` names a type: a struct defined in place, an alias of a
+    /// struct named above, an alias of any carried type — the `::` that
+    /// names the global namespace is read. The name binds in the
+    /// namespace it stands in.
+    fn typedef_def(&mut self) -> Result<()> {
+        self.pos += 1;
+        if self.eat_word("struct") {
+            if self.at("{") {
+                self.pos += 1;
+                let fields = self.struct_fields()?;
+                let name = self.name()?;
+                self.expect(";")?;
+                self.structs.push(Sdef {
+                    name,
+                    ns: self.ns.clone(),
+                    fields,
+                });
+                return Ok(());
+            }
+            let target = self.name()?;
+            let alias = self.name()?;
+            self.expect(";")?;
+            let i = self.lookup_struct(&target).ok_or_else(|| {
+                self.wall(&format!(
+                    "a typedef of the struct '{target}', which stands nowhere visible"
+                ))
+            })?;
+            self.aliases.push((alias, self.ns.clone(), Mt::Struct(i)));
+            return Ok(());
+        }
+        self.eat("::");
+        let mt = self.ty_need()?;
+        let alias = self.name()?;
+        self.expect(";")?;
+        self.aliases.push((alias, self.ns.clone(), mt));
         Ok(())
     }
 
@@ -1832,7 +1959,7 @@ impl Cg {
             self.ir_ret.clone(),
             self.ps.iter().map(|p| p.ir.clone()).collect(),
         );
-        let mut f = Function::new(&name, fnty);
+        let mut f = Function::new(&self.qualified(&name), fnty);
         f.params = self.ps.iter().map(|p| p.name.clone()).collect();
         f.blocks = std::mem::take(&mut self.blocks);
         let fi = self.m.add_function(f);
@@ -5447,5 +5574,74 @@ mod tests {
         .to_string();
         assert!(error.contains("Switch.metal"), "{error}");
         assert!(error.contains("switch"), "{error}");
+    }
+
+    #[test]
+    fn the_type_wall_names_the_type() {
+        let error = compile(
+            "using namespace metal;
+             struct S { banana b; };
+             kernel void k(device S *s [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) { s[gid.x].b = 1.0; }",
+            "Ty.metal",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Ty.metal"), "{error}");
+        assert!(error.contains("\"banana\""), "{error}");
+    }
+
+    #[test]
+    fn the_simd_type_names_compile() {
+        // simd/simd.h's spellings, as a shader library's headers name them.
+        let b = build(
+            "simdty",
+            "#include <simd/simd.h>
+             using namespace metal;
+             struct Vertex {
+                 vector_float4 position;
+                 vector_uchar4 c;
+                 matrix_float3x3 m;
+                 packed_float2 uv;
+             };
+             kernel void k(device Vertex *v [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+                 v[gid.x].position = float4(1.0);
+             }",
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["k"]);
+    }
+
+    #[test]
+    fn a_typedef_names_its_type() {
+        let b = build(
+            "tydef",
+            "using namespace metal;
+             struct V { float4 p; };
+             typedef struct V V2;
+             typedef struct { float2 t; } T;
+             kernel void k(device V2 *v [[buffer(0)]], device T *t [[buffer(1)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+                 v[gid.x].p = float4(1.0);
+                 t[gid.x].t = float2(1.0);
+             }",
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["k"]);
+    }
+
+    #[test]
+    fn a_namespaced_kernel_is_named_for_its_path() {
+        let b = build(
+            "nsk",
+            "using namespace metal;
+             namespace ns {
+                 struct S { float4 a; };
+                 kernel void k(device S *s [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+                     s[gid.x].a = float4(1.0);
+                 }
+             }",
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["ns::k"]);
     }
 }
