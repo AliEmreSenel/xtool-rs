@@ -15,7 +15,10 @@ use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
 use super::lockdown::Lockdown;
-use super::{Stream, SVC_AFC, SVC_HOUSE_ARREST, SVC_IMAGE_MOUNTER, SVC_INSTALLATION, SVC_MISAGENT};
+use super::{
+    Stream, SVC_AFC, SVC_HOUSE_ARREST, SVC_IMAGE_MOUNTER, SVC_INSTALLATION, SVC_MISAGENT,
+    SVC_SYSLOG,
+};
 
 /// AFC's packet magic.
 const AFC_MAGIC: &[u8; 8] = b"CFA6LPAA";
@@ -330,7 +333,12 @@ impl InstallationProxy {
         loop {
             let reply = self.stream.recv_plist()?;
             let dict = plistx::expect_dict(reply)?;
-            if let Some(list) = dict.array("AppList") {
+            // iOS 27.0 streams the list in chunks under `CurrentList`
+            // (measured: CurrentIndex/CurrentAmount/CurrentList, Status
+            // BrowsingApplications, then Status Complete); older firmware
+            // answers with one `AppList`.
+            let list = dict.array("AppList").or_else(|| dict.array("CurrentList"));
+            if let Some(list) = list {
                 for item in list {
                     if let Some(d) = item.as_dictionary() {
                         apps.push(d.clone());
@@ -811,6 +819,27 @@ impl HouseArrest {
             stream: std::mem::replace(&mut self.stream, Stream::Closed),
             seq: 0,
         })
+    }
+}
+
+/// syslog_relay: the device's system log as a byte stream. Crash reports are
+/// announced here as text lines. The relay takes no request; it streams from
+/// the moment the service starts (measured on iOS 27.0).
+pub struct Syslog {
+    stream: Stream,
+}
+
+impl Syslog {
+    pub fn start(client: &mut Lockdown) -> Result<Syslog> {
+        Ok(Syslog {
+            stream: client.start_service(SVC_SYSLOG, false)?,
+        })
+    }
+}
+
+impl Read for Syslog {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
     }
 }
 

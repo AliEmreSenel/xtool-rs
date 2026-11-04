@@ -158,6 +158,19 @@ enum Command {
         #[command(flatten)]
         conn: Connection,
     },
+    /// List the apps installed on the device
+    Apps {
+        #[command(flatten)]
+        conn: Connection,
+    },
+    /// Stream the device's system log; crash reports land here (Ctrl-C stops)
+    Logs {
+        #[command(flatten)]
+        conn: Connection,
+        /// Print only lines containing this text
+        #[arg(long)]
+        grep: Option<String>,
+    },
     /// Developer disk images and developer mode
     Ddi {
         #[command(subcommand)]
@@ -528,6 +541,8 @@ async fn main() -> Result<()> {
             args,
             conn,
         } => launch(bundle_id, args, conn).await,
+        Command::Apps { conn } => apps(conn).await,
+        Command::Logs { conn, grep } => logs(conn, grep).await,
         Command::Ddi { cmd } => ddi(cmd).await,
         Command::Profile { cmd } => profile(cmd).await,
         Command::Unpair { udid } => unpair(udid).await,
@@ -1794,6 +1809,68 @@ async fn launch(bundle_id: String, args: Vec<String>, conn: Connection) -> Resul
         mobdev::services::DebugServer::launch_app(&mut client, &bundle_id, &args)?;
         println!("launched {bundle_id}");
         Ok(())
+    })
+    .await
+}
+
+/// Every app the device knows about: identifier and display name.
+async fn apps(conn: Connection) -> Result<()> {
+    on_device(move || {
+        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+        let mut inst = mobdev::services::InstallationProxy::start(&mut client)?;
+        let apps = inst.browse()?;
+        for app in &apps {
+            let id = app
+                .get("CFBundleIdentifier")
+                .and_then(|v| v.as_string())
+                .unwrap_or("-");
+            let name = app
+                .get("CFBundleName")
+                .and_then(|v| v.as_string())
+                .unwrap_or("-");
+            println!("{id}  {name}");
+        }
+        println!("{} apps", apps.len());
+        let _ = client.goodbye();
+        Ok(())
+    })
+    .await
+}
+
+/// Stream the device's system log. Crash reports arrive here as plain lines
+/// (measured on iOS 27.0: `… ReportCrash …` lines), which is how a crash shows
+/// up while the app runs. Ctrl-C stops.
+async fn logs(conn: Connection, grep: Option<String>) -> Result<()> {
+    on_device(move || {
+        use std::io::{Read, Write};
+        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+        let mut syslog = mobdev::services::Syslog::start(&mut client)?;
+        eprintln!(
+            "streaming the log of {} (Ctrl-C stops)",
+            client.device_name()
+        );
+        let mut buffer = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            let read = syslog.read(&mut buffer)?;
+            if read == 0 {
+                println!("the device closed the log stream");
+                return Ok(());
+            }
+            for &byte in &buffer[..read] {
+                // Lines end with \n; the stream separates them with NULs too.
+                if byte == b'\n' {
+                    let line = String::from_utf8_lossy(&pending);
+                    if grep.as_deref().is_none_or(|needle| line.contains(needle)) {
+                        println!("{}", line.trim_end_matches('\r'));
+                        std::io::stdout().flush()?;
+                    }
+                    pending.clear();
+                } else if byte != 0 {
+                    pending.push(byte);
+                }
+            }
+        }
     })
     .await
 }
