@@ -81,7 +81,9 @@
 //! `matrix_float3x3`, `packed_float2` — name the type under the prefix (a
 //! packed vector's alignment is not carried). A `namespace` binds its
 //! declarations; a kernel inside one is named for its `::` path, Apple's
-//! Itanium mangling standing at the wall, disclosed. `simdgroup_id`,
+//! Itanium mangling standing at the wall, disclosed. Text expansion in
+//! code is carried; function-like macros stand at the wall.
+//! `simdgroup_id`,
 //! sampler construction, texture writes, atomics, switches, do-while,
 //! templates, address-of, double arithmetic, matrix constructors and
 //! arithmetic, `vector<...>`, threadgroup memory and double builtins stand
@@ -99,8 +101,8 @@
 //! `#elif`/`#else`/`#endif` select the text, `#define`/`#undef` name the
 //! macros they read, and `#error` fails with its message. The target
 //! triple's arch, OS and environment seed the predefined macros and
-//! answer the `__is_target_*` and `__has_*` builtins. Macro text is not
-//! expanded in code, and a function-like macro stands at the wall.
+//! answer the `__is_target_*` and `__has_*` builtins. Text expansion in
+//! code is carried; function-like macros stand at the wall.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -136,8 +138,8 @@ pub fn compile(text: &str, file: &str) -> Result<Module> {
 /// message, all before the lexer sees the source. `target` is the
 /// driver's triple (`-target`; device arm64 iOS when absent): its arch,
 /// OS and environment answer the `__is_target_*` builtins and seed the
-/// predefined macros. Macro text is not expanded in code — macros name
-/// conditions, not code — and function-like macros stand at the wall.
+/// predefined macros. Text expansion in code is carried;
+/// function-like macros stand at the wall.
 pub fn compile_with(
     text: &str,
     file: &str,
@@ -303,14 +305,63 @@ fn strip_comments(text: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Expand object-like macro text in code lines: on non-directive lines,
+/// every identifier naming a recorded object-like macro is replaced by
+/// its value (word-boundary match). Macro values expand recursively
+/// with a depth cap of 16 (matching #if eval); a macro does not expand
+/// inside its own value.
+fn expand_code_macros(
+    text: &str,
+    macros: &[(String, String)],
+    disabled: &[&str],
+    depth: usize,
+    name: &str,
+) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if (c as char).is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && ((b[i] as char).is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            if !disabled.contains(&word) {
+                if let Some((_, value)) = macros.iter().find(|(n, _)| n == word) {
+                    if depth >= 16 {
+                        return Err(Error::msg(format!(
+                            "{name}: a macro nesting past 16 expansions is not carried by the Metal compiler"
+                        )));
+                    }
+                    let mut next_disabled = Vec::with_capacity(disabled.len() + 1);
+                    next_disabled.extend_from_slice(disabled);
+                    next_disabled.push(word);
+                    let expanded =
+                        expand_code_macros(value, macros, &next_disabled, depth + 1, name)?;
+                    out.push_str(&expanded);
+                    continue;
+                }
+            }
+            out.push_str(word);
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
 /// One preprocessor pass, run before the lexer: includes expand
 /// textually (a carried module reads as its name and its text stays
 /// unread; a quoted header is read from the includer's directory then
 /// each search path, an angle header from the search paths), the
 /// conditionals select the text, `#define`/`#undef` keep the macros the
 /// conditionals read, `#error` fails naming its message, and an unknown
-/// directive stands at the wall. Text outside the directives passes
-/// unchanged: a macro's expansion in code is not carried.
+/// directive stands at the wall. Text expansion in code is carried;
+/// function-like macros stand at the wall.
 fn preprocess(
     text: &str,
     file: &Path,
@@ -334,7 +385,8 @@ fn preprocess(
         let t = raw.trim_start();
         let Some(rest) = t.strip_prefix('#') else {
             if conds.iter().all(|(active, _)| *active) {
-                out.push_str(raw);
+                let expanded = expand_code_macros(raw, macros, &[], 0, &name.to_string())?;
+                out.push_str(&expanded);
                 out.push('\n');
             }
             continue;
@@ -1693,6 +1745,10 @@ impl Cg {
                     self.ns.pop();
                 }
                 "template" => return Err(self.wall("a template")),
+                "inline" => {
+                    self.pos += 1;
+                    self.function(Kind::Func)?;
+                }
                 _ if self.is_type_start() => self.function(Kind::Func)?,
                 _ => return Err(self.wall(&format!("the top-level definition of '{w}'"))),
             }
@@ -5643,5 +5699,68 @@ mod tests {
              }",
         );
         assert_eq!(air::module_names(&b).unwrap(), ["ns::k"]);
+    }
+
+    #[test]
+    fn an_object_macro_expands_and_inline_qualifies_a_user_function() {
+        let b = build(
+            "mfunc",
+            "#define METAL_FUNC inline\n\
+             METAL_FUNC float2 twice(float2 v) { return v * 2.0; }\n\
+             kernel void k(device float2 *o [[buffer(0)]], constant float2 *i [[buffer(1)]]) {\n\
+                 *o = twice(*i);\n\
+             }",
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["k"]);
+    }
+
+    #[test]
+    fn an_object_macro_expanding_to_a_value_used_in_if_keeps_working() {
+        let b = build(
+            "objmacro_if",
+            "#define VALUE 42\n\
+             #define VAL_EXPR (VALUE * 2)\n\
+             #if VAL_EXPR == 84\n\
+             kernel void k(device int *o [[buffer(0)]]) { *o = VALUE; }\n\
+             #else\n\
+             kernel void wrong(device int *o [[buffer(0)]]) { *o = 0; }\n\
+             #endif\n",
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["k"]);
+    }
+
+    #[test]
+    fn a_macro_does_not_expand_inside_its_own_value() {
+        let b = build(
+            "self_macro",
+            "typedef float FOO;\n\
+             #define FOO FOO\n\
+             kernel void k(device FOO *o [[buffer(0)]]) { *o = 1.0; }",
+        );
+        assert_eq!(air::module_names(&b).unwrap(), ["k"]);
+    }
+
+    #[test]
+    fn a_macro_nesting_past_16_expansions_fails() {
+        let text = "#define M0 M1\n\
+             #define M1 M2\n\
+             #define M2 M3\n\
+             #define M3 M4\n\
+             #define M4 M5\n\
+             #define M5 M6\n\
+             #define M6 M7\n\
+             #define M7 M8\n\
+             #define M8 M9\n\
+             #define M9 M10\n\
+             #define M10 M11\n\
+             #define M11 M12\n\
+             #define M12 M13\n\
+             #define M13 M14\n\
+             #define M14 M15\n\
+             #define M15 M16\n\
+             #define M16 M17\n\
+             kernel void k(device int *o [[buffer(0)]]) { *o = M0; }";
+        let err = compile(text, "deep.metal").unwrap_err().to_string();
+        assert!(err.contains("a macro nesting past 16 expansions"), "{err}");
     }
 }
