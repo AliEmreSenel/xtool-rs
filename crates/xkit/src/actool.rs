@@ -1446,13 +1446,20 @@ mod tests {
         // (Picker-t). The store's products path names the bundle
         // target; the code dir is named for its prefix.
         let dir = temp("codeside");
+        // The layout, measured: every directory of a package's
+        // build stands under out/ - the bundle target's store in
+        // out/Products, both targets' intermediates under
+        // out/Intermediates.noindex.
         let intermediates = dir
+            .join("out")
             .join("Intermediates.noindex")
             .join("TLPhotoPicker.build");
         let code = intermediates
             .join("Release-iphoneos-arm64")
             .join("TLPhotoPicker-t.build");
-        std::fs::create_dir_all(code.join("DerivedSources")).expect("the code target's dir");
+        // The code target's dir stands empty of DerivedSources: the store
+        // job runs before its compile job creates the tree, and the copy
+        // must land for the compile to read it.
         let bundle = intermediates
             .join("Release-iphoneos-arm64")
             .join("TLPhotoPicker_TLPhotoPicker-b.build");
@@ -1472,6 +1479,10 @@ mod tests {
             .join("Products")
             .join("Release-iphoneos-arm64");
         std::fs::create_dir_all(&products).expect("products");
+        // Swift Build's job pre-creates the thinned bundle directory and
+        // hands it to --compile; the store lands inside it.
+        std::fs::create_dir_all(products.join("TLPhotoPicker_TLPhotoPicker.bundle"))
+            .expect("the thinned bundle dir");
         run(&[
             "--compile".to_owned(),
             products
