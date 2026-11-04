@@ -299,3 +299,94 @@ pub fn api_status(error: &Error) -> Option<u16> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    const SERVICE_URL: &str = "https://gsa.apple.com/grandslam/GsService2";
+
+    /// The Grand Slam service, POSTed to as the repro does, status only.
+    async fn service_status(http: &reqwest::Client, client_info: &str, user_agent: &str) -> u16 {
+        let mut request = http
+            .post(SERVICE_URL)
+            .header("X-Mme-Device-Id", "C0F2AF31-5685-42A6-BECD-20A0CF7F6D7D")
+            .header("X-MMe-Client-Info", client_info)
+            .body("t");
+        if !user_agent.is_empty() {
+            request = request.header(reqwest::header::USER_AGENT, user_agent);
+        }
+        request
+            .send()
+            .await
+            .expect("gsa.apple.com is not reachable")
+            .status()
+            .as_u16()
+    }
+
+    /// The rule Apple's edge runs on the Grand Slam service, measured live
+    /// with this crate's own client. Client-info naming `com.apple.dt.Xcode`
+    /// is refused with a 190-byte HTML 503 before anything is evaluated —
+    /// the 503 that breaks every login reporting that identity (measured reports,
+    /// #404; measured reports; measured reports) — while the akd identities reach
+    /// the service and get the ordinary 401.
+    ///
+    /// Requests are paced: several unauthenticated POSTs a few seconds apart
+    /// earn the whole IP a blanket 503 for a while — the throttle
+    /// anisette servers tells clients to ride out with 5–15 s
+    /// retries — which measures nothing. Needs network, takes two minutes.
+    ///
+    /// ```text
+    /// cargo test --lib -- --ignored gsa_edge --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "hits gsa.apple.com, ~2 minutes of pacing"]
+    async fn gsa_edge_screens_the_client_info_header() {
+        const XCODE_CLIENT_INFO: &str =
+            "<Mac14,2> <macOS;15.7.5;24G624> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
+        const MODERN_MAC_CLIENT_INFO: &str =
+            "<Mac17,3> <macOS;27.0;26A5416b> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
+        let http = crate::tls::apple()
+            .unwrap()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        for (label, client_info, user_agent) in [
+            ("Xcode client-info", XCODE_CLIENT_INFO, AKD_USER_AGENT),
+            (
+                "Android akd client-info (the built-in provider)",
+                crate::gs::anisette::DEFAULT_CLIENT_INFO,
+                crate::gs::anisette::DEFAULT_USER_AGENT,
+            ),
+            (
+                "modern Mac akd client-info",
+                MODERN_MAC_CLIENT_INFO,
+                AKD_USER_AGENT,
+            ),
+        ] {
+            println!(
+                "{label}: {}",
+                service_status(&http, client_info, user_agent).await
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        }
+        let xcode = service_status(&http, XCODE_CLIENT_INFO, "").await;
+        println!("Xcode client-info, no user agent: {xcode}");
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let akd = service_status(
+            &http,
+            crate::gs::anisette::DEFAULT_CLIENT_INFO,
+            crate::gs::anisette::DEFAULT_USER_AGENT,
+        )
+        .await;
+        println!("akd client-info, akd user agent: {akd}");
+        assert_eq!(
+            xcode, 503,
+            "client-info naming Xcode must be refused at the edge"
+        );
+        assert_eq!(
+            akd, 401,
+            "the identity the provider reports must reach the service"
+        );
+    }
+}

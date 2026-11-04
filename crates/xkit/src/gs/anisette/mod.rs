@@ -31,13 +31,22 @@ pub const XCODE_VERSION: &str = "26.5 (17F42)";
 /// `X-Apple-App-Info` for the developer-services login token.
 pub const XCODE_APP_INFO: &str = "com.apple.gs.xcode.auth";
 
-/// The Mac the built-in provider provisions as. AuthKit's own identity is
-/// what a provisioned machine reports — the reference's provider serves this
-/// pair from its client-info endpoint, and `$XTOOL_CLIENT_INFO`/
-/// `$XTOOL_USER_AGENT` override it.
-pub const DEFAULT_CLIENT_INFO: &str = "<MacBookPro13,2> <macOS;13.1;22C65> \
-                                       <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
-pub const DEFAULT_USER_AGENT: &str = "akd/1.0 CFNetwork/1410.1 Darwin/23.6.0";
+/// The device the built-in provider provisions as. The attestation libraries
+/// are Apple's *Android* ADI, so Grand Slam must be told an Android client:
+/// a Mac client-info carrying an Android machine id is refused (-80045), and
+/// naming `com.apple.dt.Xcode` is refused at Apple's edge outright — every
+/// `GsService2` request comes back a 190-byte HTML 503, whatever else it
+/// carries.
+/// `$XTOOL_CLIENT_INFO`/`$XTOOL_USER_AGENT` override.
+pub const DEFAULT_CLIENT_INFO: &str = "<Pixel 7> <Android;14;UQ1A.240205.002> \
+                                       <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+/// The akd daemon the client-info reports: Apple's own auth agent, the agent
+/// the GSA edge accepts for these requests.
+pub const DEFAULT_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
+
+/// The user agent of files written before the edge started screening it;
+/// reloaded files adopt the current one.
+const STALE_USER_AGENT: &str = "akd/1.0 CFNetwork/1410.1 Darwin/23.6.0";
 
 /// The virtual machine identity Grand Slam sees: one UUID, stored once in
 /// `$XTOOL_HOME/device.json` so re-logins keep working as the same "Mac".
@@ -93,7 +102,20 @@ impl DeviceInfo {
         if derived {
             info.local_user_id = local_user_id(&info.device_id);
         }
-        if fresh || derived {
+        // Files written under the identity the edge now refuses keep their
+        // machine id — provisioning binds to it — and adopt the working
+        // client identity.
+        let rebased =
+            info.client_info.contains("com.apple.dt.Xcode") || info.user_agent == STALE_USER_AGENT;
+        if rebased {
+            if info.client_info.contains("com.apple.dt.Xcode") {
+                info.client_info = DEFAULT_CLIENT_INFO.to_owned();
+            }
+            if info.user_agent == STALE_USER_AGENT {
+                info.user_agent = DEFAULT_USER_AGENT.to_owned();
+            }
+        }
+        if fresh || derived || rebased {
             paths::write_atomic(&path, &serde_json::to_vec_pretty(&info)?)?;
         }
         Ok(info)
@@ -194,10 +216,23 @@ impl AnisetteData {
         };
 
         let mut device = DeviceInfo::load()?;
-        if let Some(v) = field("X-MMe-Client-Info") {
+        // A server that keeps its identity to itself publishes it at the v3
+        // client-info endpoint, and that is the identity its data is minted
+        // for — ask it.
+        let mut identity = (field("X-MMe-Client-Info"), field("User-Agent"));
+        if identity.0.is_none() && identity.1.is_none() {
+            let info_url = format!("{}/v3/client_info", base.trim_end_matches('/'));
+            if let Ok(json) = http.get(&info_url).send().await {
+                if let Ok(json) = json.json::<Json>().await {
+                    let get = |key: &str| json.get(key).and_then(Json::as_str).map(str::to_owned);
+                    identity = (get("clientInfo"), get("userAgent"));
+                }
+            }
+        }
+        if let Some(v) = identity.0 {
             device.client_info = v;
         }
-        if let Some(v) = field("User-Agent") {
+        if let Some(v) = identity.1 {
             device.user_agent = v;
         }
         if let Some(v) = field("X-Mme-Device-Id") {
