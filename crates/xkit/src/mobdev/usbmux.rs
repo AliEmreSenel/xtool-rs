@@ -90,7 +90,14 @@ impl Mux {
         self.stream.read_exact(&mut body)?;
         let value = plistx::decode(&body)?;
         let dict = plistx::expect_dict(value)?;
-        if dict.int("Number").is_none() && dict.str("MessageType").is_none() {
+        // usbmuxd replies come in three shapes: `Result`/`Number` (Connect,
+        // Pair), event notifications with `MessageType`, and the `ListDevices`
+        // answer, which modern usbmuxd sends as a bare `DeviceList` with no
+        // `Number` key at all (measured on usbmuxd 1.1.1x, 2026).
+        if dict.int("Number").is_none()
+            && dict.str("MessageType").is_none()
+            && dict.array("DeviceList").is_none()
+        {
             return Err(Error::msg(format!(
                 "unexpected usbmuxd reply: {}",
                 plistx::summarize(&Value::Dictionary(dict))
