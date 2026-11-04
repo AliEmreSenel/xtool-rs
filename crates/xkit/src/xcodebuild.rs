@@ -479,7 +479,8 @@ impl Tools {
     /// swiftc and clang from the Swift toolchain.
     pub fn find() -> Result<Tools> {
         let swift = toolchain::swift_binary()?;
-        let bin = swift.parent().unwrap_or(Path::new("")).to_path_buf();
+        let resolved = std::fs::canonicalize(&swift).unwrap_or_else(|_| swift.clone());
+        let bin = resolved.parent().unwrap_or(Path::new("")).to_path_buf();
         Ok(Tools {
             swiftc: toolchain::driver(&swift, "swiftc")?,
             clang: toolchain::driver(&swift, "clang")?,
@@ -3397,7 +3398,6 @@ impl<'a> Context<'a> {
             ldflags.push_str(&format!(" -L{}", dir.display()));
         }
         ldflags.push_str(&format!(" -L{}", self.products.display()));
-        let clang_plus = self.tools.clang.with_extension("pp");
         for (key, value) in [
             ("PATH".to_owned(), path),
             ("ACTION".to_owned(), "build".to_owned()),
@@ -3465,9 +3465,12 @@ impl<'a> Context<'a> {
             ),
             (
                 "CC".to_owned(),
-                self.tools.clang.to_string_lossy().into_owned(),
+                self.bin.join("clang").to_string_lossy().into_owned(),
             ),
-            ("CXX".to_owned(), clang_plus.to_string_lossy().into_owned()),
+            (
+                "CXX".to_owned(),
+                self.bin.join("clang++").to_string_lossy().into_owned(),
+            ),
             ("CFLAGS".to_owned(), cflags.clone()),
             ("CPPFLAGS".to_owned(), cflags),
             ("LDFLAGS".to_owned(), ldflags),
@@ -3487,36 +3490,11 @@ impl<'a> Context<'a> {
     /// target and SDK a meson cross file spells as plain `clang`.
     fn write_shims(&self) -> Result<()> {
         std::fs::create_dir_all(&self.bin)?;
-        let sdk = quote(&self.sdk.sdk);
-        let bin = quote(&self.tools.toolchain_bin);
-        let version = format!("'{}'", self.sdk_version);
-        let xcrun = format!(
-            r#"#!/bin/sh
-# xtool's xcrun. A project's scripts ask xcrun for a tool, the SDK path or the
-# SDK version; the answers are this build's toolchain and SDK.
-SDK={sdk}
-BIN={bin}
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --show-sdk-path|--show-sdk-platform-path) echo "$SDK"; exit 0;;
-    --show-sdk-version) echo {version}; exit 0;;
-    -f|--find) echo "$BIN/$2"; exit 0;;
-    --sdk) shift 2;;
-    --sdk=*) shift;;
-    --toolchain|--developer-dir) shift 2;;
-    --) shift; break;;
-    -*) shift;;
-    *) break;;
-  esac
-done
-[ $# -gt 0 ] || {{ echo "xtool xcrun: no tool named" >&2; exit 1; }}
-tool=$1
-shift
-exec "$BIN/$tool" "$@"
-"#,
-            sdk = sdk,
-            bin = bin,
-            version = version,
+        let xcrun = xcrun_shim(
+            &self.sdk.sdk,
+            &self.sdk_version,
+            &self.tools.toolchain_bin,
+            &self.bin,
         );
         write_script(&self.bin.join("xcrun"), &xcrun)?;
         // genstrings scans code for NSLocalizedString keys and writes them
@@ -5023,15 +5001,54 @@ fn script_phase_env(
     env
 }
 
-/// `bin/clang`: a plain `clang` invocation gets this build's triple, SDK and
-/// linker.
-///
-/// Meson asks the compiler which linker it links with, and the host's GNU ld
-/// cannot answer for a Mach-O target, so the shim names the toolset's - the
-/// way a link job does when it drives clang itself. The linker belongs on link
-/// jobs only: Meson compiles with `-Werror=unused-command-line-argument`, so a
-/// `-fuse-ld` that reaches a `-c` invocation is a hard error and every compile
-/// probe fails.
+/// Resolve this build's target-aware tools before falling back to the host
+/// toolchain. --find and direct execution must resolve to the same program.
+fn xcrun_shim(sdk: &Path, version: &str, toolchain: &Path, shims: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+SDK={sdk}
+BIN={bin}
+SHIMS={shims}
+find_tool() {{
+  if [ "$1" != xcrun ] && [ -x "$SHIMS/$1" ]; then
+    printf '%s\n' "$SHIMS/$1"
+  elif [ -x "$BIN/$1" ]; then
+    printf '%s\n' "$BIN/$1"
+  else
+    printf 'xcrun: tool not found: %s\n' "$1" >&2
+    return 1
+  fi
+}}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --show-sdk-path|--show-sdk-platform-path) printf '%s\n' "$SDK"; exit 0;;
+    --show-sdk-version) printf '%s\n' {version}; exit 0;;
+    -f|--find)
+      [ $# -gt 1 ] || {{ echo 'xcrun: --find needs a tool name' >&2; exit 1; }}
+      find_tool "$2"; exit $?;;
+    --sdk|--toolchain|--developer-dir)
+      [ $# -gt 1 ] || {{ echo 'xcrun: missing option value' >&2; exit 1; }}
+      shift 2;;
+    --sdk=*) shift;;
+    --) shift; break;;
+    -*) shift;;
+    *) break;;
+  esac
+done
+[ $# -gt 0 ] || {{ echo 'xcrun: no tool named' >&2; exit 1; }}
+tool=$(find_tool "$1") || exit $?
+shift
+exec "$tool" "$@"
+"#,
+        sdk = quote(sdk),
+        version = quote(Path::new(version)),
+        bin = quote(toolchain),
+        shims = quote(shims)
+    )
+}
+
+/// The host linker cannot link Mach-O, so name the SDK linker on link jobs.
+/// Compile-only probes must not receive -fuse-ld under -Werror.
 fn clang_shim(compiler: &Path, triple: &str, sdk: &Path, linker: Option<&Path>) -> String {
     let base = format!(
         "{} -target {triple} -isysroot {}",
@@ -6119,6 +6136,65 @@ mod tests {
 
         let plain = clang_shim(Path::new("/tc/bin/clang"), "t", Path::new("/sdk"), None);
         assert!(!plain.contains("-fuse-ld"), "{plain}");
+    }
+
+    #[test]
+    fn xcrun_find_and_execution_use_target_wrappers_including_archivers() {
+        let root = tempfile::tempdir().unwrap();
+        let shims = root.path().join("build tools");
+        let host = root.path().join("host tools");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        write_script(&host.join("clang"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        write_script(&host.join("ar"), "#!/bin/sh\necho wrong-host-archiver\n").unwrap();
+        write_script(
+            &shims.join("clang"),
+            &clang_shim(
+                &host.join("clang"),
+                "arm64-apple-ios17.0",
+                Path::new("/iPhone SDK"),
+                Some(Path::new("/ios/ld")),
+            ),
+        )
+        .unwrap();
+        write_script(&shims.join("ar"), "#!/bin/sh\necho target-archiver\n").unwrap();
+        write_script(
+            &shims.join("xcrun"),
+            &xcrun_shim(Path::new("/iPhone SDK"), "27.1", &host, &shims),
+        )
+        .unwrap();
+        let find = Command::new(shims.join("xcrun"))
+            .args(["--sdk", "iphoneos", "--find", "clang"])
+            .output()
+            .unwrap();
+        assert!(find.status.success());
+        let compiler = String::from_utf8(find.stdout).unwrap();
+        assert_eq!(compiler.trim(), shims.join("clang").to_str().unwrap());
+        let direct = Command::new(shims.join("xcrun"))
+            .args(["--sdk", "iphoneos", "clang", "-c", "dep.c"])
+            .output()
+            .unwrap();
+        let found = Command::new(compiler.trim())
+            .args(["-c", "dep.c"])
+            .output()
+            .unwrap();
+        assert!(direct.status.success() && found.status.success());
+        assert_eq!(direct.stdout, found.stdout);
+        assert_eq!(
+            String::from_utf8(direct.stdout).unwrap(),
+            "-target\narm64-apple-ios17.0\n-isysroot\n/iPhone SDK\n-c\ndep.c\n"
+        );
+        let archive = Command::new(shims.join("xcrun"))
+            .args(["--sdk", "iphoneos", "ar"])
+            .output()
+            .unwrap();
+        assert!(archive.status.success());
+        assert_eq!(archive.stdout, b"target-archiver\n");
+        assert!(!Command::new(shims.join("xcrun"))
+            .args(["--find", "missing"])
+            .status()
+            .unwrap()
+            .success());
     }
 
     #[test]
