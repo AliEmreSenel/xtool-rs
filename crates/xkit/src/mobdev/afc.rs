@@ -228,7 +228,7 @@ impl Afc<'_> {
         let handle = self.open(path, MODE_WRONLY)?;
         // TCP segments these independently of AFC's message boundaries. Avoid
         // one remote filesystem round trip per KiB on real application IPAs.
-        const CHUNK: usize = 64 * 1024;
+        const CHUNK: usize = 16 * 1024;
         for (index, chunk) in data.chunks(CHUNK).enumerate() {
             // A refusal is not the end of the conversation: hand the handle
             // back before the error leaves.

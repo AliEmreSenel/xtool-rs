@@ -21,6 +21,9 @@
 //! block per function, the value-symbol-table offset and the value symbol
 //! table as the module's last child — and the string table that ends the
 //! file.
+//! Metal modules select typed pointer records and the older function-record
+//! layout accepted by Apple's upgrader, omitting LLVM 23's GUID list. A host
+//! LLVM accepting a bitstream alone does not establish device compatibility.
 //!
 //! The value numbering is LLVM's: global values in module order, then the
 //! constants they use, then the constants metadata uses. A function starts
@@ -96,6 +99,8 @@ const T_STRUCT_NAME: u32 = 19;
 const T_STRUCT_NAMED: u32 = 20;
 const T_FUNCTION: u32 = 21;
 const T_OPAQUE_POINTER: u32 = 25;
+const T_POINTER: u32 = 8;
+const T_OPAQUE: u32 = 6;
 
 const C_SETTYPE: u32 = 1;
 const C_NULL: u32 = 2;
@@ -457,6 +462,8 @@ pub enum Ty {
     Double,
     Int(u32),
     Ptr(u8),
+    TypedPtr(u8, Box<Ty>),
+    Opaque(String),
     Array(u64, Box<Ty>),
     Vector(u32, Box<Ty>),
     Func {
@@ -488,6 +495,9 @@ impl Ty {
     }
     pub fn ptr(as_: u8) -> Ty {
         Ty::Ptr(as_)
+    }
+    pub fn typed_ptr(as_: u8, pointee: Ty) -> Ty {
+        Ty::TypedPtr(as_, Box::new(pointee))
     }
     pub fn vec(n: u32, e: Ty) -> Ty {
         Ty::Vector(n, Box::new(e))
@@ -798,6 +808,9 @@ impl Function {
 /// An AIR module.
 #[derive(Clone, Debug, Default)]
 pub struct Module {
+    /// Apple's AIR upgrader expects typed pointer records and the older
+    /// function record layout, even when a host LLVM accepts opaque pointers.
+    pub typed_pointers: bool,
     pub triple: String,
     pub datalayout: String,
     pub source_filename: String,
@@ -1060,7 +1073,7 @@ impl<'a> Emitter<'a> {
             return *i;
         }
         match t {
-            Ty::Array(_, e) | Ty::Vector(_, e) => {
+            Ty::Array(_, e) | Ty::Vector(_, e) | Ty::TypedPtr(_, e) => {
                 self.tid(e);
             }
             Ty::Func { ret, params, .. } => {
@@ -1109,10 +1122,10 @@ impl<'a> Emitter<'a> {
             Ref::Const(ci) => self.enum_const(ci),
             Ref::Global(i) => {
                 let as_ = self.m.globals[i].addrspace;
-                self.tid(&Ty::Ptr(as_));
+                self.tid(&self.pointer(as_, self.m.globals[i].value_ty.clone()));
             }
-            Ref::Func(_) => {
-                self.tid(&Ty::Ptr(0));
+            Ref::Func(i) => {
+                self.tid(&self.pointer(0, self.m.functions[i].fnty.clone()));
             }
             _ => {}
         }
@@ -1164,8 +1177,11 @@ impl<'a> Emitter<'a> {
 
     fn ref_ty(&self, r: Ref) -> Ty {
         match r {
-            Ref::Global(i) => Ty::Ptr(self.m.globals[i].addrspace),
-            Ref::Func(_) => Ty::Ptr(0),
+            Ref::Global(i) => self.pointer(
+                self.m.globals[i].addrspace,
+                self.m.globals[i].value_ty.clone(),
+            ),
+            Ref::Func(i) => self.pointer(0, self.m.functions[i].fnty.clone()),
             Ref::Const(ci) => self.m.consts[ci].ty(),
             Ref::Arg(_) => panic!("metadata cannot reference an argument"),
             Ref::BB(_) => Ty::Label,
@@ -1197,7 +1213,7 @@ impl<'a> Emitter<'a> {
 
     fn number_module(&mut self) {
         for g in &self.m.globals {
-            self.tid(&Ty::Ptr(g.addrspace));
+            self.tid(&self.pointer(g.addrspace, g.value_ty.clone()));
             self.tid(&g.value_ty);
             self.gids.push(self.next);
             self.next += 1;
@@ -1438,8 +1454,11 @@ impl<'a> Emitter<'a> {
 
     fn vty(&self, fc: &FC, r: Ref) -> Ty {
         match r {
-            Ref::Global(i) => Ty::Ptr(self.m.globals[i].addrspace),
-            Ref::Func(_) => Ty::Ptr(0),
+            Ref::Global(i) => self.pointer(
+                self.m.globals[i].addrspace,
+                self.m.globals[i].value_ty.clone(),
+            ),
+            Ref::Func(i) => self.pointer(0, self.m.functions[i].fnty.clone()),
             Ref::Const(ci) => self.m.consts[ci].ty(),
             Ref::Arg(i) => match &self.m.functions[fc.fi].fnty {
                 Ty::Func { params, .. } => params[i].clone(),
@@ -1477,7 +1496,31 @@ impl<'a> Emitter<'a> {
                 _ => Ty::Int(1),
             },
             Op::Cast { to, .. } => to.clone(),
-            Op::Alloca { .. } | Op::Gep { .. } => Ty::Ptr(0),
+            Op::Alloca { ty, .. } => self.pointer(0, ty.clone()),
+            Op::Gep { ty, ptr, idx, .. } => {
+                let space = match self.vty(fc, *ptr) {
+                    Ty::Ptr(s) | Ty::TypedPtr(s, _) => s,
+                    _ => 0,
+                };
+                let mut element = ty.clone();
+                for index in idx.iter().skip(1) {
+                    element = match element {
+                        Ty::Array(_, t) | Ty::Vector(_, t) => *t,
+                        Ty::Struct { fields, .. } => {
+                            let i = match index {
+                                Ref::Const(c) => match self.m.consts[*c] {
+                                    Const::Int(_, n) => n as usize,
+                                    _ => panic!("noninteger GEP"),
+                                },
+                                _ => panic!("nonconstant struct GEP"),
+                            };
+                            fields[i].clone()
+                        }
+                        _ => element,
+                    };
+                }
+                self.pointer(space, element)
+            }
             Op::Load { ty, .. } | Op::Phi { ty, .. } => ty.clone(),
             Op::Store { .. } | Op::Br(_) | Op::CondBr { .. } | Op::Unreachable => Ty::Void,
             Op::ExtractVal { agg, idx } => {
@@ -1513,6 +1556,14 @@ impl<'a> Emitter<'a> {
 
     // ===== emission =====
 
+    fn pointer(&self, space: u8, pointee: Ty) -> Ty {
+        if self.m.typed_pointers {
+            Ty::typed_ptr(space, pointee)
+        } else {
+            Ty::Ptr(space)
+        }
+    }
+
     fn emit_type(&self, w: &mut Bits, t: &Ty) {
         match t {
             Ty::Void => w.record(T_VOID, &[]),
@@ -1523,6 +1574,11 @@ impl<'a> Emitter<'a> {
             Ty::Metadata => w.record(T_METADATA, &[]),
             Ty::Int(n) => w.record(T_INTEGER, &[*n as u64]),
             Ty::Ptr(as_) => w.record(T_OPAQUE_POINTER, &[*as_ as u64]),
+            Ty::TypedPtr(space, t) => w.record(T_POINTER, &[self.tid_of(t) as u64, *space as u64]),
+            Ty::Opaque(name) => {
+                w.record(T_STRUCT_NAME, &chars(name));
+                w.record(T_OPAQUE, &[0]);
+            }
             Ty::Array(n, t) => w.record(T_ARRAY, &[*n, self.tid_of(t) as u64]),
             Ty::Vector(n, t) => w.record(T_VECTOR, &[*n as u64, self.tid_of(t) as u64]),
             Ty::Func {
@@ -2005,7 +2061,9 @@ fn write_at(m: &Module, vstoffset: u32) -> (Vec<u8>, u32) {
         w.record(M_SECTIONNAME, &chars(s));
     }
     w.record(M_SOURCE_FILENAME, &chars(&m.source_filename));
-    w.record(M_GUIDLIST, &vec![0u64; e.next_guid as usize * 2]);
+    if !m.typed_pointers {
+        w.record(M_GUIDLIST, &vec![0u64; e.next_guid as usize * 2]);
+    }
 
     for (i, g) in m.globals.iter().enumerate() {
         let mut v = vec![
@@ -2051,7 +2109,7 @@ fn write_at(m: &Module, vstoffset: u32) -> (Vec<u8>, u32) {
             0,                  // partition size
             0,                  // preferred alignment
         ];
-        w.record(M_FUNCTION, &v);
+        w.record(M_FUNCTION, if m.typed_pointers { &v[..21] } else { &v });
     }
 
     // The value symbol table's offset record, where LLVM's writer puts
@@ -2500,6 +2558,15 @@ fn walk(b: &[u8]) -> Result<Vec<Node>> {
 /// no measured module on this host carries it, since the walker reads
 /// the unabbreviated string-table blob LLVM's writer emits.
 pub fn module_names(bytes: &[u8]) -> Result<Vec<String>> {
+    Ok(module_entries(bytes)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Entry names and Metal archive stage types: vertex 0, fragment 1,
+/// kernel 2, visible function 4. Preserve the AIR entry metadata at link time.
+pub fn module_entries(bytes: &[u8]) -> Result<Vec<(String, u8)>> {
     let top = walk(bytes)?;
     let module = top
         .iter()
@@ -2540,14 +2607,18 @@ pub fn module_names(bytes: &[u8]) -> Result<Vec<String>> {
         return Err(bad("the value symbol table's count"));
     }
     // The entry points: the value ids the entry metadata names.
-    let mut entry_vals: Vec<u64> = Vec::new();
+    let mut entry_vals: Vec<(u64, u8)> = Vec::new();
     if let Some(md) = module.kids.iter().find(|k| k.id == ID_METADATA) {
         entry_vals = entry_values(&md.recs, globals as u64);
     }
     let mut names = Vec::new();
     for (name, _, vid) in defined {
-        if (entry_vals.is_empty() || entry_vals.contains(vid)) && !name.is_empty() {
-            names.push(name.clone());
+        if !name.is_empty() {
+            if entry_vals.is_empty() {
+                names.push((name.clone(), 4));
+            } else if let Some((_, kind)) = entry_vals.iter().find(|(v, _)| v == vid) {
+                names.push((name.clone(), *kind));
+            }
         }
     }
     Ok(names)
@@ -2582,7 +2653,7 @@ fn is_entry_kind(name: &str) -> bool {
 /// one-biased (0 is null). The family-encoded stream (the names code
 /// 17, `VALRECORD` 18, `METADATA` 24, `VALUE` 1, `STRING` 2) numbers
 /// the same: best-effort, disclosed.
-fn entry_values(recs: &[(u32, Vec<u64>)], globals: u64) -> Vec<u64> {
+fn entry_values(recs: &[(u32, Vec<u64>)], globals: u64) -> Vec<(u64, u8)> {
     let mut vals: HashMap<u32, u64> = HashMap::new();
     let mut nodes: HashMap<u32, Vec<u64>> = HashMap::new();
     let mut named: Vec<(String, Vec<u64>)> = Vec::new();
@@ -2652,7 +2723,15 @@ fn entry_values(recs: &[(u32, Vec<u64>)], globals: u64) -> Vec<u64> {
             };
             if let Some(vid) = vals.get(&(op as u32)) {
                 if *vid >= globals {
-                    out.push(*vid);
+                    out.push((
+                        *vid,
+                        match name.as_str() {
+                            "air.vertex" => 0,
+                            "air.fragment" => 1,
+                            "air.kernel" => 2,
+                            _ => unreachable!(),
+                        },
+                    ));
                 }
             }
         }
@@ -3243,6 +3322,22 @@ mod tests {
             return;
         };
         assert!(ir.contains("define void @k(float %0)"), "{ir}");
+    }
+
+    #[test]
+    fn metal_modules_use_the_typed_pointer_bitcode_the_device_upgrader_accepts() {
+        let m=crate::airc::compile("kernel void copy_value(device float *out [[buffer(0)]], constant float *value [[buffer(1)]]) { out[0]=value[0]; }","typed.metal").unwrap();
+        let nodes = walk(&write(&m)).unwrap();
+        let module = nodes.iter().find(|n| n.id == ID_MODULE).unwrap();
+        let types = module.kids.iter().find(|n| n.id == ID_TYPE).unwrap();
+        assert!(types.recs.iter().any(|(code, _)| *code == T_POINTER));
+        assert!(!types.recs.iter().any(|(code, _)| *code == T_OPAQUE_POINTER));
+        assert!(!module.recs.iter().any(|(code, _)| *code == M_GUIDLIST));
+        assert!(module
+            .recs
+            .iter()
+            .filter(|(code, _)| *code == M_FUNCTION)
+            .all(|(_, ops)| ops.len() == 21));
     }
 
     #[test]

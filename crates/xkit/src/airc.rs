@@ -66,14 +66,13 @@
 //!   float>]` (N columns of M-row vectors, 16-byte columns).
 //!
 //! OPEN, disclosed: `air.struct_type_info` for constant-struct buffers is
-//! not emitted (Apple's nested type-info shape is not reproduced);
-//! vertex-output members carry no `generated(...)` mangled name; the
+//! not emitted (Apple's nested type-info shape is not reproduced); the
 //! render-target member's `air.arg_name` is the empty string; unqualified
 //! float literals are `float`, not C++'s `double`; casts are standard
 //! LLVM casts, not Apple's `air.convert.*` builtins; `air.compile_options`
 //! follows the fast-math modules (fast math is enabled, so float
 //! operations carry the `fast` flag and `air.fast_*` builtins are called);
-//! `llvm.compiler.used`, `air.visible`, `air.sampler_states`, alias-scope
+//! `llvm.compiler.used`, `air.visible`, alias-scope
 //! and tbaa metadata, and function attribute groups are not emitted;
 //! buffer/texture/sampler locations without an explicit attribute count up
 //! per kind; integer builtins carry scalar measured shapes only; grid
@@ -85,7 +84,8 @@
 //! code is carried; function-like macros stand at the wall. Overloaded user
 //! functions carry the IR spelling `{name}{n}` with `n` the count.
 //! `simdgroup_id`,
-//! sampler construction, texture writes, atomics, switches, do-while,
+//! sampler options outside coordinates/min/mag filters/clamp-to-edge,
+//! texture writes, atomics, switches, do-while,
 //! templates, address-of, double arithmetic, matrix constructors and
 //! arithmetic, `vector<...>`, threadgroup memory and double builtins stand
 //! at the wall.
@@ -116,6 +116,13 @@ use crate::{Error, Result};
 
 /// The `device` address space (measured: 1).
 const DEVICE: u8 = 1;
+
+fn texture_pointer() -> Ty {
+    Ty::typed_ptr(DEVICE, Ty::Opaque("struct._texture_2d_t".into()))
+}
+fn sampler_pointer() -> Ty {
+    Ty::typed_ptr(CONSTANT, Ty::Opaque("struct._sampler_t".into()))
+}
 /// The `constant` address space (measured: 2).
 const CONSTANT: u8 = 2;
 /// The `threadgroup` address space (measured: 3).
@@ -147,7 +154,8 @@ pub fn compile_with(
     dirs: &[PathBuf],
     target: Option<&str>,
 ) -> Result<Module> {
-    let target = Target::parse(target.unwrap_or("air64-apple-ios13.0"));
+    let triple = target.unwrap_or("air64-apple-ios13.0");
+    let target = Target::parse(triple);
     let text = preprocess(text, Path::new(file), dirs, &target, 0, &mut target.seeds())?;
     let toks = lex(&text, file)?;
     let stem = Path::new(file)
@@ -155,6 +163,12 @@ pub fn compile_with(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "air".to_owned());
     let mut cg = Cg::new(toks, file, stem);
+    cg.m.typed_pointers = true;
+    let platform = triple
+        .split_once("-apple-")
+        .map(|(_, p)| p)
+        .unwrap_or("ios13.0");
+    cg.m.triple = format!("air64_v26-apple-{platform}");
     cg.program()?;
     cg.finish()
 }
@@ -1199,6 +1213,7 @@ struct Cg {
     ns: Vec<String>,
     kind: Kind,
     ps: Vec<P>,
+    stage_inputs: Vec<(String, usize, usize)>,
     /// Grid properties materialized by a getter call: property -> param.
     grid: HashMap<String, usize>,
     blocks: Vec<BB>,
@@ -1223,8 +1238,8 @@ struct Cg {
     tyspace: Option<u8>,
     /// The user functions, by name: function index and signature.
     users: HashMap<String, Vec<(usize, Sig)>>,
-    /// The interned constexpr sampler state global.
-    sampler: Option<usize>,
+    /// Interned constexpr sampler globals, keyed by their descriptor bits.
+    samplers: HashMap<u64, usize>,
     /// The body's declarations: name, scope depth, and bound slot.
     decls: Vec<(String, usize, Slot)>,
 }
@@ -1276,6 +1291,7 @@ impl Cg {
             ns: Vec::new(),
             kind: Kind::Kernel,
             ps: Vec::new(),
+            stage_inputs: Vec::new(),
             grid: HashMap::new(),
             blocks: Vec::new(),
             cur: 0,
@@ -1290,7 +1306,7 @@ impl Cg {
             loc: [0; 3],
             tyspace: None,
             users: HashMap::new(),
-            sampler: None,
+            samplers: HashMap::new(),
             decls: Vec::new(),
         }
     }
@@ -1405,9 +1421,9 @@ impl Cg {
             Mt::Vec(n, e) => Ty::vec(*n, self.ty(e)),
             Mt::Mat(c, r) => Ty::array(u64::from(*c), Ty::vec(*r, Ty::Float)),
             Mt::Arr(n, e) => Ty::array(*n, self.ty(e)),
-            Mt::Ptr(_, as_) => Ty::Ptr(*as_),
-            Mt::Tex(..) => Ty::Ptr(DEVICE),
-            Mt::Sampler => Ty::Ptr(CONSTANT),
+            Mt::Ptr(t, as_) => Ty::typed_ptr(*as_, self.ty(t)),
+            Mt::Tex(..) => texture_pointer(),
+            Mt::Sampler => sampler_pointer(),
             Mt::Struct(i) => {
                 let s = &self.structs[*i];
                 Ty::struct_named(
@@ -1863,6 +1879,7 @@ impl Cg {
         }
         self.kind = kind;
         self.ps = Vec::new();
+        self.stage_inputs.clear();
         self.grid = HashMap::new();
         self.blocks = Vec::new();
         self.loops = Vec::new();
@@ -2002,6 +2019,22 @@ impl Cg {
             };
             self.scopes[0].insert(p.name.clone(), slot);
         }
+        for (name, structure, first) in self.stage_inputs.clone() {
+            let mt = Mt::Struct(structure);
+            let ty = self.ty(&mt);
+            let mut value = Ref::Const(self.m.add_const(Const::Poison(ty)));
+            for field in 0..self.structs[structure].fields.len() {
+                value = self.emit(
+                    Op::InsertVal {
+                        agg: value,
+                        val: Ref::Arg(first + field),
+                        idx: vec![field as u32],
+                    },
+                    "",
+                );
+            }
+            self.scopes[0].insert(name, Slot::Value(value, mt));
+        }
 
         // The body.
         while !self.eat("}") {
@@ -2042,7 +2075,7 @@ impl Cg {
             ids.push(Some(self.anno(anno)));
         }
         let args = self.m.md_node(ids);
-        let rets = self.ret_node();
+        let rets = self.ret_node()?;
         let fv = self.m.md_val(Ref::Func(fi));
         let entry = self.m.md_node(vec![Some(fv), Some(rets), Some(args)]);
         self.m.functions[fi]
@@ -2053,8 +2086,8 @@ impl Cg {
     }
 
     /// The entry's return-annotation node.
-    fn ret_node(&mut self) -> usize {
-        match self.kind {
+    fn ret_node(&mut self) -> Result<usize> {
+        Ok(match self.kind {
             Kind::Kernel | Kind::Func => self.m.md_node(Vec::new()),
             Kind::Fragment => {
                 let sp = self.spelling(&self.ret);
@@ -2093,6 +2126,8 @@ impl Cg {
                         }
                     } else {
                         ops.push(self.m.md_str("air.vertex_output"));
+                        let varying = self.varying_name(&fname, &mt)?;
+                        ops.push(self.m.md_str(&varying));
                     }
                     ops.push(self.m.md_str("air.arg_type_name"));
                     ops.push(self.m.md_str(&sp));
@@ -2102,7 +2137,7 @@ impl Cg {
                 }
                 self.m.md_node(members)
             }
-        }
+        })
     }
 
     fn anno(&mut self, ops: &[A]) -> usize {
@@ -2163,7 +2198,7 @@ impl Cg {
                 let sp = self.spelling(&mt);
                 let sp = self.m.md_str(&sp);
                 (
-                    Ty::Ptr(DEVICE),
+                    texture_pointer(),
                     vec![
                         A::I(idx),
                         s("air.texture"),
@@ -2182,7 +2217,7 @@ impl Cg {
             Mt::Sampler => {
                 let loc = Self::attr_attr(&attrs, "sampler").unwrap_or_else(|| self.next(2));
                 (
-                    Ty::Ptr(CONSTANT),
+                    sampler_pointer(),
                     vec![
                         A::I(idx),
                         s("air.sampler"),
@@ -2230,29 +2265,64 @@ impl Cg {
                     anno.insert(2, A::I(sz as i64));
                     anno.insert(2, s("air.buffer_size"));
                 }
-                (Ty::Ptr(*space), anno, 0)
+                (Ty::typed_ptr(*space, self.ty(t)), anno, 0)
             }
-            Mt::Struct(_) if attrs.iter().any(|a| a == "stage_in") => {
-                // A stage_in struct: the vertex-input bundle is modeled
-                // as one `air.vertex_input` annotation over the named
-                // struct, at location 0.
-                let sp = self.spelling(&mt);
-                let sp = self.m.md_str(&sp);
-                (
-                    self.ty(&mt),
-                    vec![
-                        A::I(idx),
-                        s("air.vertex_input"),
-                        s("air.location_index"),
-                        A::I(0),
-                        A::I(1),
+            Mt::Struct(structure) if attrs.iter().any(|a| a == "stage_in") => {
+                let first = self.ps.len();
+                let fields = self.structs[*structure].fields.clone();
+                for (field, fname, attrs) in fields {
+                    let mut anno = vec![A::I(self.ps.len() as i64)];
+                    if self.kind == Kind::Fragment {
+                        let position = attrs.iter().any(|a| a == "position");
+                        if position {
+                            anno.push(s("air.position"));
+                        } else {
+                            anno.push(s("air.fragment_input"));
+                            anno.push(s(&self.varying_name(&fname, &field)?));
+                        }
+                        if matches!(field.elem().unwrap_or(&field), Mt::Int(..) | Mt::Bool)
+                            || attrs.iter().any(|a| a == "flat")
+                        {
+                            anno.push(s("air.flat"));
+                        } else {
+                            anno.push(s("air.center"));
+                            anno.push(s(
+                                if position || attrs.iter().any(|a| a == "center_no_perspective") {
+                                    "air.no_perspective"
+                                } else {
+                                    "air.perspective"
+                                },
+                            ));
+                        }
+                    } else if self.kind == Kind::Vertex {
+                        let location = Self::attr_attr(&attrs, "attribute").ok_or_else(|| {
+                            self.wall("a vertex stage field without attribute(n)")
+                        })?;
+                        anno.extend([
+                            s("air.vertex_input"),
+                            s("air.location_index"),
+                            A::I(location as i64),
+                            A::I(1),
+                        ]);
+                    } else {
+                        return Err(self.wall("a stage input outside a render function"));
+                    }
+                    anno.extend([
                         s("air.arg_type_name"),
-                        A::N(sp),
+                        s(&self.spelling(&field)),
                         s("air.arg_name"),
-                        A::N(nm),
-                    ],
-                    0,
-                )
+                        s(&fname),
+                    ]);
+                    self.ps.push(P {
+                        ir: self.ty(&field),
+                        mt: field,
+                        name: format!("{name}.{fname}"),
+                        anno,
+                        grid: 0,
+                    });
+                }
+                self.stage_inputs.push((name, *structure, first));
+                return Ok(());
             }
             Mt::Vec(..) | Mt::Int(32, false) => {
                 // The property parameters: uint2 for the wide grid
@@ -2394,6 +2464,24 @@ impl Cg {
         let n = self.loc[kind];
         self.loc[kind] += 1;
         n
+    }
+
+    fn varying_name(&self, name: &str, mt: &Mt) -> Result<String> {
+        let scalar = match mt.elem().unwrap_or(mt) {
+            Mt::Float => "f",
+            Mt::Half => "Dh",
+            Mt::Bool => "b",
+            Mt::Int(32, true) => "i",
+            Mt::Int(32, false) => "j",
+            Mt::Int(16, true) => "s",
+            Mt::Int(16, false) => "t",
+            _ => return Err(self.wall("a varying of this type")),
+        };
+        let ty = match mt {
+            Mt::Vec(n, _) => format!("Dv{n}_{scalar}"),
+            _ => scalar.into(),
+        };
+        Ok(format!("generated({}{name}{ty})", name.len()))
     }
 
     /// The body's declarations: name, type, and the scope depth that
@@ -2837,28 +2925,44 @@ impl Cg {
         let name = self.name()?;
         let mt = self.declarator(mt);
         if matches!(mt, Mt::Sampler) {
-            // `constexpr sampler s(...)`: its arguments are ignored
-            // (disclosed); every constructed sampler shares one state
-            // global, bound by name.
-            if self.at("(") {
-                self.pos += 1;
-                let mut depth = 1usize;
-                while depth > 0 {
-                    match self.peek() {
-                        Some(Tok::P("(")) => depth += 1,
-                        Some(Tok::P(")")) => depth -= 1,
-                        None => return Err(self.wall("a sampler constructor")),
-                        _ => {}
+            let mut bits: u64 = 0x007B_FF00_0008_0A00;
+            if self.eat("(") {
+                while !self.eat(")") {
+                    let mut family = self.name()?;
+                    self.expect("::")?;
+                    if family == "metal" {
+                        family = self.name()?;
+                        self.expect("::")?;
                     }
-                    self.pos += 1;
+                    let value = self.name()?;
+                    match (family.as_str(), value.as_str()) {
+                        ("coord", "normalized") => bits |= 0x40,
+                        ("coord", "pixel") => bits &= !0x40,
+                        ("filter", "linear") => bits |= 0x9,
+                        ("filter", "nearest") => bits &= !0x9,
+                        ("min_filter", "linear") => bits |= 0x1,
+                        ("min_filter", "nearest") => bits &= !0x1,
+                        ("mag_filter", "linear") => bits |= 0x8,
+                        ("mag_filter", "nearest") => bits &= !0x8,
+                        ("address", "clamp_to_edge") | ("mip_filter", "none") => {}
+                        _ => return Err(self.wall(&format!("sampler option {family}::{value}"))),
+                    }
+                    if !self.at(")") {
+                        self.expect(",")?;
+                    }
                 }
             }
             self.expect(";")?;
-            let g = self.sampler_state()?;
+            let g = self.sampler_state(bits)?;
+            let state = self.m.add_const(Const::Cast {
+                code: cast::BITCAST,
+                to: sampler_pointer(),
+                op: Ref::Global(g),
+            });
             self.scopes
                 .last_mut()
                 .expect("a scope")
-                .insert(name, Slot::Value(Ref::Global(g), Mt::Sampler));
+                .insert(name, Slot::Value(Ref::Const(state), Mt::Sampler));
             return Ok(());
         }
         if matches!(mt, Mt::Tex(..)) {
@@ -3357,13 +3461,10 @@ impl Cg {
         }
     }
 
-    /// The fold of a vector of predicates: `llvm.vector.reduce.or/and.vNi1`.
+    /// The AIR predicate intrinsics, understood by the device compiler.
     fn vector_reduce(&mut self, r: Ref, t: &Mt, and: bool) -> Result<Ref> {
         let n = t.lanes().max(1);
-        let name = format!(
-            "llvm.vector.reduce.{}.{n}i1",
-            if and { "and" } else { "or" }
-        );
+        let name = format!("air.{}.v{n}i1", if and { "all" } else { "any" });
         let fnty = Ty::func(Ty::Int(1), vec![Ty::vec(n, Ty::Int(1))]);
         let f = self.builtin_decl(&name, fnty.clone());
         Ok(self.emit(
@@ -4329,24 +4430,29 @@ impl Cg {
         f
     }
 
-    /// The constexpr sampler's state global, interned on first use
-    /// (measured: an `internal addrspace(2) constant` `i64` of the
-    /// state's bits, named by the module's `air.sampler_states`).
-    ///
-    /// The bits are the measured default state: every measured module's
-    /// constant carries the high word `0x807BFF00`, and the default's
-    /// low word is `0x8A00` — 2D, pixel coordinates, nearest filtering.
-    /// A constructed sampler's arguments are not carried (disclosed):
-    /// every constructed sampler answers with the default state.
-    fn sampler_state(&mut self) -> Result<usize> {
-        if let Some(g) = self.sampler {
-            return Ok(g);
+    /// The two-word sampler descriptor emitted by the iOS compiler. The
+    /// first word carries coordinates and filtering; the second is reserved.
+    /// A signed legacy one-word descriptor has a different bit layout and
+    /// cannot be substituted for this form.
+    /// Coordinates and min/mag filtering occupy the low bits. Distinct
+    /// constructor states need distinct globals and metadata entries.
+    fn sampler_state(&mut self, bits: u64) -> Result<usize> {
+        if let Some(g) = self.samplers.get(&bits) {
+            return Ok(*g);
         }
-        let bits: u64 = 0x807B_FF00_0008_8A00;
-        let c = self.m.add_const(Const::Int(Ty::Int(64), bits as i64));
+        let word = self.m.add_const(Const::Int(Ty::Int(64), bits as i64));
+        let zero = self.m.int(Ty::Int(64), 0);
+        let state_type = Ty::array(2, Ty::Int(64));
+        let c = self
+            .m
+            .add_const(Const::Agg(state_type.clone(), vec![word, zero]));
         let mut g = Global::new(
-            "__air_sampler_state",
-            Ty::Int(64),
+            &if self.samplers.is_empty() {
+                "__air_sampler_state".into()
+            } else {
+                format!("__air_sampler_state.{}", self.samplers.len())
+            },
+            state_type,
             CONSTANT,
             linkage::INTERNAL,
             Some(Ref::Const(c)),
@@ -4358,8 +4464,17 @@ impl Cg {
         let st = self.m.md_str("air.sampler_state");
         let v = self.m.md_val(Ref::Global(g));
         let n = self.m.md_node(vec![Some(st), Some(v)]);
-        self.m.add_named_md("air.sampler_states", vec![n]);
-        self.sampler = Some(g);
+        if let Some((_, nodes)) = self
+            .m
+            .named_md
+            .iter_mut()
+            .find(|(name, _)| name == "air.sampler_states")
+        {
+            nodes.push(n);
+        } else {
+            self.m.add_named_md("air.sampler_states", vec![n]);
+        }
+        self.samplers.insert(bits, g);
         Ok(g)
     }
 
@@ -4441,7 +4556,7 @@ impl Cg {
                 } else {
                     b.fam & F16 != 0
                 };
-                let fast = flt && b.fam & FAST32 != 0;
+                let fast = flt && b.fam & FAST32 != 0 && !dot;
                 if !plain && !fast {
                     return Err(self.wall(&format!("'{name}' on these types")));
                 }
@@ -4489,7 +4604,7 @@ impl Cg {
         }
         // The device's arithmetic lowers these: the corpus names no AIR
         // builtin for them (disclosed).
-        if matches!(name, "fmod" | "length" | "normalize" | "cross") {
+        if matches!(name, "length" | "normalize" | "cross") {
             return self.inline_math(name, &rs, &opt);
         }
         let is_float = matches!(target, Mt::Half | Mt::Float);
@@ -4603,8 +4718,7 @@ impl Cg {
     }
 
     /// The builtins the device's arithmetic lowers inline: the measured
-    /// corpus carries no AIR name for them (disclosed). `fmod` is the
-    /// fast form `x - trunc(x/y) * y` of the quotient; `length` and
+    /// corpus carries no AIR name for them (disclosed). `length` and
     /// `normalize` fold through `air.dot` and `air.fast_sqrt`; `cross`
     /// is the lane products.
     fn inline_math(&mut self, name: &str, rs: &[Ref], opt: &Mt) -> Result<V> {
@@ -4612,29 +4726,6 @@ impl Cg {
         // divide uses.
         const FDIV: u16 = binop::SDIV;
         match name {
-            "fmod" => {
-                if opt.lanes() > 0 {
-                    return Err(self.wall("'fmod' on a vector"));
-                }
-                let q = self.fbin(FDIV, rs[0], rs[1]);
-                let f32_ = Ty::Float;
-                let fnty = Ty::func(f32_.clone(), vec![f32_]);
-                let f = self.builtin_decl("llvm.trunc.f32", fnty.clone());
-                let t = self.emit(
-                    Op::Call {
-                        fnty,
-                        callee: Ref::Func(f),
-                        args: vec![q],
-                        cc: 0,
-                        tail: true,
-                        flags: 0,
-                    },
-                    "",
-                );
-                let p = self.fbin(binop::MUL, t, rs[1]);
-                let r = self.fbin(binop::SUB, rs[0], p);
-                Ok(V::Val(r, opt.clone()))
-            }
             "length" => {
                 if !(2..=4).contains(&opt.lanes()) {
                     return Err(self.wall("'length' on a scalar"));
@@ -4732,7 +4823,7 @@ impl Cg {
                 let fnty = Ty::func(
                     Ty::Void,
                     vec![
-                        Ty::Ptr(DEVICE),
+                        texture_pointer(),
                         Ty::vec(2, Ty::Int(16)),
                         Ty::vec(4, ety.clone()),
                         Ty::Int(16),
@@ -4768,7 +4859,7 @@ impl Cg {
                 } else {
                     "air.get_height_texture_2d"
                 };
-                let fnty = Ty::func(Ty::Int(32), vec![Ty::Ptr(DEVICE), Ty::Int(32)]);
+                let fnty = Ty::func(Ty::Int(32), vec![texture_pointer(), Ty::Int(32)]);
                 let f = self.builtin_decl(name, fnty.clone());
                 let z = self.m.int(Ty::Int(32), 0);
                 let r = self.emit(
@@ -4817,8 +4908,8 @@ impl Cg {
                 let fnty = Ty::func(
                     ret,
                     vec![
-                        Ty::Ptr(DEVICE),
-                        Ty::Ptr(CONSTANT),
+                        texture_pointer(),
+                        sampler_pointer(),
                         Ty::vec(2, Ty::Float),
                         Ty::Int(1),
                         Ty::vec(2, Ty::Int(32)),
@@ -4884,7 +4975,7 @@ impl Cg {
                 let fnty = Ty::func(
                     Ty::vec(4, ety.clone()),
                     vec![
-                        Ty::Ptr(DEVICE),
+                        texture_pointer(),
                         Ty::vec(2, Ty::Int(32)),
                         Ty::Int(32),
                         Ty::Int(32),
@@ -4972,7 +5063,11 @@ impl Cg {
         self.m.add_named_md("air.compile_options", opts);
         self.m.air_version(2, 6, 0);
         // Every module carries the empty constructor list.
-        let ct = Ty::struct_lit(vec![Ty::Int(32), Ty::Ptr(0), Ty::Ptr(0)]);
+        let ct = Ty::struct_lit(vec![
+            Ty::Int(32),
+            Ty::typed_ptr(0, Ty::func(Ty::Void, vec![])),
+            Ty::typed_ptr(0, Ty::Int(8)),
+        ]);
         let arr = Ty::array(0, ct);
         let z = self.m.add_const(Const::Null(arr.clone()));
         self.m.add_global(Global::new(
@@ -5448,6 +5543,55 @@ mod tests {
     }
 
     #[test]
+    fn fragment_stage_fields_have_scalar_arguments_and_linked_varying_names() {
+        let ir=dis("stage_inputs", "struct Out { float4 position [[position]]; float2 uv; };\nvertex Out vertex_main(uint id [[vertex_id]]) { Out o; o.position=float4(0,0,0,1); o.uv=float2(0,1); return o; }\nfragment float4 fragment_main(Out in [[stage_in]], constant float4 *color [[buffer(0)]]) { return float4(in.uv,0,1)*color[0]; }");
+        if ir.is_empty() {
+            return;
+        }
+        assert!(ir.contains("@fragment_main(<4 x float> %in.position, <2 x float> %in.uv, ptr addrspace(2) %color)"),"{ir}");
+        assert!(ir.contains("air.fragment_input"), "{ir}");
+        assert!(ir.contains("generated(2uvDv2_f)"), "{ir}");
+        assert!(!ir.contains("air.vertex_input"), "{ir}");
+        assert!(ir.contains("air.no_perspective"), "{ir}");
+    }
+
+    #[test]
+    fn constexpr_samplers_preserve_coordinates_filters_and_distinct_states() {
+        let m=compile("fragment float4 sample_main(texture2d<float> t [[texture(0)]]) { constexpr sampler linear(coord::normalized,filter::linear,address::clamp_to_edge); constexpr sampler nearest(coord::pixel,filter::nearest); return t.sample(linear,float2(0.5))+t.sample(nearest,float2(0.5)); }","samplers.metal").unwrap();
+        let states: Vec<_> = m
+            .globals
+            .iter()
+            .filter(|g| g.name.starts_with("__air_sampler_state"))
+            .map(|g| match g.init {
+                Some(Ref::Const(i)) => match m.consts[i] {
+                    Const::Agg(_, ref words) => match m.consts[words[0]] {
+                        Const::Int(_, value) => value as u64,
+                        _ => panic!("state word"),
+                    },
+                    _ => panic!("sampler constant"),
+                },
+                _ => panic!("sampler initializer"),
+            })
+            .collect();
+        assert_eq!(states, [0x007b_ff00_0008_0a49, 0x007b_ff00_0008_0a00]);
+        assert_eq!(
+            m.named_md
+                .iter()
+                .find(|(n, _)| n == "air.sampler_states")
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+        let error = compile(
+            "fragment float4 f() { constexpr sampler s(address::repeat); return float4(0); }",
+            "repeat.metal",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("sampler option address::repeat"));
+    }
+
+    #[test]
     fn the_user_call_and_constexpr_sampler_lower() {
         let ir = dis(
             "userfn",
@@ -5469,10 +5613,10 @@ mod tests {
         for want in [
             "define float @scale(<2 x float> %uv, ptr addrspace(2) %k)",
             "call float @scale(",
-            "@__air_sampler_state = internal addrspace(2) constant i64",
+            "@__air_sampler_state = internal addrspace(2) constant [2 x i64]",
             "!air.sampler_states",
             "air.sample_texture_2d.v4f32",
-            "llvm.vector.reduce",
+            "air.any.v2i1",
             "air.dot.v3f32",
             "air.fast_sqrt.f32",
             "air.fast_fabs.f32",

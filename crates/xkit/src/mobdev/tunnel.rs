@@ -505,6 +505,17 @@ impl Read for Conn<'_> {
                 }
                 _ => {
                     if Wall::now() > deadline {
+                        if self.read_timeout >= Duration::from_secs(1)
+                            && std::env::var_os("XTOOL_RSD_DEBUG").is_some()
+                        {
+                            let socket = self.net.sockets.get::<tcp::Socket>(self.handle);
+                            eprintln!(
+                                "tunnel: read timeout state={} tx={} rx={}",
+                                socket.state(),
+                                socket.send_queue(),
+                                socket.recv_queue()
+                            );
+                        }
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "the tunnel sent nothing",

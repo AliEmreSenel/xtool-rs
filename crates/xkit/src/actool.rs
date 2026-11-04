@@ -40,6 +40,8 @@ use crate::car::{self, Record, StoreBuilder, TreeParams};
 use crate::pack;
 use crate::{Error, Result};
 
+mod icons;
+
 /// The attribute ids of a 1007 store, in slot order, measured from
 /// Apple's `KEYFORMAT` block.
 pub const KEYFORMAT_ATTRS: [u32; 9] = [7, 1, 2, 17, 10, 14, 12, 19, 18];
@@ -526,6 +528,11 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     std::fs::write(&file, &car)
         .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
+    if let Some(icon) =
+        value(args, "--app-icon").and_then(|name| assets.iter().find(|a| a.name == name))
+    {
+        icons::emit(file.parent().unwrap_or(Path::new(".")), icon)?;
+    }
     if let Some(path) = value(args, "--output-partial-info-plist") {
         write_partial_plist(Path::new(path), args, &names)?;
     }
@@ -986,7 +993,7 @@ fn folder_provides_namespace(dir: &Path) -> bool {
 pub fn write_partial_plist(path: &Path, args: &[String], names: &[String]) -> Result<()> {
     let mut d = Dictionary::new();
     if let Some(icon) = value(args, "--app-icon").filter(|n| names.iter().any(|a| a == *n)) {
-        pack::icon_keys(&mut d, icon, icon);
+        d = icons::plist(icon);
     }
     let file = std::fs::File::create(path)
         .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
@@ -1042,7 +1049,15 @@ mod tests {
             r#"{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#,
         )
         .expect("json");
-        std::fs::write(set.join("AppIcon.png"), b"\x89PNG fake").expect("png");
+        let mut image = Vec::new();
+        let mut encoder = png::Encoder::new(&mut image, 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[12, 34, 56, 12, 34, 56, 12, 34, 56, 12, 34, 56])
+            .unwrap();
+        std::fs::write(set.join("AppIcon.png"), image).expect("png");
     }
 
     #[test]
@@ -1289,11 +1304,44 @@ mod tests {
         write_partial_plist(&out, &args, &compiled.names).expect("plist");
         let v = plist::Value::from_file(&out).expect("read");
         let d = v.as_dictionary().expect("dict");
+        let icons = d.get("CFBundleIcons").unwrap().as_dictionary().unwrap();
+        let primary = icons
+            .get("CFBundlePrimaryIcon")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
         assert_eq!(
-            d.get("CFBundleIconName").and_then(|v| v.as_string()),
-            Some("AppIcon")
+            primary
+                .get("CFBundleIconFiles")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .as_string(),
+            Some("AppIcon60x60")
         );
-        assert!(d.contains_key("CFBundleIcons"));
+        run(&[
+            "--compile".into(),
+            dir.join("Assets.car").display().to_string(),
+            "--app-icon".into(),
+            "AppIcon".into(),
+            dir.join("Assets.xcassets").display().to_string(),
+        ])
+        .unwrap();
+        for (file, side) in [
+            ("AppIcon60x60@2x.png", 120),
+            ("AppIcon60x60@3x.png", 180),
+            ("AppIcon83.5x83.5@2x~ipad.png", 167),
+        ] {
+            let mut reader = png::Decoder::new(std::io::BufReader::new(
+                std::fs::File::open(dir.join(file)).unwrap(),
+            ))
+            .read_info()
+            .unwrap();
+            assert_eq!((reader.info().width, reader.info().height), (side, side));
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut pixels).unwrap();
+            assert!(pixels.chunks_exact(3).all(|rgb| rgb == [12, 34, 56]));
+        }
     }
 
     #[test]

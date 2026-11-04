@@ -1831,7 +1831,8 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
             })();
             let result = upload.and_then(|()| {
                 println!("Installing on device");
-                let stream = open_service(net, services, SVC_INSTALLATION)?;
+                let mut stream = open_service(net, services, SVC_INSTALLATION)?;
+                stream.set_read_timeout(std::time::Duration::from_secs(120));
                 let mut inst = mobdev::services::InstallationProxy::over(stream);
                 inst.install(&staging, |status| {
                     if let Some(percent) = status.get("PercentComplete").and_then(|v| {

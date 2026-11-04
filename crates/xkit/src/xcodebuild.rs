@@ -1106,7 +1106,7 @@ struct Context<'a> {
     producers: Producers,
     /// The app icon actool compiled from the target's asset catalog, which
     /// keys the bundle's `CFBundleIcons`.
-    asset_icon: Option<String>,
+    asset_keys: Dictionary,
     /// The keys the interface compiles left for the bundle, from each
     /// tool's partial Info.plist. An iOS interface adds none; a tool that
     /// names bundle keys has them merged before the plist is completed.
@@ -1220,7 +1220,7 @@ impl<'a> Context<'a> {
             root: request.target.project(),
             projects: BTreeMap::new(),
             producers: Producers::new(),
-            asset_icon: None,
+            asset_keys: Dictionary::new(),
             interface_keys: Dictionary::new(),
             tool_program: request.tool_program.clone(),
             air: Vec::new(),
@@ -2906,6 +2906,8 @@ impl<'a> Context<'a> {
                                 self.spawn_tool(
                                     "metal",
                                     &[
+                                        "-target".to_owned(),
+                                        triple("air64", &settings.deployment_target()),
                                         "-c".to_owned(),
                                         source.path.display().to_string(),
                                         "-o".to_owned(),
@@ -3088,6 +3090,8 @@ impl<'a> Context<'a> {
                     self.spawn_tool(
                         "metal",
                         &[
+                            "-target".to_owned(),
+                            triple("air64", &settings.deployment_target()),
                             "-c".to_owned(),
                             source.path.display().to_string(),
                             "-o".to_owned(),
@@ -3769,10 +3773,7 @@ fi
         // The partial plist carries the icon keys when a catalog carries
         // the icon the build names.
         if icon.is_some() {
-            let plist = read_plist_file(&partial)?;
-            if let Some(name) = plist.get("CFBundleIconName").and_then(Value::as_string) {
-                self.asset_icon = Some(name.to_owned());
-            }
+            self.asset_keys = read_plist_file(&partial)?;
         }
         Ok(())
     }
@@ -3839,13 +3840,10 @@ fi
         }
         // The icon actool compiled from the target's asset catalog, when the
         // build named one, keys the bundle's CFBundleIcons.
-        finish_plist(
-            &mut plist,
-            settings,
-            self.asset_icon.as_deref(),
-            self.asset_icon.as_deref(),
-            package,
-        )?;
+        finish_plist(&mut plist, settings, None, None, package)?;
+        for (key, value) in &self.asset_keys {
+            plist.insert(key.clone(), value.clone());
+        }
         Ok(plist)
     }
 

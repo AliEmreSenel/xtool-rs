@@ -39,6 +39,9 @@ Uploads use a unique staging file, check the close reply and remote size,
 and clean up afterward. `XTOOL_RSD_DEBUG=1 xtool install /path/to/App.ipa`
 also reads back the staged archive and compares every byte before installing.
 Debug output is diagnostic; ordinary installs do not need this option.
+Installation requests use the developer package type, allowing an update to
+replace a running development app immediately instead of waiting in iOS's
+background update queue.
 
 The signer preserves Mach-O segment/section offsets, signs XML and DER
 entitlements in their correct slots, seals Info.plist and bundle resources,
@@ -154,3 +157,13 @@ Its original installation disconnect came from an installer crash while
 reading the generated `Assets.car`. BOM tree nodes now reserve their declared page size, and catalog
 header offsets and rendition counts match their layout. This fix is in the
 asset compiler and needs no application-specific packaging workaround.
+
+The subsequent graphics check ran the unchanged NetDisplay shader through
+xtool's offline compiler and Apple's runtime compiler on the iPhone. Both
+pipelines succeeded and produced matching pixel counts, color counts and
+checksums for video texture sampling, the calibration grid, the motion room,
+and a rotated room. The real app was then rebuilt, signed, installed and
+launched, with its source and project unchanged. Its archive now includes the
+standard icon PNG sizes and matching CFBundleIconFiles entries. Updated
+workspace checks: 320 tests passed, two ignored; formatting and clippy with
+warnings denied passed. Graphics records are kept outside the repository.

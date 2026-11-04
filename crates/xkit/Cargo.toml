@@ -27,6 +27,7 @@ openssl.workspace = true
 p256.workspace = true
 pbkdf2.workspace = true
 plist.workspace = true
+png = "=0.18.1"
 quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true

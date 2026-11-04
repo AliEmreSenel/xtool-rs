@@ -431,10 +431,14 @@ impl<S: Read + Write> InstallationProxy<S> {
         self.perform(
             &plistx::dict_of(|d| {
                 d.insert("Command".into(), Value::from("Install"));
-                // The reference client's `send_package` always sends the options dictionary
-                // with the command (`installation_proxy.py:350-356`), empty
-                // when the caller passed none.
-                d.insert("ClientOptions".into(), Value::Dictionary(Dictionary::new()));
+                // Developer installs must replace a running development app
+                // immediately; ordinary app updates may only be staged.
+                d.insert(
+                    "ClientOptions".into(),
+                    plistx::dict_with(|options| {
+                        options.insert("PackageType".into(), "Developer".into());
+                    }),
+                );
                 d.insert("PackagePath".into(), Value::from(device_path));
             }),
             status,
@@ -1332,6 +1336,21 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("ApplicationVerificationFailed"));
             assert!(error.to_string().contains("device rejected the bundle"));
+            let request =
+                Value::from_reader(std::io::Cursor::new(&proxy.stream.output[4..])).unwrap();
+            assert_eq!(
+                request
+                    .as_dictionary()
+                    .unwrap()
+                    .get("ClientOptions")
+                    .unwrap()
+                    .as_dictionary()
+                    .unwrap()
+                    .get("PackageType")
+                    .unwrap()
+                    .as_string(),
+                Some("Developer")
+            );
         }
     }
 

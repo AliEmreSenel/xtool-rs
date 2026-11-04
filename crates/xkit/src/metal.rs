@@ -410,9 +410,14 @@ pub fn build(archive: &Archive) -> Vec<u8> {
 pub fn link(shaders: &[(&str, &[u8])]) -> Vec<u8> {
     let mut list: Vec<Shader> = Vec::new();
     for (name, air) in shaders {
+        let kind = crate::air::module_entries(air)
+            .ok()
+            .and_then(|entries| entries.into_iter().find(|(n, _)| n == name))
+            .map(|(_, kind)| kind)
+            .unwrap_or(4);
         list.push(Shader {
             name: (*name).to_owned(),
-            kind: 4,
+            kind,
             hash: Sha256::digest(air).to_vec(),
             offt: [0, 0, 0],
             vers: [2, 6, 3, 1],
@@ -663,6 +668,25 @@ mod tests {
             build(&archive),
             bytes,
             "the archive rebuilds from its parsed parts"
+        );
+    }
+
+    #[test]
+    fn linker_preserves_vertex_and_fragment_stage_types() {
+        let source = include_str!("../tests/fixtures/Viewer.metal");
+        let module =
+            crate::airc::compile_with(source, "Viewer.metal", &[], Some("air64-apple-ios17.0"))
+                .unwrap();
+        assert_eq!(module.triple, "air64_v26-apple-ios17.0");
+        let air = crate::air::write(&module);
+        assert_eq!(
+            crate::air::module_entries(&air).unwrap(),
+            vec![("nd_vertex".into(), 0), ("nd_fragment".into(), 1)]
+        );
+        let archive = parse(&link(&[("nd_vertex", &air), ("nd_fragment", &air)])).unwrap();
+        assert_eq!(
+            archive.shaders.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            [0, 1]
         );
     }
 
