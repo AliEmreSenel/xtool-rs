@@ -37,3 +37,6 @@ identities/
 *.swiftmodule
 *.swiftdoc
 target-release/
+
+# The gate runs target dir
+/.target/
