@@ -36,6 +36,10 @@ fn xcrun_runs_the_tool_it_names() {
         &["-sdk", "iphoneos", "xcstringstool", "--version"],
     );
     assert!(out.starts_with("xcstringstool version xtool-"), "{out}");
+    // Apple's xcrun spells --find -find too, and one pod's install script
+    // uses that spelling to bake a compiler into its $CC.
+    let found = stdout(env!("CARGO_BIN_EXE_xcrun"), &["-find", "xcodebuild"]);
+    assert!(found.trim_end().ends_with("/xcodebuild"), "{found}");
 }
 
 #[test]
@@ -43,6 +47,7 @@ fn the_tool_binaries_answer_at_their_own_names() {
     for (program, version) in [
         (env!("CARGO_BIN_EXE_actool"), "actool version"),
         (env!("CARGO_BIN_EXE_ibtool"), "ibtool version"),
+        (env!("CARGO_BIN_EXE_cc"), "clang version"),
         (
             env!("CARGO_BIN_EXE_xcstringstool"),
             "xcstringstool version xtool-",
@@ -139,6 +144,32 @@ fn xcrun_gives_clang_the_apple_defaults() {
     );
     let head = std::fs::read(&mac).unwrap();
     assert_eq!(&head[0..4], b"\xcf\xfa\xed\xfe", "not a Mach-O macOS dylib");
+    // A script's $CC carries the SDK path, not an -sdk flag: the compiler
+    // named by the path builds that platform.
+    let sim_sdk = stdout(
+        env!("CARGO_BIN_EXE_xcrun"),
+        &["--show-sdk-path", "--sdk", "iphonesimulator"],
+    );
+    let cc_out = dir.join("Mock-cc");
+    let cc_arg = cc_out.to_str().unwrap().to_owned();
+    stdout(
+        env!("CARGO_BIN_EXE_xcrun"),
+        &[
+            "cc",
+            "-isysroot",
+            sim_sdk.trim(),
+            "-dynamiclib",
+            source.to_str().unwrap(),
+            "-o",
+            &cc_arg,
+        ],
+    );
+    let head = std::fs::read(&cc_out).unwrap();
+    assert_eq!(
+        &head[0..4],
+        b"\xcf\xfa\xed\xfe",
+        "not a Mach-O simulator dylib from $CC-style call"
+    );
     // -sdk names the platform the SDK answers for.
     let path = stdout(
         env!("CARGO_BIN_EXE_xcrun"),

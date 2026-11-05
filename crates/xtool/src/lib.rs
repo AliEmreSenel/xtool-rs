@@ -23,8 +23,12 @@ mod console;
 
 /// The Xcode tools xtool implements, each shipped as a binary of its own
 /// (see `src/bin`), answered as `xtool <name>`, and run by `xtool xcrun <name>`.
-pub const TOOLS: [&str; 8] = [
+/// `cc` is one of them because a build script bakes `$(xcrun --find cc)` into
+/// its `$CC`, and that name must answer a compiler that builds for the SDK,
+/// not for the host.
+pub const TOOLS: [&str; 9] = [
     "actool",
+    "cc",
     "ibtool",
     "metal",
     "metallib",
@@ -41,6 +45,7 @@ pub async fn run_as(name: &str, args: &[String]) -> Result<()> {
         "xcodebuild" => xcodebuild_cmd(args).await,
         "actool" | "ibtool" | "metal" | "metallib" | "xcstringstool" => resource_tool(name, args),
         "mig" => mig(args),
+        "cc" => cc_cmd(args).await,
         "xcrun" => xcrun_cmd(args).await,
         other => Err(anyhow::anyhow!("xtool has no subcommand `{other}`")),
     }
@@ -1573,7 +1578,7 @@ async fn xcrun_cmd(args: &[String]) -> Result<()> {
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
-            "-f" | "--find" => find = true,
+            "-f" | "-find" | "--find" => find = true,
             "-sdk" | "--sdk" => {
                 index += 1;
                 sdk = args.get(index).cloned();
@@ -1606,31 +1611,101 @@ async fn xcrun_cmd(args: &[String]) -> Result<()> {
         } else {
             // The tool's own arguments, answered by the same dispatcher; the
             // indirection is what lets an `xcrun` name run back through it.
-            Box::pin(run_as(tool, rest)).await
+            // cc is the tool whose platform xcrun's `-sdk` names.
+            let mut rest = rest.to_vec();
+            if tool == "cc" {
+                if let Some(sdk) = sdk {
+                    rest.splice(0..0, ["-sdk".to_owned(), sdk]);
+                }
+            }
+            Box::pin(run_as(tool, &rest)).await
         };
     }
     // The toolchain's tool: `swift` is usually a link into the toolchain, and
-    // the drivers belong beside the toolchain, not beside the link.
+    // the drivers belong beside the toolchain, not beside the link. Apple's
+    // xcrun resolves the C and C++ driver names inside the toolchain too; this
+    // toolchain carries them as clang and clang++.
     let swift = toolchain::swift_binary()?;
-    let program = toolchain::driver(&swift, tool)?;
+    let driver = match tool.as_str() {
+        "cc" | "gcc" => "clang",
+        "c++" | "g++" => "clang++",
+        other => other,
+    };
+    let program = toolchain::driver(&swift, driver)?;
     if find {
         println!("{}", program.display());
         return Ok(());
     }
     // The compiler is not the host's: clang answers with the Apple platform
-    // the SDK names, as the toolchain's xcrun hands it.
+    // the SDK names, as the toolchain's xcrun hands it. A script's $CC names
+    // the platform by the SDK path it passes as `-isysroot`, when no `-sdk`
+    // names it.
     let args = match program
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
     {
-        "clang" | "clang++" => apple_clang_args(rest, sdk.as_deref())?,
+        "clang" | "clang++" => {
+            apple_clang_args(rest, sdk.as_deref().or_else(|| sdk_from_isysroot(rest)))?
+        }
         _ => rest.to_vec(),
     };
     // exec: the tool's answer — its exit code and its streams — is xcrun's.
     use std::os::unix::process::CommandExt;
     let error = std::process::Command::new(&program).args(&args).exec();
     Err(anyhow::Error::new(error)).with_context(|| format!("xcrun: cannot run {}", program.display()))
+}
+
+/// Run the C compiler a build script bakes into its `$CC`: the toolchain's
+/// clang with the Apple defaults xcrun hands clang. `-sdk` names the platform,
+/// and the caller's `-isysroot` SDK path names it when `-sdk` does not — the
+/// shape a script's `$CC` arrives in.
+async fn cc_cmd(args: &[String]) -> Result<()> {
+    let mut sdk: Option<String> = None;
+    let mut rest: Vec<String> = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-sdk" | "--sdk" => {
+                index += 1;
+                sdk = args.get(index).cloned();
+            }
+            other => rest.push(other.to_owned()),
+        }
+        index += 1;
+    }
+    let platform = sdk
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| sdk_from_isysroot(&rest).map(str::to_owned));
+    let compiler_args = apple_clang_args(&rest, platform.as_deref())?;
+    let swift = toolchain::swift_binary()?;
+    let program = toolchain::driver(&swift, "clang")?;
+    // exec: the compiler's answer — its exit code and its streams — is cc's.
+    use std::os::unix::process::CommandExt;
+    let error = std::process::Command::new(&program)
+        .args(&compiler_args)
+        .exec();
+    Err(anyhow::Error::new(error)).with_context(|| format!("xcrun: cannot run {}", program.display()))
+}
+
+/// The platform a caller's `-isysroot` SDK path names: the SDK directory
+/// carries the platform in its name, the rule Apple's clang reads from the
+/// sysroot.
+fn sdk_from_isysroot(args: &[String]) -> Option<&'static str> {
+    let path = args
+        .iter()
+        .position(|a| a == "-isysroot")
+        .and_then(|i| args.get(i + 1))?;
+    if path.contains("iPhoneSimulator") {
+        Some("iphonesimulator")
+    } else if path.contains("iPhoneOS") {
+        Some("iphoneos")
+    } else if path.contains("MacOSX") {
+        Some("macosx")
+    } else {
+        None
+    }
 }
 
 /// The version an SDK's directory name ends in: `iPhoneOS27.1.sdk` answers
@@ -2666,7 +2741,14 @@ fn find_lldb(requested: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {
         }
     }
     for (bin, home) in candidates {
-        let Ok(out) = std::process::Command::new(&bin).arg("--version").output() else {
+        let mut probe = std::process::Command::new(&bin);
+        probe.arg("--version");
+        // The toolchain's LLDB embeds Python; --version needs its runtime.
+        if let Some(home) = &home {
+            probe.env("PYTHONHOME", home);
+            probe.env("LD_LIBRARY_PATH", home.join("lib"));
+        }
+        let Ok(out) = probe.output() else {
             continue;
         };
         let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -3071,7 +3153,9 @@ mod debug_cli_tests {
         assert!(lines
             .iter()
             .any(|line| line == "target create --sysroot /sdk/iPhoneOS.sdk /build/App.app/App"));
-        assert!(lines.iter().any(|line| line == "breakpoint set --name main"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "breakpoint set --name main"));
         assert_eq!(
             lines.last().unwrap(),
             "process connect connect://127.0.0.1:12345"
@@ -3089,13 +3173,19 @@ mod debug_cli_tests {
     #[test]
     fn debug_lldb_requires_one_process_mode_and_an_executable() {
         assert!(Cli::try_parse_from([
-            "xtool", "debug", "lldb", "--launch", "app", "--executable", "/App"
+            "xtool",
+            "debug",
+            "lldb",
+            "--launch",
+            "app",
+            "--executable",
+            "/App"
         ])
         .is_ok());
-        assert!(
-            Cli::try_parse_from(["xtool", "debug", "lldb", "--attach", "1", "--executable", "/App"])
-                .is_ok()
-        );
+        assert!(Cli::try_parse_from([
+            "xtool", "debug", "lldb", "--attach", "1", "--executable", "/App"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["xtool", "debug", "lldb", "--executable", "/App"]).is_err());
         assert!(Cli::try_parse_from(["xtool", "debug", "lldb", "--launch", "app"]).is_err());
     }
