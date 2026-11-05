@@ -154,3 +154,159 @@ fn selection_help_and_install_guidance_need_no_sdk() {
         .status
         .success());
 }
+
+#[test]
+fn sw_vers_reports_explicit_metadata_and_rejects_bad_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let plist = temp.path().join("SystemVersion.plist");
+    std::fs::write(
+        &plist,
+        r#"<?xml version="1.0"?><plist version="1.0"><dict>
+      <key>ProductName</key><string>macOS</string>
+      <key>ProductVersion</key><string>15.4</string>
+      <key>ProductBuildVersion</key><string>24E214</string>
+      <key>ProductVersionExtra</key><string>(a)</string>
+    </dict></plist>"#,
+    )
+    .unwrap();
+    let sw = env!("CARGO_BIN_EXE_sw_vers");
+    for (args, expected) in [
+        (
+            vec![],
+            "ProductName:\tmacOS\nProductVersion:\t15.4\nBuildVersion:\t24E214\n",
+        ),
+        (vec!["-productName"], "macOS\n"),
+        (vec!["-productVersion"], "15.4\n"),
+        (vec!["-buildVersion"], "24E214\n"),
+        (vec!["-productVersionExtra"], "(a)\n"),
+    ] {
+        assert_eq!(
+            success(
+                command(sw, temp.path())
+                    .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
+                    .args(args)
+                    .output()
+                    .unwrap()
+            ),
+            expected
+        );
+    }
+    assert_eq!(
+        success(
+            command(env!("CARGO_BIN_EXE_xtool"), temp.path())
+                .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
+                .args(["sw_vers", "-productName"])
+                .output()
+                .unwrap()
+        ),
+        "macOS\n"
+    );
+    assert_eq!(
+        success(
+            command(env!("CARGO_BIN_EXE_xcrun"), temp.path())
+                .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
+                .args(["sw_vers", "-buildVersion"])
+                .output()
+                .unwrap()
+        ),
+        "24E214\n"
+    );
+    assert!(!command(sw, temp.path())
+        .args(["-productVersion", "-buildVersion"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!command(sw, temp.path())
+        .arg("--unknown")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::write(
+        &plist,
+        "<plist><dict><key>ProductName</key><string>macOS</string></dict></plist>",
+    )
+    .unwrap();
+    let output = command(sw, temp.path())
+        .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ProductVersion"));
+    assert!(success(
+        command(sw, temp.path())
+            .env("XTOOL_SYSTEM_VERSION_PLIST", "missing")
+            .arg("--help")
+            .output()
+            .unwrap()
+    )
+    .contains("Usage:"));
+}
+
+#[test]
+fn standalone_xcodebuild_exposes_both_host_commands_to_build_scripts() {
+    let Some(sdk) = xkit::sdk::DarwinSDK::current().unwrap() else {
+        return;
+    };
+    if xkit::xcodebuild::Tools::find().is_err() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../xkit/tests/fixtures/BuildTest");
+    for name in ["main.swift", "Shader.metal", "App/Info.plist"] {
+        let target = root.join(name);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(fixture.join(name), target).unwrap();
+    }
+    let script = "set -eu\nxcode-select -p > \"$PROBE_OUTPUT/developer-path\"\nsw_vers -productName > \"$PROBE_OUTPUT/host-name\"\nxcrun --show-sdk-path > \"$PROBE_OUTPUT/sdk-path\"\nxcrun --find xcode-select > \"$PROBE_OUTPUT/select-tool\"\nxcrun --find sw_vers > \"$PROBE_OUTPUT/version-tool\"\n";
+    let phase = format!("objects = {{ HOSTPROBE = {{ isa = PBXShellScriptBuildPhase; name = HostProbe; shellScript = {}; }};", serde_json::to_string(script).unwrap());
+    let project = root.join("BuildTest.xcodeproj");
+    std::fs::create_dir(&project).unwrap();
+    let text = std::fs::read_to_string(fixture.join("BuildTest.xcodeproj/project.pbxproj"))
+        .unwrap()
+        .replace("objects = {", &phase)
+        .replace("buildPhases = (", "buildPhases = (HOSTPROBE,");
+    std::fs::write(project.join("project.pbxproj"), text).unwrap();
+    let plist = root.join("SystemVersion.plist");
+    std::fs::write(&plist, "<plist><dict><key>ProductName</key><string>Build Host</string><key>ProductVersion</key><string>1.2</string><key>ProductBuildVersion</key><string>ABC</string></dict></plist>").unwrap();
+    let actual = xkit::sdk::SdkPaths::for_triple(&sdk.bundle, xkit::toolchain::IOS_TRIPLE).unwrap();
+    let (selected, selected_sdk) = developer(root, "Selected Xcode.app", "18.0");
+    std::fs::remove_dir(&selected_sdk).unwrap();
+    std::os::unix::fs::symlink(actual.sdk, &selected_sdk).unwrap();
+    success(
+        command(env!("CARGO_BIN_EXE_xcodebuild"), &root.join("config"))
+            .args(["-project"])
+            .arg(&project)
+            .args(["-configuration", "Debug", "-derivedDataPath"])
+            .arg(root.join("output"))
+            .arg("build")
+            .env("PROBE_OUTPUT", root)
+            .env("DEVELOPER_DIR", &selected)
+            .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("host-name")).unwrap(),
+        "Build Host\n"
+    );
+    let printed = std::fs::read_to_string(root.join("developer-path")).unwrap();
+    assert_eq!(
+        Path::new(printed.trim()),
+        std::fs::canonicalize(selected.join("Contents/Developer")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("sdk-path"))
+            .unwrap()
+            .trim(),
+        selected_sdk.to_str().unwrap()
+    );
+    for (file, tool) in [("select-tool", "xcode-select"), ("version-tool", "sw_vers")] {
+        let found = std::fs::read_to_string(root.join(file)).unwrap();
+        let path = Path::new(found.trim());
+        assert_eq!(path.file_name().unwrap(), tool);
+        assert!(path.starts_with(root.join("output")));
+    }
+}

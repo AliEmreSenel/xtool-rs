@@ -27,7 +27,7 @@ mod console;
 /// `cc` is one of them because a build script bakes `$(xcrun --find cc)` into
 /// its `$CC`, and that name must answer a compiler that builds for the SDK,
 /// not for the host.
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
     "actool",
     "cc",
     "ibtool",
@@ -38,6 +38,7 @@ pub const TOOLS: [&str; 10] = [
     "xcstringstool",
     "xcrun",
     "xcode-select",
+    "sw_vers",
 ];
 
 /// Answer one tool's command line the way `xtool <name> <args>` does: the
@@ -51,6 +52,10 @@ pub async fn run_as(name: &str, args: &[String]) -> Result<()> {
         "xcrun" => xcrun_cmd(args).await,
         "xcode-select" => {
             print!("{}", xkit::developer::run(args)?);
+            Ok(())
+        }
+        "sw_vers" => {
+            print!("{}", xkit::system_version::run(args)?);
             Ok(())
         }
         other => Err(anyhow::anyhow!("xtool has no subcommand `{other}`")),
@@ -173,6 +178,12 @@ enum Command {
     /// Select the developer directory used by xtool
     #[command(name = "xcode-select", disable_help_flag = true)]
     XcodeSelect {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Query host OS version metadata in sw_vers format
+    #[command(name = "sw_vers", disable_help_flag = true)]
+    SwVers {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -654,6 +665,7 @@ pub async fn run() -> Result<()> {
         Command::Xcodebuild { args } => run_as("xcodebuild", &args).await,
         Command::Xcrun { args } => run_as("xcrun", &args).await,
         Command::XcodeSelect { args } => run_as("xcode-select", &args).await,
+        Command::SwVers { args } => run_as("sw_vers", &args).await,
         Command::ResourceTool { tool, args } => resource_tool(&tool, &args),
         Command::Genstrings { args } => xkit::genstrings::run(&args).map_err(anyhow::Error::from),
         Command::Ds { cmd } => ds(cmd).await,
@@ -1626,7 +1638,10 @@ fn installed_sdk() -> Option<PathBuf> {
     sdk::DarwinSDK::current()
         .ok()
         .flatten()
-        .and_then(|installed| sdk::iphoneos_sdk(&installed.bundle).ok())
+        .and_then(|installed| {
+            sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).ok()
+        })
+        .map(|paths| paths.sdk)
 }
 
 /// Generate the stubs a Mach interface definition describes: what a project's
@@ -1968,6 +1983,24 @@ fn find_tool(tool: &str) -> Result<()> {
     Ok(())
 }
 
+/// Companion binaries dispatch one command; spawned build tools need the
+/// complete frontend so a standalone xcodebuild can launch xcode-select, etc.
+fn build_tool_program() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    if exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| TOOLS.contains(&name))
+    {
+        let frontend = exe.with_file_name("xtool");
+        if !frontend.is_file() {
+            anyhow::bail!("build tools require xtool beside {}", exe.display());
+        }
+        return Ok(frontend);
+    }
+    Ok(exe)
+}
+
 async fn project(cmd: ProjectCmd) -> Result<()> {
     match cmd {
         ProjectCmd::List { path } => {
@@ -2104,7 +2137,7 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 tools: &tools,
                 // The build's tool steps spawn this binary at each tool's
                 // own name: the same frontends a person runs from a shell.
-                tool_program: std::env::current_exe().ok(),
+                tool_program: Some(build_tool_program()?),
             })?;
 
             // An app extension is built to live inside an app, so signing,

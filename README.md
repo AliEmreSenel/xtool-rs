@@ -126,7 +126,7 @@ and `run` when the subcommand is left off.
 
 `cargo install` puts the Xcode tools xtool implements on `PATH` as binaries of
 their own — `xcodebuild`, `actool`, `metal`, `metallib`, `ibtool`, `mig`,
-`xcstringstool`, `xcrun` — each answering the way `xtool <tool>` does, so a
+`xcstringstool`, `xcrun`, `xcode-select`, `sw_vers` — each answering the way `xtool <tool>` does, so a
 build script that runs `xcodebuild -project App.xcodeproj` runs xtool's build.
 `xcrun` carries `-sdk`, `--find`, the SDK answers and the tool run: `xcrun
 -sdk iphoneos actool …` compiles, `xcrun --find xcodebuild` answers the binary
@@ -150,6 +150,17 @@ build scripts receive the same `DEVELOPER_DIR` and `xcode-select` command.
 The Linux cross-toolset and runtime overlays still come from the installed
 Darwin Swift SDK. SwiftPM's SDK registration and SDK version pool remain
 managed by `xtool sdk`.
+
+`sw_vers` and `xtool sw_vers` report the host's product name, version and
+build using the familiar no-argument output or `-productName`,
+`-productVersion`, `-buildVersion` and `-productVersionExtra`. On macOS these
+come from the system's `SystemVersion.plist`. On Linux, the name/version come
+from `os-release`, with `BUILD_ID` or the kernel release providing the build.
+Rolling releases can use `BUILD_ID` as their version. Set
+`XTOOL_SYSTEM_VERSION_PLIST=/path/to/SystemVersion.plist` to explicitly provide
+Apple-style metadata to compatibility scripts. Target SDK versions are not
+reported as host OS versions. Both host commands are available on build-script
+`PATH` and through `xcrun`.
 
 `dev build` writes `./xtool/<Product>.app`, and `--ipa` writes
 `./xtool/<Product>.ipa` beside it, matching upstream's layout. `dev run` zips to

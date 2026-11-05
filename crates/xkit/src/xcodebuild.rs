@@ -2429,7 +2429,10 @@ impl<'a> Context<'a> {
         // package's build compiles the targets of its dependencies too, from
         // their roots. A path package is the project's own directory, and is
         // left untouched.
-        let exe = std::env::current_exe()?;
+        let exe = match &self.tool_program {
+            Some(program) => program.clone(),
+            None => std::env::current_exe()?,
+        };
         if root.starts_with(&self.packages) {
             resourcetools::install_all(&self.packages.join("checkouts"), &exe)?;
         }
@@ -3503,7 +3506,11 @@ impl<'a> Context<'a> {
         // to a strings file. A project's script phase runs it to refresh the
         // strings file the repo keeps, and xtool carries the scan: the shim
         // runs this build's own, so the keys come from the project's sources.
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = self
+            .tool_program
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+        {
             let exe = quote(&exe);
             let script = format!("#!/bin/sh\nexec {exe} __genstrings \"$@\"\n", exe = exe);
             write_script(&self.bin.join("genstrings"), &script)?;
@@ -3533,7 +3540,11 @@ impl<'a> Context<'a> {
         // The Mach Interface Generator is a tool of the macOS toolchain, and a
         // project's `.defs` build rule runs it by name. xtool generates the
         // same stubs itself, so the rule finds a `mig`.
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = self
+            .tool_program
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+        {
             let exe = quote(&exe);
             let script = format!("#!/bin/sh\nexec {exe} mig \"$@\"\n", exe = exe);
             write_script(&self.bin.join("mig"), &script)?;
@@ -3544,7 +3555,7 @@ impl<'a> Context<'a> {
             for tool in resourcetools::TOOLS
                 .iter()
                 .chain(std::iter::once(&"xcodebuild"))
-                .chain(std::iter::once(&"xcode-select"))
+                .chain(["xcode-select", "sw_vers"].iter())
             {
                 let script = format!("#!/bin/sh\nexec {exe} {tool} \"$@\"\n", exe = exe);
                 write_script(&self.bin.join(tool), &script)?;
