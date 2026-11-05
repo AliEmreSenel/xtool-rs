@@ -106,6 +106,7 @@ settings set target.memory-module-load-level minimal
 settings set target.preload-symbols false
 settings set target.process.memory-cache-line-size 16384
 settings set symbols.enable-external-lookup false
+settings set symbols.enable-lldb-index-cache true
 target create --sysroot <sdk> /path/to/local/App.app/AppExecutable
 process connect connect://127.0.0.1:12345
 register read pc sp x30
@@ -121,17 +122,21 @@ the iPhoneOS SDK of the installed Darwin SDK bundle, the same one a build
 links against.
 
 The settings are what a userspace tunnel needs. Linux LLDB has no Xcode to
-search, so without `--sysroot` it reports `SDK Path: <unable to locate SDK>`,
-finds no on-disk dyld shared cache, and reads every system library out of the
-device's memory instead. Its default 512-byte memory cache line turns that
-into thousands of round trips against the device's 16 KiB page, and on Linux
-`symbols.enable-external-lookup` is on, so every library without debug info
-also asks debuginfod for it. Measured on the paired iPhone 13 (iOS 27.0) for a
-launch-to-`main`-to-detach session of a 230-library app, one build both rows:
+search, so it reports `SDK Path: <unable to locate SDK>`, finds no on-disk dyld
+shared cache, and reads every system library out of the device's memory
+instead. `--sysroot` names the SDK for the expression evaluator and does not
+stop those reads: a modern iPhoneOS SDK carries `.tbd` stubs and headers, no
+Mach-O whose `LC_UUID` can match a loaded binary. Its default 512-byte memory
+cache line turns the reads into thousands of round trips against the device's
+16 KiB page, and on Linux `symbols.enable-external-lookup` is on, so every
+library without debug info also asks debuginfod for it. Measured on the paired
+iPhone 13 (iOS 27.0) for a launch-to-`main`-to-detach session of a 230-library
+app, one build both rows:
 
 ```text
-cache line 512, no sysroot    connect 8.2 s   to main 39.8 s   48.3 s
-cache line 16 KiB, sysroot    connect 0.9 s   to main 35.2 s   36.3 s
+cache line 512, no sysroot     connect 8.2 s   to main 39.8 s   48.3 s
+cache line 16 KiB, sysroot     connect 0.9 s   to main 35.2 s   36.3 s
+the same, warm index cache     connect 0.9 s   to main 31.3 s   32.4 s
 ```
 
 The tunnel's cost is the round trips LLDB chooses to make, and the cache line
@@ -146,12 +151,24 @@ piece, LLDB negotiates `QEnableCompression:type:zlib-deflate` with debugserver
 by itself, and SDK lookup is not it either: `platform select remote-ios` takes
 0.15 s and performs no file system search on Linux.
 
-What the session still spends on the wire is symbols it cannot resolve
-locally: 1334 `qSymbol` requests, 667 of them for `dispatch_queue_offsets`,
-which debugserver will not answer on iOS 27, so LLDB asks again on every stop.
-At the 16 KiB cache line they fit inside that 0.86 s. A local copy of the
-device's shared cache would remove the system-library reads too; the app's own
-symbols, source and breakpoints need neither.
+What the wire traffic inside `connect` is: system libraries LLDB has no local
+copy of. The `--sysroot` above carries `.tbd` stubs and headers, no Mach-O
+whose `LC_UUID` can match a loaded binary, so the reads continue and the
+sysroot's real job is the expression evaluator. What would remove them is a
+directory tree of the device's own dylibs - Linux LLDB cannot unpack a raw
+shared cache - pulled from the device's `com.apple.dt.fetchsymbols` service and
+named with `platform select remote-ios --sysroot <dir>`; xtool does not
+implement that fetch. The `qSymbol` loop is one-sided and cheap: debugserver
+asks LLDB for `dispatch_queue_offsets`, LLDB on Linux has no `libdispatch`
+symbol to answer with, and it never caches a failed lookup, so it re-fires the
+probe on every module-load event - 667 probes and 667 empty answers, inside
+that 0.86 s. The last free win is on disk:
+`symbols.enable-lldb-index-cache true` keeps the symbol tables LLDB reads out
+of device memory, and a later session of the same device parses them from
+files. Measured in interleaved pairs against the session above: 32.4 s and
+37.6 s with the cache warm, 37.0 s and 40.8 s without it, 36.7 s for the first
+session after a cleared cache. The app's own symbols, source and breakpoints
+need none of this.
 
 On this host, the existing Swift LLDB is `/usr/lib/swift/usr/bin/lldb`. It
 needs the already installed Python 3.12 runtime:
