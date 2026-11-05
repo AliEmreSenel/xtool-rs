@@ -7,37 +7,19 @@
 //! `<base>.nib`, and `com.apple.xcode.tools.ibtool.storyboard.compiler`
 //! compiles a storyboard to `<base>.storyboardc` in the directory
 //! `--compilation-directory` names; `--output-partial-info-plist` writes the
-//! keys the build merges into the bundle's plist, and the measure over 79
-//! iOS compiles is the empty dict: an iOS interface adds no bundle keys.
+//! extra keys the build merges into the bundle's plist. This compiler adds
+//! no bundle keys for an interface resource.
 //!
-//! The object model is the document's own: every element with an `id` is an
-//! archived object, its class from the element's name - a `viewController`
-//! is a `UIViewController`, a `label` a `UILabel` - its custom class beside
-//! it as `UIClassName`, its attributes as properties, and every `<outlet>`,
-//! `<action>` and `<segue>` a `UIRuntimeOutletConnection` of `UISource` and
-//! `UIDestination`. The archive's root dict carries the measured iOS keys:
-//! the top-level objects, the connections, every object, the nib's name and
-//! the LNE version. A storyboard is split by its scenes: the entry-point
-//! scene and every scene a caller can instantiate get a nib named for the
-//! scene's identifier - the `storyboardIdentifier`, else `<Class>-<id>` -
-//! a scene's root view gets `<controller-id>-view-<view-id>.nib`, a scene
-//! embedded by a relationship segue rides inside the entry point's nib, and
-//! a `viewControllerPlaceholder` is an external reference the `.storyboardc`'s
-//! Info.plist names. The Info.plist carries the keys measured in Apple's
-//! compiled bundles, and every nib is a real archive: the class table, the
-//! pool, the token stream and the header [`crate::nib`] reads back.
+//! Runtime objects are encoded with UIKit's NSCoder keys and value types,
+//! rather than XML attribute names. `objects` contains that mapping, checked
+//! against nibs Xcode compiles. Outlets, events and segue templates
+//! are separate objects with references to their source and destination.
+//! Storyboard scene placeholders receive their controller through an outlet;
+//! scene metadata and segue destinations use the emitted nib identifiers.
 //!
-//! The record framing inside the object stream is the measured one: a
-//! record names its class by a pool index, stands its properties as key
-//! and value, key and value, and ends on the number zero ([`crate::nib`]
-//! for the measurement over Apple's own compiled iOS archives). The pool
-//! opens with the measured prefix, so the stream's markers - the reference
-//! behind "UINibName", the inline string behind "UINibKeyValuePairsKey" -
-//! land at their measured positions, and the class table opens with the
-//! classes the encoder knows; every archive this compiles rebuilds byte
-//! for byte under the grammar [`crate::nib`] reads. A construct the model
-//! cannot read fails naming its file - the wall stands at the construct,
-//! not behind the tool.
+//! The binary encoding is the counted object, key, value and class tables in
+//! [`crate::nib`]. A valid binary container and a valid UIKit object graph are
+//! separate requirements; a reader/writer round trip only tests the former.
 
 use std::path::Path;
 
@@ -45,15 +27,16 @@ use plist::{Dictionary, Value};
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
-use crate::nib::{self, Object, Value as ArchiveValue};
+use crate::nib;
+mod objects;
 use crate::plistx;
 use crate::{Error, Result};
+use objects::{archive, archive_scene};
 
 /// The compiler's own version.
 pub const IBTOOL_VERSION: &str = "ibtool version xtool-1.0\n";
 
-/// The plist a compile leaves for the bundle, measured on every iOS
-/// compile: an interface adds no bundle keys, so the dict is empty.
+/// The partial bundle plist: this compiler adds no interface-specific keys.
 const EMPTY_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -103,6 +86,7 @@ struct Invocation<'a> {
     directory: Option<&'a str>,
     link: Option<&'a str>,
     partial: Option<&'a str>,
+    module: Option<&'a str>,
     inputs: Vec<&'a str>,
 }
 
@@ -112,6 +96,7 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
         directory: None,
         link: None,
         partial: None,
+        module: None,
         inputs: Vec::new(),
     };
     let mut at = 0;
@@ -123,6 +108,7 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
                 .get(at + 1)
                 .ok_or_else(|| Error::msg(format!("ibtool: {arg} needs a value")))?;
             match arg {
+                "--module" => inv.module = Some(value),
                 "--compile" => inv.compile = Some(value),
                 "--compilation-directory" => inv.directory = Some(value),
                 "--link" => inv.link = Some(value),
@@ -179,7 +165,7 @@ pub fn run(args: &[String]) -> Result<()> {
                          a storyboard compiles to a .storyboardc inside it"
                     ))
                 })?;
-                compile_storyboard(path, Path::new(dir))?;
+                compile_storyboard(path, Path::new(dir), inv.module.unwrap_or(""))?;
             }
             "xib" => {
                 let out = inv.compile.ok_or_else(|| {
@@ -187,7 +173,7 @@ pub fn run(args: &[String]) -> Result<()> {
                         "ibtool needs --compile to compile {input}: a xib compiles to a .nib"
                     ))
                 })?;
-                compile_xib(path, Path::new(out))?;
+                compile_xib(path, Path::new(out), inv.module.unwrap_or(""))?;
             }
             // The postprocessor's input: a compiled bundle. xtool writes
             // the deployed form, so the bundle stands; a bundle that is
@@ -452,246 +438,9 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// Every element with an `id` under the root, in document order: the
-/// archive's graph.
-fn collect<'a>(root: &'a El, out: &mut Vec<&'a El>) {
-    if root.id().is_some() && root.name != "document" {
-        out.push(root);
-    }
-    for child in &root.children {
-        collect(child, out);
-    }
-}
-
-/// The attributes that are not content: the ids and the class names ride
-/// as their own keys, and Xcode's design-time keys archive as properties.
-const SKIP: &[&str] = &[
-    "id",
-    "sceneMemberID",
-    "customModuleProvider",
-    "placeholderIdentifier",
-];
-
-/// Render one value element - a rect, a color, a string - as the inline
-/// string that carries it: its name, its attributes and its text.
-fn render(el: &El) -> String {
-    let mut out = el.name.clone();
-    for (k, v) in &el.attrs {
-        out.push(' ');
-        out.push_str(k);
-        out.push_str("=\"");
-        out.push_str(v);
-        out.push('"');
-    }
-    if !el.text.is_empty() {
-        out.push('>');
-        out.push_str(&el.text);
-    }
-    out
-}
-
-/// One archived object: its class, its custom class beside it, its
-/// attributes and value children as properties.
-fn record(el: &El) -> Object {
-    let class = class_of(el);
-    let mut properties = Vec::new();
-    if let Some(custom) = el.attr("customClass") {
-        properties.push((
-            "UIOriginalClassName".to_owned(),
-            ArchiveValue::Inline(class.clone()),
-        ));
-        properties.push((
-            "UIClassName".to_owned(),
-            ArchiveValue::String(custom.to_owned()),
-        ));
-    }
-    if let Some(module) = el.attr("customModule") {
-        properties.push((
-            "UIModuleName".to_owned(),
-            ArchiveValue::String(module.into()),
-        ));
-    }
-    if let Some(label) = el.attr("userLabel") {
-        properties.push(("UILabel".to_owned(), ArchiveValue::String(label.into())));
-    }
-    if let Some(proxy) = el.attr("placeholderIdentifier") {
-        properties.push((
-            "UIProxiedObjectIdentifier".to_owned(),
-            ArchiveValue::String(proxy.into()),
-        ));
-    }
-    // An attribute's value is a string of the pool: Apple's archives carry
-    // every name, class and selector in the pool, and so do these.
-    for (key, value) in &el.attrs {
-        if SKIP.contains(&key.as_str()) {
-            continue;
-        }
-        properties.push((key.clone(), ArchiveValue::String(value.clone())));
-    }
-    for child in &el.children {
-        if child.id().is_some() || child.name == "connections" || child.attr("key").is_none() {
-            continue;
-        }
-        let key = child.attr("key").unwrap_or_default().to_owned();
-        // A child that carries its key and its text is a string; a rect, a
-        // color and friends carry attributes of their own, and ride as the
-        // rendered string.
-        let value = if child.children.is_empty() && child.attrs.iter().all(|(k, _)| k == "key") {
-            ArchiveValue::String(child.text.clone())
-        } else {
-            ArchiveValue::Inline(render(child))
-        };
-        properties.push((key, value));
-    }
-    Object { class, properties }
-}
-
-/// One connection: the object it leaves, the object it reaches, and the
-/// name it carries - the outlet's property, the action's selector, the
-/// segue's identifier.
-fn connection(source: u32, dest: u32, el: &El) -> Object {
-    let named = el
-        .attr("property")
-        .or_else(|| el.attr("selector"))
-        .or_else(|| el.attr("identifier"))
-        .unwrap_or("");
-    Object {
-        class: "UIRuntimeOutletConnection".to_owned(),
-        properties: vec![
-            ("UISource".to_owned(), ArchiveValue::Reference(source)),
-            ("UIDestination".to_owned(), ArchiveValue::Reference(dest)),
-            (
-                "UIConnectionKind".to_owned(),
-                ArchiveValue::Inline(el.name.clone()),
-            ),
-            (
-                "UIConnectionName".to_owned(),
-                ArchiveValue::Inline(named.to_owned()),
-            ),
-        ],
-    }
-}
-
-fn array(items: Vec<u32>) -> Object {
-    Object {
-        class: "NSArray".to_owned(),
-        properties: items
-            .into_iter()
-            .map(|oid| ("UIArrayObject".to_owned(), ArchiveValue::Reference(oid)))
-            .collect(),
-    }
-}
-
-/// Build the archive of one unit: the roots' object graph, the connections
-/// that reach it, the arrays the root dict names.
-fn archive(name: &str, roots: &[&El]) -> nib::Archive {
-    let mut objects: Vec<&El> = Vec::new();
-    // A unit's top-level objects are its roots. `collect` takes a root and
-    // every element beneath it that carries an id, so a root's id is the
-    // graph's length plus one - the id it holds when its collection begins.
-    let mut top: Vec<u32> = Vec::new();
-    for root in roots {
-        top.push(objects.len() as u32 + 1);
-        collect(root, &mut objects);
-    }
-    // oid 0 is the root dict; the graph follows in document order, then the
-    // connections, then the arrays the dict names.
-    let oid_of = |id: &str| -> Option<u32> {
-        objects
-            .iter()
-            .position(|el| el.id() == Some(id))
-            .map(|i| i as u32 + 1)
-    };
-    let mut records: Vec<Object> = Vec::new();
-    // The root dict, filled once the arrays' ids are known: a placeholder
-    // stands in its place and is written last.
-    records.push(Object {
-        class: String::new(),
-        properties: Vec::new(),
-    });
-    for el in &objects {
-        records.push(record(el));
-    }
-    let mut connections = Vec::new();
-    for (index, el) in objects.iter().enumerate() {
-        let source = index as u32 + 1;
-        for conn in el.items("connections") {
-            let Some(dest) = conn.attr("destination").and_then(oid_of) else {
-                continue;
-            };
-            connections.push(connection(source, dest, conn));
-        }
-    }
-    let first_connection = records.len() as u32;
-    records.extend(connections);
-    // The connections run to this point; the lists the dict names follow.
-    let last = records.len() as u32;
-    let mut list_of = |items: Vec<u32>| {
-        records.push(array(items));
-        records.len() as u32 - 1
-    };
-    let graph: Vec<u32> = (1..=objects.len() as u32).collect();
-    let windows: Vec<u32> = objects
-        .iter()
-        .enumerate()
-        .filter(|(_, el)| el.name == "window")
-        .map(|(i, _)| i as u32 + 1)
-        .collect();
-    let connections = list_of((first_connection..last).collect());
-    let all = list_of(graph);
-    let top = list_of(top);
-    let windows = list_of(windows);
-    let empty = list_of(Vec::new());
-    // The root dict: the measured keys of Apple's iOS archives.
-    records[0] = Object {
-        class: "NSObject".to_owned(),
-        properties: vec![
-            (
-                "UINibTopLevelObjectsKey".to_owned(),
-                ArchiveValue::Reference(top),
-            ),
-            (
-                "UINibVisibleWindowsKey".to_owned(),
-                ArchiveValue::Reference(windows),
-            ),
-            (
-                "UINibConnectionsKey".to_owned(),
-                ArchiveValue::Reference(connections),
-            ),
-            ("UINibObjectsKey".to_owned(), ArchiveValue::Reference(all)),
-            (
-                "UINibKeyValuePairsKey".to_owned(),
-                ArchiveValue::Reference(empty),
-            ),
-            (
-                "UINibAccessibilityConfigurationsKey".to_owned(),
-                ArchiveValue::Reference(empty),
-            ),
-            (
-                "UINibTraitStorageListsKey".to_owned(),
-                ArchiveValue::Reference(empty),
-            ),
-            (
-                "UINibEncoderEmptyKey".to_owned(),
-                ArchiveValue::Reference(empty),
-            ),
-            (
-                "UIExternalObjectsTableForViewLoading".to_owned(),
-                ArchiveValue::Reference(empty),
-            ),
-            ("UINibName".to_owned(), ArchiveValue::Inline(name.into())),
-            (
-                "IBUINibLNEVersionKey".to_owned(),
-                ArchiveValue::Number(100000),
-            ),
-        ],
-    };
-    nib::build(&records)
-}
-
 /// Compile a xib: one archive of the document's objects, at the output the
 /// `--compile` flag names.
-fn compile_xib(input: &Path, out: &Path) -> Result<()> {
+fn compile_xib(input: &Path, out: &Path, module: &str) -> Result<()> {
     let doc = parse_xml(input)?;
     let roots: Vec<&El> = doc.items("objects").collect();
     if roots.is_empty() {
@@ -706,7 +455,7 @@ fn compile_xib(input: &Path, out: &Path) -> Result<()> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    write_nib(out, &archive(&name, &roots))
+    write_nib(out, &archive(&name, &roots, module))
 }
 
 /// Write one archive, creating the directory it lands in.
@@ -733,7 +482,7 @@ struct Scene<'a> {
 /// Compile a storyboard: the `.storyboardc` directory of its scenes, inside
 /// `dir` - the entry point's nib, every instantiable scene's nib, each root
 /// view's nib, and the Info.plist the compiled bundle carries.
-fn compile_storyboard(input: &Path, dir: &Path) -> Result<()> {
+fn compile_storyboard(input: &Path, dir: &Path, module: &str) -> Result<()> {
     let doc = parse_xml(input)?;
     let initial = doc.attr("initialViewController");
     let mut scenes = Vec::new();
@@ -790,6 +539,15 @@ fn compile_storyboard(input: &Path, dir: &Path) -> Result<()> {
     let mut names = Dictionary::new();
     let mut external = Dictionary::new();
     let mut entry: Option<String> = None;
+    let scene_names: Vec<_> = scenes
+        .iter()
+        .map(|scene| {
+            (
+                scene.controller.id().unwrap_or_default().to_owned(),
+                scene.identifier.clone(),
+            )
+        })
+        .collect();
     for scene in &scenes {
         let id = scene.controller.id().unwrap_or_default();
         let is_entry = initial == Some(id);
@@ -824,7 +582,7 @@ fn compile_storyboard(input: &Path, dir: &Path) -> Result<()> {
         let view = scene.controller.children.iter().find(|c| c.name == "view");
         write_nib(
             &out.join(format!("{}.nib", scene.identifier)),
-            &archive(&scene.identifier, &[scene.controller]),
+            &archive_scene(&scene.identifier, scene.controller, module, &scene_names),
         )?;
         names.insert(
             scene.identifier.clone(),
@@ -832,7 +590,10 @@ fn compile_storyboard(input: &Path, dir: &Path) -> Result<()> {
         );
         if let Some(view) = view {
             let stem = view_stem(scene, view);
-            write_nib(&out.join(format!("{stem}.nib")), &archive(&stem, &[view]))?;
+            write_nib(
+                &out.join(format!("{stem}.nib")),
+                &archive(&stem, &[view], module),
+            )?;
         }
     }
     let mut info = Dictionary::new();
@@ -945,60 +706,28 @@ mod tests {
         ]))
         .expect("compiles");
         let archive = nib::Archive::read(&std::fs::read(&out).expect("nib")).expect("reads");
-        let strings: Vec<String> = archive
-            .pool
+        let records = archive.records().unwrap();
+        assert_eq!(records[0].class, "NSObject");
+        assert!(records.iter().any(|r| r.class == "UITableViewCell"));
+        let label = records.iter().find(|r| r.class == "UILabel").unwrap();
+        let text = &label
+            .properties
             .iter()
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
-        // The classes, the keys, the custom class and the text, all of the
-        // document's content, ride in the archive.
-        for want in [
-            "UITableViewCell",
-            "UILabel",
-            "UIClassName",
-            "VLCLabelCell",
-            "Hello",
-            "titleLabel",
-            "UINibTopLevelObjectsKey",
-        ] {
-            assert!(strings.iter().any(|s| s == want), "{want} in the pool");
-        }
-        assert!(archive.objects >= 5, "objects counted: {}", archive.objects);
-        // The pool opens with the measured prefix, so the stream's markers
-        // stand at their measured positions.
-        let prefix: Vec<Vec<u8>> = archive.pool[..nib::STANDARD_POOL.len()].to_vec();
-        let want: Vec<Vec<u8>> = nib::STANDARD_POOL
+            .find(|(k, _)| k == "UIText")
+            .unwrap()
+            .1;
+        assert_eq!(archive.string(text), Some("Hello"));
+        let connection = records
             .iter()
-            .map(|s| s.as_bytes().to_vec())
-            .collect();
-        assert_eq!(prefix, want, "the pool opens with the measured prefix");
-        // The object stream reads as records, one per object, and rebuilds
-        // byte for byte from them.
-        let records = archive.records().expect("records");
-        assert_eq!(records.len() as u32, archive.objects);
-        assert_eq!(records[0].class, "NSObject", "the root dict stands first");
-        let mut pool = nib::Pool::new();
-        for s in &archive.pool {
-            pool.intern(&String::from_utf8_lossy(s));
-        }
-        assert_eq!(
-            nib::write_records(&records, &mut pool),
-            archive.obj,
-            "the stream rebuilds from its records"
-        );
-        // The class table opens with the standard classes, fixed: a
-        // record's class among them - NSObject, UIProxyObject - stands at
-        // its head place, not in the records' order.
-        let names: Vec<String> = archive
-            .classes
+            .find(|r| r.class == "UIRuntimeOutletConnection")
+            .unwrap();
+        let name = &connection
+            .properties
             .iter()
-            .map(|c| String::from_utf8_lossy(c).into_owned())
-            .collect();
-        let head: Vec<String> = nib::STANDARD_CLASSES
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(names[..head.len()], head[..], "the standard head");
+            .find(|(k, _)| k == "UILabel")
+            .unwrap()
+            .1;
+        assert_eq!(archive.string(name), Some("titleLabel"));
         // The partial plist an iOS compile leaves is the empty dict.
         assert_eq!(std::fs::read(&partial).expect("partial"), EMPTY_PLIST);
     }
@@ -1025,24 +754,24 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| match v {
-                    ArchiveValue::Reference(oid) => *oid as usize,
+                    crate::nib::Value::Reference(oid) => *oid as usize,
                     _ => panic!("the dict's {key} is not a reference"),
                 })
                 .expect(key);
             records[oid]
                 .properties
                 .iter()
+                .filter(|(k, _)| k == "UINibEncoderEmptyKey")
                 .map(|(_, v)| match v {
-                    ArchiveValue::Reference(oid) => *oid,
+                    crate::nib::Value::Reference(oid) => *oid,
                     _ => panic!("an array item is not a reference"),
                 })
                 .collect()
         };
-        // The ids: 1 File's Owner, 2 its outlet, 3 First Responder, 4 the
-        // cell, 5 the label, 6 the connection record. The top level is the
-        // three direct children of `objects` - the outlet's id is not one
-        // of them, the cell's is.
-        assert_eq!(items("UINibTopLevelObjectsKey"), [1, 3, 4]);
+        // IDs 1 and 2 are the proxies, 3 is the cell, 4 its label. The
+        // subviews array is 5 and the outlet connection is 6. Connections
+        // are separate runtime records, not XML nodes in the view graph.
+        assert_eq!(items("UINibTopLevelObjectsKey"), [1, 2, 3]);
         assert_eq!(
             items("UINibConnectionsKey"),
             [6],
@@ -1050,8 +779,8 @@ mod tests {
         );
         assert_eq!(
             items("UINibObjectsKey"),
-            [1, 2, 3, 4, 5],
-            "the graph is every element with an id"
+            [1, 2, 3, 4],
+            "the view graph excludes connection records"
         );
     }
 
