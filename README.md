@@ -104,6 +104,10 @@ xtool new [name]                  create a SwiftPM iOS project
 xtool dev build|run|build-server  build (and package) / build+install / editor build server
 xtool dev generate-xcode-project  write the Xcode project an editor opens
 xtool project list|info|build [path]   read and build a real .xcodeproj
+xtool xcodebuild -project <proj> [-scheme <s>] <action>
+                                  build an .xcodeproj, as xcodebuild
+xtool xcrun [-sdk <sdk>] [--find <tool>] <tool> [args…]
+                                  run an Xcode tool by name, as xcrun
 xtool devices [--usb|--network] [--no-wait]
 xtool install <path.ipa|.app>     upload through AFC and install
 xtool uninstall <bundleID>
@@ -119,6 +123,14 @@ xtool unpair [--udid <udid>]      forget this computer's pairing record
 
 Like upstream, `xtool auth`, `xtool sdk` and `xtool dev` run `login`, `install`
 and `run` when the subcommand is left off.
+
+`cargo install` puts the Xcode tools xtool implements on `PATH` as binaries of
+their own — `xcodebuild`, `actool`, `metal`, `metallib`, `ibtool`, `mig`,
+`xcstringstool`, `xcrun` — each answering the way `xtool <tool>` does, so a
+build script that runs `xcodebuild -project App.xcodeproj` runs xtool's build.
+`xcrun` carries `-sdk`, `--find` and the tool run: `xcrun -sdk iphoneos actool
+…` compiles, and `xcrun --find xcodebuild` answers the binary installed beside
+it.
 
 `dev build` writes `./xtool/<Product>.app`, and `--ipa` writes
 `./xtool/<Product>.ipa` beside it, matching upstream's layout. `dev run` zips to
