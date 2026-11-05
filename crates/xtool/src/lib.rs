@@ -63,7 +63,7 @@ pub async fn run_named(name: &str) -> Result<()> {
     version,
     about = "Cross-platform Xcode replacement",
     after_help = "Env: XTOOL_HOME, XTOOL_CACHE, XTOOL_LOCKDOWN_DIR, XTOOL_USBMUXD_SOCKET,\n\
-                  XTOOL_ANISETTE_URL, XTOOL_SWIFT, RUST_LOG"
+                  XTOOL_ANISETTE_URL, XTOOL_SWIFT, XTOOL_IPSW, XTOOL_LLDB, RUST_LOG"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -239,6 +239,11 @@ enum Command {
     Crash {
         #[command(subcommand)]
         cmd: CrashCmd,
+    },
+    /// Device system symbols, for function names in the debugger
+    Symbols {
+        #[command(subcommand)]
+        cmd: SymbolsCmd,
     },
     /// Debugger: attach to a running process, over the developer tunnel
     Debug {
@@ -634,6 +639,7 @@ pub async fn run() -> Result<()> {
         Command::Tunnel { conn } => tunnel(conn).await,
         Command::Rsd { conn } => rsd(conn).await,
         Command::Crash { cmd } => crash(cmd).await,
+        Command::Symbols { cmd } => symbols(cmd).await,
         Command::Debug { cmd } => debug(cmd).await,
         Command::Ddi { cmd } => ddi(cmd).await,
         Command::Profile { cmd } => profile(cmd).await,
@@ -1653,7 +1659,8 @@ async fn xcrun_cmd(args: &[String]) -> Result<()> {
     // exec: the tool's answer — its exit code and its streams — is xcrun's.
     use std::os::unix::process::CommandExt;
     let error = std::process::Command::new(&program).args(&args).exec();
-    Err(anyhow::Error::new(error)).with_context(|| format!("xcrun: cannot run {}", program.display()))
+    Err(anyhow::Error::new(error))
+        .with_context(|| format!("xcrun: cannot run {}", program.display()))
 }
 
 /// Run the C compiler a build script bakes into its `$CC`: the toolchain's
@@ -1686,7 +1693,8 @@ async fn cc_cmd(args: &[String]) -> Result<()> {
     let error = std::process::Command::new(&program)
         .args(&compiler_args)
         .exec();
-    Err(anyhow::Error::new(error)).with_context(|| format!("xcrun: cannot run {}", program.display()))
+    Err(anyhow::Error::new(error))
+        .with_context(|| format!("xcrun: cannot run {}", program.display()))
 }
 
 /// The platform a caller's `-isysroot` SDK path names: the SDK directory
@@ -1746,8 +1754,7 @@ fn show_sdk(what: &str, sdk_name: Option<&str>) -> Result<()> {
 /// where the caller's own `-target` and `-isysroot` land last and win, as
 /// in the build's clang shim.
 fn apple_clang_args(args: &[String], sdk_name: Option<&str>) -> Result<Vec<String>> {
-    let version =
-        std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_owned());
+    let version = std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_owned());
     let triple = match sdk_name {
         None | Some("iphoneos") => format!("arm64-apple-ios{version}"),
         Some("iphonesimulator") => format!("arm64-apple-ios{version}-simulator"),
@@ -1769,8 +1776,17 @@ fn apple_clang_args(args: &[String], sdk_name: Option<&str>) -> Result<Vec<Strin
     ];
     // A compile links nothing; a link must not reach the host's GNU ld.
     let compile = args.iter().any(|arg| {
-        ["-c", "-E", "-S", "-M", "-MM", "-fsyntax-only", "--print-search-dirs", "-###"]
-            .contains(&arg.as_str())
+        [
+            "-c",
+            "-E",
+            "-S",
+            "-M",
+            "-MM",
+            "-fsyntax-only",
+            "--print-search-dirs",
+            "-###",
+        ]
+        .contains(&arg.as_str())
     });
     if !compile {
         if let Some(linker) = paths.linker {
@@ -2386,6 +2402,16 @@ pub enum CrashCmd {
     },
 }
 
+/// The system binaries the debugger has no other way to name.
+#[derive(Subcommand)]
+enum SymbolsCmd {
+    /// Download the device's dyld shared cache and explode it into a sysroot
+    Pull {
+        #[command(flatten)]
+        conn: Connection,
+    },
+}
+
 /// The manifest's services, on their exact iOS 17+ names (measured on
 /// iPhone 13 / iOS 27.0). The crash reports, the staged files and the
 /// install channel all live behind them.
@@ -2395,6 +2421,20 @@ const SVC_INSTALLATION: &str = "com.apple.mobile.installation_proxy.shim.remote"
 /// The debugger is not in the manifest (measured iOS 27.0): the RSD
 /// `connect` request is the only door it has.
 const SVC_DEBUGPROXY: &str = "com.apple.internal.dt.remote.debugproxy";
+/// The system symbols service is not in the manifest (measured iOS 27.0):
+/// the lockdown shim's StartService is the only door it has, the way the
+/// debugger's RSD `connect` is the debugproxy's.
+const SVC_FETCH_SYMBOLS: &str = "com.apple.dt.fetchsymbols";
+/// The manifest's lockdown shims, tried in order. They answer lockdown's
+/// StartService inside the tunnel, for services the manifest does not list.
+const SVC_LOCKDOWN_SHIMS: [&str; 2] = [
+    "com.apple.mobile.lockdown.remote.trusted",
+    "com.apple.mobile.lockdown.remote.full",
+];
+/// The symbols service's commands: `0000` asks for the file list, `1`
+/// selects one file; its index follows as four big-endian bytes.
+const LIST_FILES: [u8; 4] = 0x3030_3030u32.to_be_bytes();
+const GET_FILE: [u8; 4] = 1u32.to_be_bytes();
 
 /// Crash reports, over the developer tunnel. (Measured on iPhone 13 /
 /// iOS 27.0: the copy service is listed in the manifest, its socket is plain
@@ -2432,6 +2472,274 @@ async fn crash(cmd: CrashCmd) -> Result<()> {
             .await
         }
     }
+}
+
+/// The device's system binaries, for the debugger. The cache is gigabytes:
+/// a part already on disk with the announced size is not fetched again.
+async fn symbols(cmd: SymbolsCmd) -> Result<()> {
+    match cmd {
+        SymbolsCmd::Pull { conn } => {
+            let udid = conn.target()?;
+            let dir = on_device(move || pull_symbols(udid.as_deref())).await?;
+            on_device(move || explode_cache(&dir)).await
+        }
+    }
+}
+
+/// The download. The service is not in the manifest (measured iOS 27.0), so
+/// the lockdown shim's StartService opens it, and every command needs a
+/// fresh service connection — the reference client's client reconnects for each
+/// file the same way.
+fn pull_symbols(udid: Option<&str>) -> XResult<PathBuf> {
+    use std::io::{Read, Write};
+    let mut client = mobdev::Lockdown::connect(udid)?;
+    let version = client.string_or("ProductVersion", "0.0");
+    let build = client.string_or("BuildVersion", "0.0");
+    let udid = client.udid().to_owned();
+    let record = mobdev::pairing::PairRecord::load(&udid)?
+        .ok_or_else(|| Error::msg("the device is not paired with this machine"))?;
+    let dir = symbols_dir(&version, &build)?;
+    std::fs::create_dir_all(&dir)?;
+    eprintln!("symbols: iOS {version} ({build}) -> {}", dir.display());
+    with_tunnel(Some(udid.as_str()), &mut |net, rsd| {
+        let files = {
+            let (port, tls) = start_symbols_service(net, rsd)?;
+            let mut stream = service_stream(net, port, tls, &record)?;
+            stream.write_all(&LIST_FILES)?;
+            stream.flush()?;
+            read_ack(&mut stream, &LIST_FILES)?;
+            symbol_file_list(&mut stream)?
+        };
+        eprintln!("symbols: {} files", files.len());
+        for (index, name) in files.iter().enumerate() {
+            let Some(file_name) = Path::new(name).file_name() else {
+                continue;
+            };
+            let path = dir.join(file_name);
+            let (port, tls) = start_symbols_service(net, rsd)?;
+            let mut stream = service_stream(net, port, tls, &record)?;
+            stream.write_all(&GET_FILE)?;
+            stream.flush()?;
+            read_ack(&mut stream, &GET_FILE)?;
+            stream.write_all(&(index as u32).to_be_bytes())?;
+            stream.flush()?;
+            let mut size = [0u8; 8];
+            stream.read_exact(&mut size)?;
+            let size = u64::from_be_bytes(size);
+            if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
+                eprintln!("symbols: {name} {}, already downloaded", mib(size));
+                continue;
+            }
+            let mut file = std::fs::File::create(&path)?;
+            copy_exact(&mut stream, &mut file, size, name)?;
+            eprintln!("symbols: {name} {}", mib(size));
+        }
+        Ok(())
+    })?;
+    Ok(dir)
+}
+
+/// The door to a service the manifest does not list: the lockdown shim
+/// answers lockdown's StartService inside the tunnel, and its answer names
+/// the port and whether the service's stream needs the pairing TLS.
+fn start_symbols_service(net: &mut mobdev::tunnel::Net, rsd: &Rsd) -> XResult<(u16, bool)> {
+    use xkit::plistx::{self, DictExt};
+    let mut shim = open_shim(net, rsd)?;
+    let request = plistx::dict_with(|d| {
+        d.insert("Label".into(), plist::Value::from(mobdev::LABEL));
+        d.insert("Request".into(), plist::Value::from("StartService"));
+        d.insert("Service".into(), plist::Value::from(SVC_FETCH_SYMBOLS));
+    });
+    mobdev::send_frame(&mut shim, &plistx::encode_xml(&request)?)?;
+    let reply = mobdev::recv_plist(&mut shim)?;
+    let answer = plistx::expect_dict(reply)?;
+    if let Some(name) = answer.str("Error") {
+        return Err(Error::Device {
+            name: name.to_owned(),
+            description: answer
+                .str("ErrorDescription")
+                .unwrap_or("no description")
+                .to_owned(),
+        });
+    }
+    let port = answer
+        .int("Port")
+        .ok_or_else(|| Error::msg("the shim's StartService answer has no port"))?
+        as u16;
+    Ok((port, answer.boolean("EnableServiceSSL").unwrap_or(false)))
+}
+
+/// The manifest's lockdown shim, tried in order.
+fn open_shim<'a>(net: &'a mut mobdev::tunnel::Net, rsd: &Rsd) -> XResult<mobdev::tunnel::Conn<'a>> {
+    for name in SVC_LOCKDOWN_SHIMS {
+        if let Ok(conn) = open_service(net, rsd, name) {
+            return Ok(conn);
+        }
+    }
+    Err(Error::msg("the device manifest has no lockdown shim"))
+}
+
+/// A stream that reads and writes. A trait object names one principal
+/// trait, so the pair needs a supertrait of its own.
+trait ReadWrite: std::io::Read + std::io::Write {}
+impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+/// The service's stream: plain, or TLS with the pairing record when the
+/// StartService answer asks for it.
+fn service_stream<'a>(
+    net: &'a mut mobdev::tunnel::Net,
+    port: u16,
+    tls: bool,
+    record: &mobdev::pairing::PairRecord,
+) -> XResult<Box<dyn ReadWrite + 'a>> {
+    let stream = net.connect(port)?;
+    if tls {
+        Ok(Box::new(mobdev::tls_connect(
+            stream,
+            record.root_cert_pem()?,
+            record.host_cert_pem()?,
+            record.root_key_pem()?,
+        )?))
+    } else {
+        Ok(Box::new(stream))
+    }
+}
+
+/// The answer to `0000`: the files the service will send, in the order its
+/// `1` command counts them.
+fn symbol_file_list(stream: &mut impl std::io::Read) -> XResult<Vec<String>> {
+    use xkit::plistx::DictExt;
+    Ok(mobdev::recv_plist(stream)?
+        .as_dictionary()
+        .and_then(|files| files.array("files"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|file| file.as_string())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The service answers each command by echoing its four bytes.
+fn read_ack(stream: &mut impl std::io::Read, want: &[u8; 4]) -> XResult<()> {
+    let mut ack = [0u8; 4];
+    stream.read_exact(&mut ack)?;
+    if &ack != want {
+        return Err(Error::msg(format!(
+            "the symbols service answered {ack:02x?} to {want:02x?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Copy `size` bytes, reporting every 64 MiB: the cache is gigabytes and a
+/// tunnel is not instant.
+fn copy_exact(
+    reader: &mut impl std::io::Read,
+    writer: &mut impl std::io::Write,
+    size: u64,
+    name: &str,
+) -> XResult<()> {
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut done = 0u64;
+    let mut shown = 0u64;
+    while done < size {
+        let want = std::cmp::min(buffer.len() as u64, size - done) as usize;
+        reader.read_exact(&mut buffer[..want])?;
+        writer.write_all(&buffer[..want])?;
+        done += want as u64;
+        if done - shown >= 64 << 20 {
+            shown = done;
+            eprintln!("symbols: {name} {} / {}", mib(done), mib(size));
+        }
+    }
+    Ok(())
+}
+
+/// A byte count as MiB, for the progress lines.
+fn mib(size: u64) -> String {
+    format!("{:.0} MiB", size as f64 / 1_048_576.0)
+}
+
+/// One system version's symbols: `$XTOOL_CACHE/symbols/<version>-<build>`.
+/// The cache is gigabytes; a full disk is why the directory is the cache.
+fn symbols_dir(version: &str, build: &str) -> XResult<PathBuf> {
+    Ok(paths::cache()?
+        .join("symbols")
+        .join(format!("{version}-{build}")))
+}
+
+/// The exploded sysroot for the attached device, once `symbols pull` has
+/// produced one. Real binaries name the system's functions and the
+/// debugger's expressions resolve against them; the SDK's stubs do neither,
+/// so this wins when it exists.
+fn symbols_sysroot(udid: Option<&str>) -> Option<PathBuf> {
+    let mut client = mobdev::Lockdown::connect(udid).ok()?;
+    let version = client.string_or("ProductVersion", "0.0");
+    let build = client.string_or("BuildVersion", "0.0");
+    let sysroot = symbols_dir(&version, &build).ok()?.join("sysroot");
+    sysroot.is_dir().then_some(sysroot)
+}
+
+/// Explode the cache with `ipsw`: every dylib the shared cache holds lands
+/// at its system path, and LLDB reads function names from the result.
+fn explode_cache(dir: &Path) -> XResult<()> {
+    use std::process::Stdio;
+    let ipsw = std::env::var_os("XTOOL_IPSW")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ipsw"));
+    let cache = cache_base(dir)?;
+    let sysroot = dir.join("sysroot");
+    println!("sysroot: {}", sysroot.display());
+    let status = std::process::Command::new(&ipsw)
+        .args(["dyld", "extract", "--all", "-o"])
+        .arg(&sysroot)
+        .arg(&cache)
+        // ipsw prints one line per dylib: thousands of them.
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|e| {
+            Error::msg(format!(
+                "cannot run {} ({e}); install ipsw, or set $XTOOL_IPSW",
+                ipsw.display()
+            ))
+        })?;
+    if !status.success() {
+        return Err(Error::msg(format!(
+            "{} exited with {status}",
+            ipsw.display()
+        )));
+    }
+    // The cache's companion dyld belongs where the system has it.
+    let dyld = dir.join("dyld");
+    if dyld.is_file() {
+        std::fs::create_dir_all(sysroot.join("usr/lib"))?;
+        std::fs::copy(&dyld, sysroot.join("usr/lib/dyld"))?;
+    }
+    Ok(())
+}
+
+/// The file ipsw reads: iOS 17 split the cache into numbered parts and
+/// `.00` is the head of them; older systems ship one plain file.
+fn cache_base(dir: &Path) -> XResult<PathBuf> {
+    for name in ["dyld_shared_cache_arm64e.00", "dyld_shared_cache_arm64e"] {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let mut parts: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("dyld_shared_cache_arm64e."))
+        })
+        .collect();
+    parts.sort();
+    parts.into_iter().next().ok_or_else(|| {
+        Error::msg("the download has no dyld shared cache; run `xtool symbols pull`")
+    })
 }
 
 /// Debugger subcommands, over the developer tunnel's debugproxy.
@@ -2531,10 +2839,11 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
                     // The measured-fast setup as LLDB commands; `xtool debug
                     // lldb` applies them for you.
                     eprintln!("LLDB:");
+                    let sysroot = symbols_sysroot(udid.as_deref()).or_else(debugger_sysroot);
                     for line in lldb_setup_lines(
                         port,
                         Path::new("/path/to/App.app/Executable"),
-                        debugger_sysroot().as_deref(),
+                        sysroot.as_deref(),
                         true,
                     ) {
                         eprintln!("  {line}");
@@ -2604,15 +2913,11 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
             };
             let result = (|| -> Result<()> {
                 let listening = wait_for_listener(&mut server, &log_path)?;
+                let sysroot = symbols_sysroot(conn.udid.as_deref()).or_else(debugger_sysroot);
                 std::fs::write(
                     &script_path,
-                    lldb_setup_lines(
-                        listening,
-                        &executable,
-                        debugger_sysroot().as_deref(),
-                        launch.is_some(),
-                    )
-                    .join("\n")
+                    lldb_setup_lines(listening, &executable, sysroot.as_deref(), launch.is_some())
+                        .join("\n")
                         + "\n",
                 )?;
                 let (bin, pythonhome) = find_lldb(lldb.as_deref())?;
@@ -3183,10 +3488,40 @@ mod debug_cli_tests {
         ])
         .is_ok());
         assert!(Cli::try_parse_from([
-            "xtool", "debug", "lldb", "--attach", "1", "--executable", "/App"
+            "xtool",
+            "debug",
+            "lldb",
+            "--attach",
+            "1",
+            "--executable",
+            "/App"
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["xtool", "debug", "lldb", "--executable", "/App"]).is_err());
         assert!(Cli::try_parse_from(["xtool", "debug", "lldb", "--launch", "app"]).is_err());
+    }
+
+    #[test]
+    fn symbols_pull_takes_a_connection() {
+        assert!(Cli::try_parse_from(["xtool", "symbols", "pull"]).is_ok());
+    }
+
+    #[test]
+    fn symbol_list_reads_the_files_key() {
+        let reply = xkit::plistx::dict_with(|d| {
+            d.insert(
+                "files".into(),
+                plist::Value::Array(vec![
+                    plist::Value::from("dyld"),
+                    plist::Value::from("dyld_shared_cache_arm64e.01"),
+                ]),
+            );
+        });
+        let body = xkit::plistx::encode_xml(&reply).unwrap();
+        let stream = [&(body.len() as u32).to_be_bytes()[..], body.as_slice()].concat();
+        assert_eq!(
+            symbol_file_list(&mut &stream[..]).unwrap(),
+            ["dyld", "dyld_shared_cache_arm64e.01"]
+        );
     }
 }

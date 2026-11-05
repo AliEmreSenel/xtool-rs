@@ -118,6 +118,12 @@ Use the exact executable that was installed so addresses and symbols match.
 The server prints these commands when it starts, naming the `<sdk>` it found:
 the iPhoneOS SDK of the installed Darwin SDK bundle, the same one a build
 links against.
+After `xtool symbols pull` it names the device's own exploded system
+instead (System symbols below) — real Mach-O, what system function names
+need.
+After `xtool symbols pull` it names the device's own exploded system
+instead (System symbols below) — real Mach-O, what system function names
+need.
 
 One command runs all of it:
 
@@ -202,11 +208,10 @@ complete + preload-symbols true    connect 0.93 s   to main 89.6 s
 
 `minimal` and `preload-symbols false` change nothing you can see and cost
 time, so the printout leaves LLDB's module-load settings at their
-defaults. Real system symbols need the device's system binaries on the
-host: `com.apple.dt.fetchsymbols` streams them (~1-2 GB, iOS 27 protocol
-unverified), and a Linux LLDB additionally needs the dyld shared cache
-exploded into a dylib tree before `--sysroot` can use it. xtool
-implements neither.
+defaults. The system's own function names need the device's system
+binaries on the host: `xtool symbols pull` streams them and explodes the
+shared cache into a sysroot (System symbols below), and `xtool debug lldb`
+passes that sysroot to LLDB when it exists.
 
 On this host, the existing Swift LLDB is `/usr/lib/swift/usr/bin/lldb`. It
 needs the already installed Python 3.12 runtime:
@@ -217,7 +222,69 @@ LD_LIBRARY_PATH="$HOME/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu/l
   /usr/lib/swift/usr/bin/lldb
 ```
 
+`xtool debug lldb` runs that LLDB for you. Measured with it on iOS 27.0:
+the Swift expression evaluator works at a stopped process — `e 1+1`
+evaluates, `e import Foundation` compiles, `e (int)$x0` at `main` reads
+`argc`, `po "hello"` prints a `String`. The distro's LLDB 23 (and every
+LLDB 22+) starts no evaluator at all over a userspace tunnel
+(`HostInfoError: Error while searching for SDK`), so `xtool debug lldb`
+prefers the toolchain's 21 and warns about the rest. Keep
+`target.swift-sdk-path` at its default (empty): pointing it at the 27.1
+SDK artifactbundle segfaults the toolchain's 6.4.2 expression engine.
+
+### System symbols
+
+The system's function names come from the device's own binaries:
+
+```sh
+xtool symbols pull
+```
+
+The command downloads the device's `dyld` and dyld shared cache parts over
+its `com.apple.dt.fetchsymbols` service, saves them under
+`$XTOOL_CACHE/symbols/<version>-<build>/`, and explodes the cache with
+`ipsw` into the `sysroot/` directory there: the system's real dylibs at
+their system paths. `xtool debug lldb`, and the `debug server` printout,
+pass that directory to LLDB's `--sysroot` when it exists — system frames
+then carry function names — and fall back to the iPhoneOS SDK's `.tbd`
+stubs when it does not.
+
+The download is gigabytes and the exploded tree is more, so the cache must
+sit on a full disk: `XTOOL_CACHE=/path/on/a/large/disk xtool symbols pull`
+(the exploded tree costs several times the ~1 GiB download; keep ~15 GiB
+free). A cache part already on disk with the announced size is not
+fetched again, so an interrupted pull resumes; progress prints every
+64 MiB. `ipsw` must be on `PATH` (`$XTOOL_IPSW` overrides it). The service
+lives behind the developer tunnel, so it needs the mounted developer image
+and a USB connection like every other developer service.
+
 ### App console
+
+### System symbols
+
+The system's function names come from the device's own binaries:
+
+```sh
+xtool symbols pull
+```
+
+The command downloads the device's `dyld` and dyld shared cache parts
+over its `com.apple.dt.fetchsymbols` service, saves them under
+`$XTOOL_CACHE/symbols/<version>-<build>/`, and explodes the cache with
+`ipsw` into the `sysroot/` directory there: the system's real dylibs at
+their system paths. `xtool debug lldb`, and the `debug server` printout,
+pass that directory to LLDB's `--sysroot` when it exists — system frames
+then carry function names — and fall back to the iPhoneOS SDK's `.tbd`
+stubs when it does not.
+
+The download is gigabytes and the exploded tree is more, so the cache
+must sit on a full disk: `XTOOL_CACHE=/path/on/a/large/disk xtool symbols
+pull` (keep ~15 GiB free). A cache part already on disk with the
+announced size is not fetched again, so an interrupted pull resumes;
+progress prints every 64 MiB. `ipsw` must be on `PATH` (`$XTOOL_IPSW`
+overrides it). The service lives behind the developer tunnel, so it needs
+the mounted developer image and a USB connection like every other
+developer service.
 
 Capture an app's real stdout/stderr, including early startup output:
 
