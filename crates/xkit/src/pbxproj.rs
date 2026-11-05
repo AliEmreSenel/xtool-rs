@@ -15,9 +15,14 @@
 //! one above it and `$(VAR)` expanding against the result. A layer that repeats
 //! its own name asks for the same thing `$(inherited)` does, and is merged so.
 //!
-//! Not modelled: `PBXFileSystemSynchronizedRootGroup` (Xcode 16 folder
-//! references) and conditional setting assignments (`KEY[sdk=…]`). A project
-//! that uses them builds from what the model does see, never from a guess.
+//! A `PBXFileSystemSynchronizedRootGroup` (Xcode 16 folder references) is
+//! modelled for the sources phase, which its membership feeds: a synced
+//! folder compiles as a whole, and its exception sets remove paths from a
+//! synced target's membership and add them for a target the folder is not
+//! synced into ([`Target::sources`]). Resources from a synced folder, and
+//! conditional setting assignments (`KEY[sdk=…]`), are not modelled. A
+//! project that uses them builds from what the model does see, never from
+//! a guess.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -857,7 +862,8 @@ impl<'a> Target<'a> {
             settings.built_products(),
             settings.developer_dir(),
         );
-        self.files(PhaseKind::Sources, &locator)
+        let mut sources: Vec<Source> = self
+            .files(PhaseKind::Sources, &locator)
             .into_iter()
             .filter(|(file, _)| file.file_type().is_compilable())
             .filter_map(|(file, build_file)| {
@@ -879,7 +885,79 @@ impl<'a> Target<'a> {
                         .unwrap_or_default(),
                 })
             })
-            .collect()
+            .collect();
+        // Xcode 16's synchronized folders carry the bulk of a target's
+        // membership, and the sources phase lists only what the developer
+        // pulled out of the folder. The two lists meet without a collision.
+        for source in self.synchronized_sources() {
+            if !sources.iter().any(|listed| listed.path == source.path) {
+                sources.push(source);
+            }
+        }
+        sources
+    }
+
+    /// The sources Xcode 16's synchronized folders bring to this target.
+    ///
+    /// A folder the target lists in `fileSystemSynchronizedGroups` joins the
+    /// build as a whole: every compilable file under its path compiles, and
+    /// the paths its exception set for this target names stay out. A folder
+    /// the target does not list adds nothing on its own — only the files its
+    /// exception set for this target names, which Xcode puts into the
+    /// target's membership exactly as the developer checked them. One app's
+    /// notification extension compiles one class out of the app's folder
+    /// this way: in its own module, so its sources name the class with no
+    /// import to write.
+    fn synchronized_sources(&self) -> Vec<Source> {
+        let listed = strings(self.dict, "fileSystemSynchronizedGroups");
+        let mut out = Vec::new();
+        for (id, value) in self.project.objects.iter() {
+            let Some(group) = value.as_dictionary() else {
+                continue;
+            };
+            if group.str("isa") != Some("PBXFileSystemSynchronizedRootGroup") {
+                continue;
+            }
+            let Some(path) = group.str("path") else {
+                continue;
+            };
+            let root = self.project.src_root.join(path);
+            // The exception sets naming this target: what stays out of a
+            // synced folder, and the whole membership a folder outside the
+            // target's list brings.
+            let mut named = Vec::new();
+            for ex_id in strings(group, "exceptions") {
+                let Some(exceptions) = self.project.object(&ex_id) else {
+                    continue;
+                };
+                if exceptions.str("target") != Some(self.id()) {
+                    continue;
+                }
+                named.extend(
+                    strings(exceptions, "membershipExceptions")
+                        .into_iter()
+                        .map(|file| root.join(file)),
+                );
+            }
+            let paths: Vec<PathBuf> = if listed.iter().any(|group_id| group_id == id) {
+                walk_files(&root)
+                    .into_iter()
+                    .filter(|path| !named.iter().any(|kept| kept == path))
+                    .collect()
+            } else {
+                named
+            };
+            out.extend(paths.into_iter().filter_map(|path| {
+                let kind = file_type_of(&path);
+                kind.is_compilable()
+                    .then(|| Source {
+                        path,
+                        kind,
+                        compiler_flags: Vec::new(),
+                    })
+            }));
+        }
+        out
     }
 
     /// What the frameworks phase links: system frameworks and code on disk.
@@ -2187,6 +2265,38 @@ pub fn file_type_of(path: &Path) -> FileType {
     FileType::from_pbx(None, &name)
 }
 
+/// Every file under a directory, depth first. A directory the file system
+/// will not read — one a synchronized folder names that is not on disk —
+/// holds nothing.
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// The strings of a key's array, empty when it names none.
+fn strings(dict: &Dictionary, key: &str) -> Vec<String> {
+    dict.array(key)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|value| value.as_string())
+        .map(|name| name.to_owned())
+        .collect()
+}
+
 /// A `PBXBuildRule`: the script a target says builds a kind of file.
 pub struct Rule<'a> {
     dict: &'a Dictionary,
@@ -3042,6 +3152,157 @@ mod tests {
         assert_eq!(shell_words("a b\tc"), ["a", "b", "c"]);
         assert_eq!(shell_words("\"/a b\" /c"), ["/a b", "/c"]);
         assert_eq!(shell_words("   "), Vec::<String>::new());
+    }
+
+    /// A project of Xcode 16's shape: the app compiles its whole `Folder`,
+    /// less the two paths its exception set removes, and the extension —
+    /// which lists no synced folder — compiles the one file its exception
+    /// set for it puts into the extension's membership.
+    const SYNCED: &str = r#"
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		AA01 = {
+			isa = PBXProject;
+			attributes = {};
+			buildConfigurationList = AA10;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = AA20;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA02, AA03);
+		};
+		AA02 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA10;
+			buildPhases = (AA30);
+			dependencies = ();
+			fileSystemSynchronizedGroups = (AA60);
+			name = App;
+			productName = App;
+			productReference = AA50;
+			productType = "com.apple.product-type.application";
+		};
+		AA03 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA10;
+			buildPhases = (AA31);
+			dependencies = ();
+			name = Extension;
+			productName = Extension;
+			productReference = AA51;
+			productType = "com.apple.product-type.app-extension";
+		};
+		AA30 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA32);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA31 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA33);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA32 = {isa = PBXBuildFile; fileRef = AA70 /* Classic.swift */; };
+		AA33 = {isa = PBXBuildFile; fileRef = AA71 /* Service.swift */; };
+		AA50 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA51 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = Extension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA60 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (AA61, AA62);
+			path = Folder;
+			sourceTree = "<group>";
+		};
+		AA61 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Keep/Info.plist,
+				Gone.swift,
+			);
+			target = AA02;
+		};
+		AA62 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Gift.swift,
+			);
+			target = AA03;
+		};
+		AA70 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Classic.swift; sourceTree = "<group>"; };
+		AA71 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Service.swift; sourceTree = "<group>"; };
+		AA10 = {isa = XCConfigurationList; buildConfigurations = (AA11); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		AA11 = {isa = XCBuildConfiguration; buildSettings = {PRODUCT_NAME = App; }; name = Debug; };
+		AA20 = {isa = PBXGroup; children = (AA60, AA70, AA71); sourceTree = "<group>"; };
+	};
+	rootObject = AA01;
+}
+"#;
+
+    #[test]
+    fn a_synchronized_folder_compiles_as_a_whole_with_exceptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Folder/Keep")).unwrap();
+        for file in [
+            "Classic.swift",
+            "Service.swift",
+            "Folder/Here.swift",
+            "Folder/Deep.c",
+            "Folder/Gone.swift",
+            "Folder/Gift.swift",
+            "Folder/Keep/Info.plist",
+            "Folder/Keep/Note.txt",
+        ] {
+            std::fs::write(root.join(file), "\n").unwrap();
+        }
+        let project =
+            Project::parse(SYNCED, &root.join("Sync.xcodeproj/project.pbxproj")).expect("parses");
+        let names = |target: &str| {
+            let target = project.target(target).expect("target");
+            let settings = target
+                .settings_with(None, None, None, Some(Path::new("/dev")))
+                .expect("settings");
+            let mut names: Vec<String> = target
+                .sources(&settings)
+                .into_iter()
+                .map(|source| {
+                    source
+                        .path
+                        .strip_prefix(root)
+                        .unwrap_or(&source.path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+
+        // The app: its phase's own file, the folder's compilable tree, the
+        // path its exception set removes, and the non-compilable files, all
+        // accounted for. `Gone.swift` stays out; the app compiles `Gift.swift`
+        // because the folder is synced into it and only its own removals apply.
+        assert_eq!(
+            names("App"),
+            [
+                "Classic.swift",
+                "Folder/Deep.c",
+                "Folder/Gift.swift",
+                "Folder/Here.swift",
+            ]
+        );
+        // The extension: its own file, and the one file the folder's exception
+        // set for it puts into its membership — compiled in its own module,
+        // so its sources name the class with no import.
+        assert_eq!(names("Extension"), ["Folder/Gift.swift", "Service.swift"]);
     }
 
     #[test]
