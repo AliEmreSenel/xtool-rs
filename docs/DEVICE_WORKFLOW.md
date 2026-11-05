@@ -104,7 +104,9 @@ waiting. In another terminal, run a Linux LLDB with the remote-ios platform:
 platform select remote-ios
 settings set target.memory-module-load-level minimal
 settings set target.preload-symbols false
-target create /path/to/local/App.app/AppExecutable
+settings set target.process.memory-cache-line-size 16384
+settings set symbols.enable-external-lookup false
+target create --sysroot <sdk> /path/to/local/App.app/AppExecutable
 process connect connect://127.0.0.1:12345
 register read pc sp x30
 breakpoint set --name main
@@ -114,8 +116,32 @@ process detach
 ```
 
 Use the exact executable that was installed so addresses and symbols match.
-Without local system symbols, LLDB can read dyld/system metadata from device
-memory during the first session; that initial symbol loading can take time.
+The server prints these commands when it starts, naming the `<sdk>` it found:
+the iPhoneOS SDK of the installed Darwin SDK bundle, the same one a build
+links against.
+
+The settings are what the tunnel needs. Linux LLDB has no Xcode to search, so
+without `--sysroot` it reports `SDK Path: <unable to locate SDK>`, finds no
+on-disk dyld shared cache, and reads every system library out of the device's
+memory instead: 131 KiB shared-cache slices, library metadata in 512-byte
+reads (LLDB's default cache line, against the device's 16 KiB page), and one
+symbol lookup per round trip. Measured on the paired iPhone 13 (iOS 27.0) for
+a launch-to-`main`-to-detach session of a 230-library app:
+
+```text
+without the cache line and sysroot   connect 8.1 s   to main 40.1 s   48.7 s
+with them                            connect 0.9 s   to main 35.6 s   36.7 s
+```
+
+That session moves 7.9 MB in 3529 packets over a tunnel that carries about
+2 MB/s. 1334 of those packets are `qSymbol` lookups, 653 of them asking for
+`dispatch_queue_offsets` — debugserver cannot resolve it on iOS 27, so LLDB
+asks the device again on every stop, one round trip at a time. A local copy of
+the device's shared cache would remove the system-library reads; the app's own
+symbols, source and breakpoints need neither. The lookup itself is not the
+slow part: `platform select remote-ios` takes 0.15 s and performs no file
+system search on Linux.
+
 Framework function expressions can require matching shared-cache symbols and
 SDK support beyond the app's executable and debug information.
 
