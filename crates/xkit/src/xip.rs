@@ -46,13 +46,32 @@ const S_ISVTX: u32 = 0o001000;
 /// Returns the names of the members that were written, in archive order, so a
 /// caller can count the ones it wants and report its own progress.
 pub fn extract(xip: &Path, out_dir: &Path, progress: impl FnMut(u64, u64)) -> Result<Vec<String>> {
+    extract_matching(xip, out_dir, &|_| true, progress)
+}
+
+/// [`extract`], writing only the members `wanted` names. Directories and
+/// links are always written, so the wanted files stand in a tree that makes
+/// sense; a skipped member is never written, only streamed past. Importing
+/// one platform's SDKs from a 10 GB Xcode writes its own gigabytes, not the
+/// archive's.
+pub fn extract_matching(
+    xip: &Path,
+    out_dir: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    progress: impl FnMut(u64, u64),
+) -> Result<Vec<String>> {
     let file = fs::File::open(xip)?;
     let total = file.metadata()?.len();
     let mut reader = Metered::new(BufReader::new(file), total, progress);
     let length = locate_content(&mut reader, total)?;
 
     let mut names = Vec::new();
-    read_archive(&mut Pbzx::open(reader.take(length))?, out_dir, &mut names)?;
+    read_archive(
+        &mut Pbzx::open(reader.take(length))?,
+        out_dir,
+        wanted,
+        &mut names,
+    )?;
     Ok(names)
 }
 
@@ -284,7 +303,17 @@ fn lzma_decompress(segment: &[u8], expected: u64) -> Result<Vec<u8>> {
 /// The archive stores directories before the files inside them, so members are
 /// written in the order they arrive; a file's contents are streamed to disk
 /// rather than buffered, because Xcode ships multi-gigabyte files.
-fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>) -> Result<()> {
+/// Write the archive's members under `out_dir`. `wanted` names the regular
+/// files to write; directories and links are always written, so the wanted
+/// files stand in a tree that makes sense. An unwanted member's bytes are
+/// streamed past, never written: importing one platform's SDKs from a 10 GB
+/// Xcode writes its own gigabytes to the disk, not the archive's.
+fn read_archive<R: Read>(
+    stream: &mut R,
+    out_dir: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    names: &mut Vec<String>,
+) -> Result<()> {
     // The first member to use an inode writes the file; the members that
     // repeat it link to it, and carry their own copy of its data.
     let mut inodes: HashMap<(usize, usize), PathBuf> = HashMap::new();
@@ -322,7 +351,10 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
                 "corrupt .xip archive: a cpio name is not terminated",
             ));
         }
-        let name = String::from_utf8_lossy(name).into_owned();
+        // An older archive spells every member with a leading `./`, which the
+        // destination join and the caller's prefix tests read as part of the name.
+        let decoded = String::from_utf8_lossy(name);
+        let name = decoded.strip_prefix("./").unwrap_or(&decoded).to_owned();
         if name == "TRAILER!!!" {
             break;
         }
@@ -333,6 +365,14 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
 
         let dest = destination(out_dir, &name)?;
         let kind = mode & S_IFMT;
+        // A file the caller does not want is streamed past. Directories and
+        // links answer any caller, so a wanted file stands in a tree that
+        // makes sense; a skipped file's inode goes unregistered, and a later
+        // member wanting that inode writes its own copy of the data.
+        if kind == S_IFREG && !wanted(&name) {
+            io::copy(&mut stream.take(filesize), &mut io::sink())?;
+            continue;
+        }
         // A hard link shares the data of the member that first used its inode.
         // Xcode.app links one copy of a framework into several platforms, so
         // copying these would triple the size of an SDK.
@@ -367,6 +407,10 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
                 std::os::unix::fs::symlink(&target, &dest)?;
             }
             S_IFREG => {
+                // A path named twice by two members is written twice, and the
+                // first copy's mode — SDK headers are read-only — refuses the
+                // second, so the file is made new.
+                clear(&dest)?;
                 let mut file = fs::File::create(&dest)?;
                 io::copy(&mut stream.take(filesize), &mut file)?;
             }
@@ -377,7 +421,10 @@ fn read_archive<R: Read>(stream: &mut R, out_dir: &Path, names: &mut Vec<String>
                 continue;
             }
         }
-        set_mode(&dest, mode);
+        // A directory keeps its owner's write bit for the length of the read:
+        // the tree is built as it streams, and an archive names a directory
+        // read-only long before the members that live inside it.
+        set_mode(&dest, if kind == S_IFDIR { mode | 0o700 } else { mode });
         names.push(name);
     }
     Ok(())

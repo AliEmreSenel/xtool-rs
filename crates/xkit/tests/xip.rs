@@ -179,7 +179,7 @@ fn archive_members_are_restored() {
     assert!(
         names
             .iter()
-            .any(|n| n == "./Xcode.app/Contents/Developer/README"),
+            .any(|n| n == "Xcode.app/Contents/Developer/README"),
         "{names:?}"
     );
     assert!(names.iter().any(|n| sdk::is_wanted(n)));
@@ -229,9 +229,73 @@ fn the_layout_of_a_real_installer_unpacks() {
         "Info.plist"
     ));
     assert!(
-        names.iter().any(|n| n == "./Xcode.app/Contents/Info.plist"),
+        names.iter().any(|n| n == "Xcode.app/Contents/Info.plist"),
         "{names:?}"
     );
+}
+
+/// The archive names a directory read-only and its members follow. Extraction
+/// builds the tree as it streams, so a directory keeps its owner's write bit
+/// while the members that live inside it are written.
+#[test]
+fn a_read_only_directory_yields_its_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("Xcode.app");
+    touch(&tree.join("Contents/Info.plist"), "<plist/>");
+    touch(&tree.join("Contents/Developer/README"), "readme");
+    std::fs::set_permissions(
+        tree.join("Contents/Developer"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+
+    let archive = dir.path().join("Xcode.xip");
+    std::fs::write(&archive, xip(&cpio_tree(&tree))).unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let names = xip::extract(&archive, &out, |_, _| {}).unwrap();
+
+    assert!(
+        names
+            .iter()
+            .any(|n| n == "Xcode.app/Contents/Developer/README"),
+        "{names:?}"
+    );
+    assert_eq!(
+        read(&out.join("Xcode.app/Contents/Developer/README")),
+        "readme"
+    );
+}
+
+/// An archive can name one path twice under two inodes, and the first copy's
+/// mode — SDK headers are read-only — refuses the write of the second, so a
+/// file is made new.
+#[test]
+fn a_path_named_twice_is_written_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("Xcode.app");
+    touch(&tree.join("Contents/Info.plist"), "<plist/>");
+    std::fs::set_permissions(
+        tree.join("Contents/Info.plist"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+
+    let archive = dir.path().join("Xcode.xip");
+    std::fs::write(
+        &archive,
+        xip(&cpio_tree_named_twice(
+            &tree,
+            "Xcode.app/Contents/Info.plist",
+            "second",
+        )),
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    xip::extract(&archive, &out, |_, _| {}).unwrap();
+
+    assert_eq!(read(&out.join("Xcode.app/Contents/Info.plist")), "second");
 }
 
 /// Apple's archive stores every member's data, the one that repeats an inode

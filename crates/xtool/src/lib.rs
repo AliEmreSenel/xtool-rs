@@ -326,6 +326,22 @@ enum SdkCmd {
     },
     /// Update the installed Darwin Swift SDK in place
     Update,
+    /// Import SDKs from any Xcode into the installed bundle's pool
+    Import {
+        /// Path to Xcode.xip, Xcode.app
+        path: PathBuf,
+        /// SDK to import (`iphoneos`, `iphonesimulator`, `macosx`); every one
+        /// the source carries when omitted
+        #[arg(long = "sdk")]
+        sdks: Vec<String>,
+    },
+    /// Choose the SDK version a platform builds with
+    Use {
+        /// SDK name: `iphoneos`, `iphonesimulator`, `macosx`
+        name: String,
+        /// The version to make active, as `xtool sdk list` prints it
+        version: String,
+    },
     /// Remove the Darwin Swift SDK
     Remove,
     /// Build the Darwin SDK from Xcode.xip
@@ -863,6 +879,7 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
                 existing.remove()?;
             }
             bundle.install().await?;
+            reapply_selection()?;
         }
         SdkCmd::Update => {
             let Some(existing) = sdk::DarwinSDK::current()? else {
@@ -893,7 +910,45 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
             std::fs::rename(&xcode, bundle.url.join("Xcode.app"))?;
             existing.remove()?;
             bundle.install().await?;
+            reapply_selection()?;
             println!("Updated SDK");
+        }
+        SdkCmd::Import { path, sdks } => {
+            let Some(installed) = sdk::DarwinSDK::current()? else {
+                anyhow::bail!(
+                    "No Darwin SDK is installed to import into; run `xtool sdk install <Xcode.xip>` first"
+                );
+            };
+            let platforms = if sdks.is_empty() {
+                sdk::Platform::ALL.to_vec()
+            } else {
+                sdks.iter()
+                    .map(|name| sdk_platform(name))
+                    .collect::<Result<_>>()?
+            };
+            let importer = sdk::Importer {
+                input: sdk::Input::detect(&path)?,
+                bundle: &installed.bundle,
+                platforms: &platforms,
+            };
+            for (platform, pool) in importer.import()? {
+                println!("{}: {}", platform.name(), pool.join(", "));
+            }
+        }
+        SdkCmd::Use { name, version } => {
+            let Some(installed) = sdk::DarwinSDK::current()? else {
+                anyhow::bail!(
+                    "No Darwin SDK is installed; run `xtool sdk install <Xcode.xip>` first"
+                );
+            };
+            let platform = sdk_platform(&name)?;
+            sdk::use_version(&installed.bundle, platform, &version)?;
+            println!(
+                "{} builds with {}{} from now on",
+                platform.name(),
+                platform.platform_dir(),
+                version
+            );
         }
         SdkCmd::Remove => {
             let Some(installed) = sdk::DarwinSDK::current()? else {
@@ -938,12 +993,54 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
             }
             None => println!("Not installed"),
         },
-        // SwiftPM's own view, which now includes the Darwin bundle.
+        // The pool's own view: every SDK version installed, the active one
+        // named, then SwiftPM's list, which includes the Darwin bundle.
         SdkCmd::List => {
+            if let Some(installed) = sdk::DarwinSDK::current()? {
+                for platform in sdk::Platform::ALL {
+                    let pool = sdk::versions(&installed.bundle, platform).unwrap_or_default();
+                    let active =
+                        sdk::active_version(&installed.bundle, platform).unwrap_or_default();
+                    let pool = pool
+                        .iter()
+                        .map(|version| {
+                            if *version == active {
+                                format!("{version} (active)")
+                            } else {
+                                version.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let pool = if pool.is_empty() {
+                        "nothing imported".to_owned()
+                    } else {
+                        pool
+                    };
+                    println!("{}: {pool}", platform.name());
+                }
+            }
             for name in toolchain::sdk_list()? {
                 println!("{name}");
             }
         }
+    }
+    Ok(())
+}
+
+/// The SDK name a command takes: `iphoneos`, `iphonesimulator`, `macosx`.
+fn sdk_platform(name: &str) -> Result<sdk::Platform> {
+    sdk::Platform::parse(name).ok_or_else(|| {
+        anyhow::anyhow!("unknown SDK '{name}'; name iphoneos, iphonesimulator or macosx")
+    })
+}
+
+/// Make a rebuilt bundle answer with the pool's choice. `install` and `update`
+/// write a fresh `swift-sdk.json`, and the version `xtool sdk use` named
+/// belongs to the pool, not to the build that made it.
+fn reapply_selection() -> Result<()> {
+    if let Some(installed) = sdk::DarwinSDK::current()? {
+        sdk::apply_saved_selection(&installed.bundle)?;
     }
     Ok(())
 }
