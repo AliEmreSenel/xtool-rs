@@ -1652,6 +1652,7 @@ fn show_sdk(what: &str, sdk_name: Option<&str>) -> Result<()> {
     let key = match sdk_name {
         None | Some("iphoneos") => "arm64-apple-ios",
         Some("iphonesimulator") => "arm64-apple-ios-simulator",
+        Some("macosx") => "arm64-apple-macosx",
         Some(other) => return Err(anyhow::anyhow!("xcrun: no SDK named {other}")),
     };
     let paths = sdk::SdkPaths::for_triple(&bundle.bundle, key)?;
@@ -1675,6 +1676,12 @@ fn apple_clang_args(args: &[String], sdk_name: Option<&str>) -> Result<Vec<Strin
     let triple = match sdk_name {
         None | Some("iphoneos") => format!("arm64-apple-ios{version}"),
         Some("iphonesimulator") => format!("arm64-apple-ios{version}-simulator"),
+        // macOS is a platform clang builds too: a script stamping an
+        // xcframework's stub binary compiles it with `--sdk macosx`.
+        Some("macosx") => format!(
+            "arm64-apple-macosx{}",
+            std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_owned())
+        ),
         Some(_) => return Ok(args.to_vec()),
     };
     let bundle = require_sdk()?;
