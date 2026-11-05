@@ -127,25 +127,29 @@ device's memory instead. Its default 512-byte memory cache line turns that
 into thousands of round trips against the device's 16 KiB page, and on Linux
 `symbols.enable-external-lookup` is on, so every library without debug info
 also asks debuginfod for it. Measured on the paired iPhone 13 (iOS 27.0) for a
-launch-to-`main`-to-detach session of a 230-library app, with the tunnel's
-delayed ACK already disabled:
+launch-to-`main`-to-detach session of a 230-library app, one build both rows:
 
 ```text
-first two settings only       connect 8.1 s   to main 40.1 s   48.7 s
-all four, with --sysroot      connect 0.9 s   to main  3.4 s   10.1 s
+cache line 512, no sysroot    connect 8.2 s   to main 39.8 s   48.3 s
+cache line 16 KiB, sysroot    connect 0.9 s   to main 35.2 s   36.3 s
 ```
 
-The tunnel is the other half of that. A GDB-remote session is one request per
-round trip, so its latency is what you feel: the tunnel answers every device
-packet at once, which carries bulk reads at about
-87 MB/s (1 MiB in 12 ms) against 1.9 MB/s before. Apparent SDK lookup is not
-the slow part: `platform select remote-ios` takes 0.15 s and performs no file
-system search on Linux.
+The tunnel's cost is the round trips LLDB chooses to make, and the cache line
+is what buys them. Packet logs of those two sessions say it directly. At the
+512-byte default, `process connect` is 2122 memory reads and 7.9 MB across the
+wire in 8.2 s: 0.96 MB/s, one request every 2.3 ms. At 16 KiB it is 1011 reads
+and 19.3 MB in 0.86 s: 22 MB/s, 0.36 ms per request. It is the size of the
+reads, not the width of the tunnel. What is left is not the tunnel: `continue`
+to `main` takes 35-40 s with two packets on the wire, which is the device
+launching an app that loads 230 libraries. Compression is not the missing
+piece, LLDB negotiates `QEnableCompression:type:zlib-deflate` with debugserver
+by itself, and SDK lookup is not it either: `platform select remote-ios` takes
+0.15 s and performs no file system search on Linux.
 
-What a session still does is ask the device for symbols it cannot resolve
-locally: 1334 `qSymbol` round trips, 653 of them for `dispatch_queue_offsets`,
+What the session still spends on the wire is symbols it cannot resolve
+locally: 1334 `qSymbol` requests, 667 of them for `dispatch_queue_offsets`,
 which debugserver will not answer on iOS 27, so LLDB asks again on every stop.
-At the tunnel's current latency that is about 2.6 s. A local copy of the
+At the 16 KiB cache line they fit inside that 0.86 s. A local copy of the
 device's shared cache would remove the system-library reads too; the app's own
 symbols, source and breakpoints need neither.
 

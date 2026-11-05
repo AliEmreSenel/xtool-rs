@@ -344,11 +344,6 @@ impl Net {
             tcp::SocketBuffer::new(vec![0u8; 1 << 16]),
         );
         socket.set_nagle_enabled(false);
-        // smoltcp's socket defaults to a 10 ms delayed ACK, and the device
-        // waits for it before filling the window again: a measured 2 MB/s
-        // bulk read rate is 64 KiB over that delay plus the link's own ~2 ms.
-        // A debugger's requests are one round trip each, so answer at once.
-        socket.set_ack_delay(None);
         let handle = self.sockets.add(socket);
         // Every connection takes its own local port: a connect that reuses
         // the port of a session the device is still closing is a 4-tuple it
