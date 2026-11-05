@@ -251,6 +251,32 @@ pub fn cpio_tree(root: &Path) -> Vec<u8> {
     cpio(&archive.members)
 }
 
+/// The tree, with one path named by two members of distinct inodes, the second
+/// carrying `data`: the shape an archive has when a path is named twice.
+pub fn cpio_tree_named_twice(root: &Path, rel: &str, data: &str) -> Vec<u8> {
+    let name = root.file_name().unwrap().to_string_lossy().into_owned();
+    let mut archive = Archive::default();
+    archive.dir(".", 0o40755);
+    archive.walk(root, Path::new(&name));
+    archive.members.push(Member {
+        name: format!("./{rel}"),
+        mode: 0o100644,
+        dev: 0,
+        ino: 1,
+        nlink: 1,
+        data: data.as_bytes().to_vec(),
+    });
+    archive.members.push(Member {
+        name: "TRAILER!!!".into(),
+        mode: 0,
+        dev: 0,
+        ino: 0,
+        nlink: 1,
+        data: Vec::new(),
+    });
+    cpio(&archive.members)
+}
+
 /// Members, plus the archive's own inode numbers for the files they name: the
 /// format's fields are six octal digits, so real inode numbers do not fit.
 #[derive(Default)]

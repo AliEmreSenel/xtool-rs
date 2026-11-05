@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::pack::copy_item;
+use crate::paths;
 use crate::plistx;
 use crate::{Error, Result};
 
@@ -297,6 +298,455 @@ pub fn sdk_name(dev: &Path, platform: &str, prefix: &str) -> Result<String> {
     )))
 }
 
+/// The platforms xtool builds, by the name its SDK commands take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    PhoneOs,
+    PhoneSim,
+    MacOS,
+}
+
+impl Platform {
+    pub const ALL: [Platform; 3] = [Platform::PhoneOs, Platform::PhoneSim, Platform::MacOS];
+
+    /// A command's platform name: `iphoneos`, `iphonesimulator`, `macosx`.
+    pub fn parse(name: &str) -> Option<Platform> {
+        match name {
+            "iphoneos" => Some(Self::PhoneOs),
+            "iphonesimulator" => Some(Self::PhoneSim),
+            "macosx" => Some(Self::MacOS),
+            _ => None,
+        }
+    }
+
+    /// The name a command prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PhoneOs => "iphoneos",
+            Self::PhoneSim => "iphonesimulator",
+            Self::MacOS => "macosx",
+        }
+    }
+
+    /// The `.platform` directory's name inside the bundle.
+    pub fn platform_dir(self) -> &'static str {
+        match self {
+            Self::PhoneOs => "iPhoneOS",
+            Self::PhoneSim => "iPhoneSimulator",
+            Self::MacOS => "MacOSX",
+        }
+    }
+
+    /// The triple keys of a platform, as `swift-sdk.json` spells them.
+    pub fn triples(self) -> &'static [&'static str] {
+        match self {
+            Self::PhoneOs => &["arm64-apple-ios"],
+            Self::PhoneSim => &["arm64-apple-ios-simulator", "x86_64-apple-ios-simulator"],
+            Self::MacOS => &["arm64-apple-macosx", "x86_64-apple-macosx"],
+        }
+    }
+}
+
+/// The SDKs directory of a platform inside a bundle: the pool, where every
+/// imported version stands.
+fn sdks_dir(bundle: &Path, platform: Platform) -> PathBuf {
+    bundle.join(format!(
+        "Developer/Platforms/{}.platform/Developer/SDKs",
+        platform.platform_dir()
+    ))
+}
+
+/// (major, minor) of a version like `15.5`, for ordering. A name that parses
+/// as nothing sorts first, which is last in a newest-first list.
+fn version_key(version: &str) -> (u32, u32) {
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    (major.parse().unwrap_or(0), minor.parse().unwrap_or(0))
+}
+
+/// The pool: every versioned SDK a bundle's pool holds for one platform,
+/// newest first. A version's tree is a real directory; Xcode's versionless
+/// name and the archive's aliases into it name no version of their own.
+pub fn versions(bundle: &Path, platform: Platform) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(sdks_dir(bundle, platform))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_sdk_name(&name, platform.platform_dir()) {
+            continue;
+        }
+        let version = name
+            .strip_prefix(platform.platform_dir())
+            .and_then(|n| n.strip_suffix(".sdk"))
+            .unwrap_or_default();
+        out.push(version.to_owned());
+    }
+    out.sort_by_key(|version| std::cmp::Reverse(version_key(version)));
+    Ok(out)
+}
+
+/// The file naming the version each platform builds with: `selection.json`,
+/// beside the bundle. The bundle's `swift-sdk.json` is generated from it, so
+/// this file is what a command writes and a rebuilt bundle reads.
+pub fn selection_path(bundle: &Path) -> PathBuf {
+    bundle
+        .parent()
+        .map(|p| p.join("selection.json"))
+        .unwrap_or_else(|| PathBuf::from("selection.json"))
+}
+
+/// The saved selection: a platform's name to the version it builds with. An
+/// absent file, or a platform the file omits, builds with the newest version
+/// the pool holds.
+pub fn read_selection(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(_) => Ok(BTreeMap::new()),
+    }
+}
+
+/// The version one platform builds with, as the bundle's triples say: the
+/// versioned directory `swift-sdk.json` names.
+pub fn active_version(bundle: &Path, platform: Platform) -> Result<String> {
+    let file = bundle.join("swift-sdk.json");
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
+    let definition: SdkDefinition = serde_json::from_str(&text)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
+    for triple in platform.triples() {
+        if let Some(entry) = definition.target_triples.get(*triple) {
+            let name = Path::new(&entry.sdk_root_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(version) = name
+                .strip_prefix(platform.platform_dir())
+                .and_then(|n| n.strip_suffix(".sdk"))
+            {
+                return Ok(version.to_owned());
+            }
+        }
+    }
+    Err(Error::msg(format!(
+        "the bundle names no {} SDK to build with",
+        platform.name()
+    )))
+}
+
+/// The versioned directory name of a platform's SDK: `MacOSX11.4.sdk`.
+fn sdk_name_of(platform: Platform, version: &str) -> String {
+    format!("{}{}.sdk", platform.platform_dir(), version)
+}
+
+/// Give the base's own SDK its versioned name. An archive keeps an SDK under
+/// its versioned name and points the versionless name at it, while a bundle's
+/// pool is the other way round: the versionless name is the real directory the
+/// install left, and a selection's link owns that name. The base's SDK moves
+/// first, taking the version its triple already names, so every pool entry
+/// names a version and no SDK is ever pointed at by a link to itself.
+fn normalize_base(bundle: &Path, platform: Platform) -> Result<()> {
+    let dir = sdks_dir(bundle, platform);
+    let name = sdk_name_of(platform, &active_version(bundle, platform)?);
+    let versionless = dir.join(format!("{}.sdk", platform.platform_dir()));
+    // A link is what a normalized pool has; only a real directory is a base's
+    // own SDK in need of a name.
+    if !std::fs::symlink_metadata(&versionless).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    // The archive's alias into the base's SDK stands where its data goes.
+    let _ = std::fs::remove_file(dir.join(&name));
+    std::fs::rename(&versionless, dir.join(&name))?;
+    symlink(&versionless, &name)
+}
+
+/// Re-apply the saved choice to a bundle. `xtool sdk install` and `update`
+/// write a fresh `swift-sdk.json`, and the choice belongs to the pool, not to
+/// the build that made it: a rebuilt bundle answers with the version the user
+/// named. A version the rebuilt bundle does not hold is no choice, and its
+/// platform follows the pool's newest.
+pub fn apply_saved_selection(bundle: &Path) -> Result<()> {
+    let path = selection_path(bundle);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let selection = read_selection(&path)?;
+    let mut kept = BTreeMap::new();
+    for platform in Platform::ALL {
+        let wanted = selection.get(platform.name()).filter(|version| {
+            versions(bundle, platform).is_ok_and(|pool| pool.iter().any(|v| v == *version))
+        });
+        if let Some(version) = wanted {
+            kept.insert(platform.name().to_owned(), version.clone());
+        }
+    }
+    apply_selection(bundle, &kept)
+}
+
+/// Point a bundle's triples and versionless links at the version the selection
+/// names — the pool's newest when it names none. Every reader follows: xcrun's
+/// `--show-sdk-path`, the build's `-isysroot`, and the scripts that name
+/// `MacOSX.sdk` with no version at all.
+pub fn apply_selection(bundle: &Path, selection: &BTreeMap<String, String>) -> Result<()> {
+    let file = bundle.join("swift-sdk.json");
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
+    let mut definition: SdkDefinition = serde_json::from_str(&text)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", file.display())))?;
+    for platform in Platform::ALL {
+        // A selection's link owns the versionless name, so the base's own SDK
+        // moves to its versioned name before anything is pointed at it.
+        normalize_base(bundle, platform)?;
+        let pool = versions(bundle, platform)?;
+        let version = match selection.get(platform.name()) {
+            Some(version) if pool.iter().any(|v| v == version) => version.clone(),
+            Some(version) => {
+                return Err(Error::msg(format!(
+                    "no {}{} SDK in the bundle: import it, or pick one of {}",
+                    platform.platform_dir(),
+                    version,
+                    pool.join(", ")
+                )));
+            }
+            None => pool
+                .first()
+                .cloned()
+                .ok_or_else(|| Error::msg(format!("the bundle has no {} SDK", platform.name())))?,
+        };
+        let sdk = sdk_name_of(platform, &version);
+        let prefix = format!(
+            "Developer/Platforms/{}.platform/Developer/SDKs/",
+            platform.platform_dir()
+        );
+        for triple in platform.triples() {
+            if let Some(entry) = definition.target_triples.get_mut(*triple) {
+                entry.sdk_root_path = format!("{prefix}{sdk}");
+                // The first search path is the SDK's own swift libraries. A
+                // version that ships none, an 11-era macOS SDK among them,
+                // keeps the list the bundle was built with.
+                if let Some(first) = entry.library_search_paths.first_mut() {
+                    if sdks_dir(bundle, platform)
+                        .join(&sdk)
+                        .join("usr/lib/swift")
+                        .is_dir()
+                    {
+                        *first = format!("{prefix}{sdk}/usr/lib/swift");
+                    }
+                }
+            }
+        }
+        // Xcode keeps the versionless name beside the versioned directories;
+        // scripts read it, so it names the active version.
+        let link = sdks_dir(bundle, platform).join(format!("{}.sdk", platform.platform_dir()));
+        symlink(&link, &sdk)?;
+    }
+    std::fs::write(&file, serde_json::to_vec(&definition)?)?;
+    Ok(())
+}
+
+/// Make one imported version the active one, and record the choice: the saved
+/// selection is what `xtool sdk install` re-applies to a rebuilt bundle.
+pub fn use_version(bundle: &Path, platform: Platform, version: &str) -> Result<()> {
+    let mut selection = read_selection(&selection_path(bundle))?;
+    selection.insert(platform.name().to_owned(), version.to_owned());
+    apply_selection(bundle, &selection)?;
+    std::fs::write(
+        selection_path(bundle),
+        serde_json::to_vec_pretty(&selection)?,
+    )?;
+    Ok(())
+}
+
+/// The SDK trees one Xcode adds to a bundle's pool.
+pub struct Importer<'a> {
+    pub input: Input,
+    pub bundle: &'a Path,
+    pub platforms: &'a [Platform],
+}
+
+impl Importer<'_> {
+    /// Lay the selected platforms' SDK trees beside the bundle's own, keeping
+    /// every version: the pool grows, it is never replaced. The bundle's
+    /// toolchain, toolset, macros and test frameworks stay its own — an import
+    /// adds SDKs, never a compiler — and which version is active does not
+    /// change. An archive's members stream through [`crate::xip`] and only the
+    /// wanted trees are written, so a 10 GB Xcode adds its own gigabytes to
+    /// the disk, not its archive's.
+    pub fn import(&self) -> Result<Vec<(Platform, Vec<String>)>> {
+        if !self.bundle.join("swift-sdk.json").is_file() {
+            return Err(Error::msg(
+                "no Darwin SDK is installed to import into; run `xtool sdk install <Xcode.xip>` first",
+            ));
+        }
+        let app: PathBuf;
+        let mut stage: Option<PathBuf> = None;
+        match &self.input {
+            Input::App(path) => app = path.clone(),
+            Input::Xip(xip) => {
+                let dir = paths::cache()?.join("import-stage");
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir)?;
+                let names = crate::xip::extract_matching(
+                    xip,
+                    &dir,
+                    &|name| self.wanted(name),
+                    |done, total| {
+                        if let Some(percent) =
+                            done.checked_mul(100).and_then(|n| n.checked_div(total))
+                        {
+                            print!("\r[Extracting XIP] {percent}%");
+                        }
+                    },
+                )?;
+                println!();
+                let mut apps = names
+                    .iter()
+                    .filter_map(|name| name.split('/').next())
+                    .filter(|first| first.ends_with(".app"))
+                    .collect::<Vec<_>>();
+                apps.sort_unstable();
+                apps.dedup();
+                app = match apps.len() {
+                    1 => dir.join(apps[0]),
+                    0 => return Err(Error::msg("Unrecognized xip layout (Xcode.app not found)")),
+                    _ => return Err(Error::msg("Unrecognized xip layout (multiple apps found)")),
+                };
+                stage = Some(dir);
+            }
+        }
+        let mut imported = Vec::new();
+        for platform in self.platforms {
+            // The base's own SDK sits under the versionless name, where a
+            // selection's link belongs: it moves to its versioned name first.
+            normalize_base(self.bundle, *platform)?;
+            let source = app.join(format!(
+                "Contents/Developer/Platforms/{}.platform/Developer/SDKs",
+                platform.platform_dir()
+            ));
+            if !source.is_dir() {
+                if let Some(stage) = stage {
+                    std::fs::remove_dir_all(&stage)?;
+                }
+                return Err(Error::msg(format!(
+                    "{} names no {} SDK",
+                    app.display(),
+                    platform.name()
+                )));
+            }
+            copy_sdks(&source, &sdks_dir(self.bundle, *platform), *platform)?;
+            imported.push((*platform, versions(self.bundle, *platform)?));
+        }
+        if let Some(stage) = stage {
+            println!("[Cleaning up]");
+            std::fs::remove_dir_all(&stage)?;
+        }
+        Ok(imported)
+    }
+
+    /// The archive members an import writes: one platform's SDK trees, which
+    /// [`is_wanted`] already bounds, named by their path in the archive.
+    fn wanted(&self, name: &str) -> bool {
+        is_wanted(name)
+            && self.platforms.iter().any(|p| {
+                inside_developer(name).starts_with(&format!(
+                    "Contents/Developer/Platforms/{}.platform/Developer/SDKs/",
+                    p.platform_dir()
+                ))
+            })
+    }
+}
+
+/// The path inside the app bundle, with the archive's `Xcode.app/` prefix gone
+/// — the name [`is_wanted`] reads.
+fn inside_developer(name: &str) -> &str {
+    match name.split_once('/') {
+        Some((first, rest)) if first.ends_with(".app") => rest,
+        _ => name,
+    }
+}
+
+/// Lay one source's SDKs directory into the pool. The pool's top level names
+/// versions: a versioned tree is copied whole, a source's versionless real
+/// directory — an older Xcode's own SDK, which its alias names — is copied
+/// under the version that alias spells, and links, which are a source's own
+/// aliases, stay behind. A version the pool holds is not written twice. Inside
+/// a version the tree is kept as it is, links included.
+fn copy_sdks(source: &Path, dest: &Path, platform: Platform) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    let mut to_do = vec![(source.to_path_buf(), PathBuf::new())];
+    while let Some((dir, inside)) = to_do.pop() {
+        for child in std::fs::read_dir(&dir)? {
+            let child = child?;
+            let rel = match inside.as_os_str().is_empty() {
+                true => match top_level_name(source, &child, platform) {
+                    Some(name) => PathBuf::from(name),
+                    None => continue,
+                },
+                false => inside.join(child.file_name()),
+            };
+            let target = dest.join(&rel);
+            let kind = child.file_type()?;
+            if inside.as_os_str().is_empty() && std::fs::symlink_metadata(&target).is_ok() {
+                continue;
+            }
+            if kind.is_dir() {
+                std::fs::create_dir_all(&target)?;
+                to_do.push((child.path(), rel));
+            } else if kind.is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(child.path())?, &target)?;
+            } else {
+                std::fs::copy(child.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pool's name for a source's top-level entry, if it has one: a versioned
+/// tree keeps its name, and a versionless real directory takes the version
+/// the source's alias spells for it. A link is the source's own alias, and any
+/// other name is no version at all.
+fn top_level_name(
+    source: &Path,
+    child: &std::fs::DirEntry,
+    platform: Platform,
+) -> Option<std::ffi::OsString> {
+    let kind = child.file_type().ok()?;
+    let name = child.file_name();
+    let text = name.to_string_lossy();
+    let versionless = format!("{}.sdk", platform.platform_dir());
+    if kind.is_dir() {
+        if is_sdk_name(&text, platform.platform_dir()) {
+            return Some(name);
+        }
+        if text != versionless {
+            return None;
+        }
+        // An older Xcode keeps its SDK real under the versionless name and
+        // points its versioned name at it; the version lives in the alias.
+        for sibling in std::fs::read_dir(source).ok()? {
+            let sibling = sibling.ok()?;
+            if !sibling.file_type().ok()?.is_symlink()
+                || sibling.file_name().to_string_lossy() == versionless
+            {
+                continue;
+            }
+            let target = std::fs::read_link(sibling.path()).ok()?;
+            if target.file_name().and_then(|n| n.to_str()) != Some(versionless.as_str()) {
+                continue;
+            }
+            let text = sibling.file_name().to_string_lossy().into_owned();
+            if is_sdk_name(&text, platform.platform_dir()) {
+                return Some(sibling.file_name());
+            }
+        }
+        return None;
+    }
+    kind.is_file().then(|| child.file_name())
+}
+
 /// The iPhoneOS SDK directory inside a Darwin SDK bundle: the directory to
 /// hand to a compiler as `--sdk`/`-isysroot`.
 pub fn iphoneos_sdk(bundle: &Path) -> Result<PathBuf> {
@@ -471,7 +921,7 @@ fn toolset_paths(toolset: &Path) -> (PathBuf, Option<PathBuf>, Option<PathBuf>) 
 }
 
 /// The `swift-sdk.json` payload: one SDK root per target triple.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Triple {
     sdk_root_path: String,
@@ -482,7 +932,7 @@ struct Triple {
     toolset_paths: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SdkDefinition {
     schema_version: String,
@@ -2461,5 +2911,179 @@ mod tests {
         );
         assert_eq!(std::fs::read(&output).unwrap(), b"!<arch>\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use super::{
+        active_version, apply_saved_selection, copy_sdks, normalize_base, read_selection,
+        sdk_name_of, sdks_dir, selection_path, use_version, versions, Platform, SdkDefinition,
+        Triple,
+    };
+    use std::collections::BTreeMap;
+
+    /// A bundle as the builder leaves it: the base's SDK is a real directory
+    /// under the versionless name, and the triple names its versioned alias.
+    fn pool_bundle(root: &Path, name: &str, version: &str) -> PathBuf {
+        let bundle = root.join(name);
+        std::fs::create_dir_all(&bundle).unwrap();
+        let mut target_triples = BTreeMap::new();
+        for platform in Platform::ALL {
+            let dir = sdks_dir(&bundle, platform);
+            let versionless = format!("{}.sdk", platform.platform_dir());
+            let versioned = sdk_name_of(platform, version);
+            std::fs::create_dir_all(dir.join(&versionless).join("usr/lib/swift")).unwrap();
+            std::os::unix::fs::symlink(&versionless, dir.join(&versioned)).unwrap();
+            let prefix = format!(
+                "Developer/Platforms/{}.platform/Developer/SDKs/",
+                platform.platform_dir()
+            );
+            let developer = format!(
+                "Developer/Platforms/{}.platform/Developer",
+                platform.platform_dir()
+            );
+            for triple in platform.triples() {
+                target_triples.insert(
+                    (*triple).to_owned(),
+                    Triple {
+                        sdk_root_path: format!("{prefix}{versioned}"),
+                        include_search_paths: vec![format!("{developer}/usr/lib")],
+                        library_search_paths: vec![
+                            format!("{prefix}{versioned}/usr/lib/swift"),
+                            format!("{developer}/usr/lib"),
+                        ],
+                        swift_resources_path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
+                            .to_owned(),
+                        swift_static_resources_path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift_static"
+                            .to_owned(),
+                        toolset_paths: vec!["toolset.json".to_owned()],
+                    },
+                );
+            }
+        }
+        std::fs::write(
+            bundle.join("swift-sdk.json"),
+            serde_json::to_vec(&SdkDefinition {
+                schema_version: "4.0".to_owned(),
+                target_triples,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        bundle
+    }
+
+    /// The pool grows: an import lays its tree beside the base's SDK, the base
+    /// takes its version's name, and the newest version answers until a choice
+    /// says otherwise.
+    #[test]
+    fn the_pool_keeps_every_import_and_builds_with_the_newest() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = pool_bundle(root.path(), "darwin.artifactbundle", "27.0");
+        // A source Xcode keeps its SDK real under the versioned name and
+        // points the versionless name at it.
+        let source = root.path().join("sdk-source");
+        std::fs::create_dir_all(source.join("MacOSX11.4.sdk/usr/lib/swift")).unwrap();
+        std::os::unix::fs::symlink("MacOSX11.4.sdk", source.join("MacOSX.sdk")).unwrap();
+
+        normalize_base(&bundle, Platform::MacOS).unwrap();
+        copy_sdks(
+            &source,
+            &sdks_dir(&bundle, Platform::MacOS),
+            Platform::MacOS,
+        )
+        .unwrap();
+
+        assert_eq!(
+            versions(&bundle, Platform::MacOS).unwrap(),
+            ["27.0", "11.4"]
+        );
+        assert_eq!(active_version(&bundle, Platform::MacOS).unwrap(), "27.0");
+        // The base's SDK kept its data under its own name: the move took the
+        // real directory, not the archive's alias.
+        let dir = sdks_dir(&bundle, Platform::MacOS);
+        assert!(std::fs::symlink_metadata(dir.join("MacOSX27.0.sdk"))
+            .unwrap()
+            .is_dir());
+        assert!(std::fs::symlink_metadata(dir.join("MacOSX11.4.sdk"))
+            .unwrap()
+            .is_dir());
+    }
+
+    /// `use` names one version: the triple, the link scripts read and the
+    /// saved file all move to it, and a version the pool does not hold is
+    /// refused.
+    #[test]
+    fn use_repoints_the_triple_the_link_and_the_saved_file() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = pool_bundle(root.path(), "darwin.artifactbundle", "27.0");
+        normalize_base(&bundle, Platform::MacOS).unwrap();
+        // An 11-era SDK, which ships no swift libraries of its own.
+        std::fs::create_dir_all(sdks_dir(&bundle, Platform::MacOS).join("MacOSX11.4.sdk")).unwrap();
+
+        use_version(&bundle, Platform::MacOS, "11.4").unwrap();
+
+        assert_eq!(active_version(&bundle, Platform::MacOS).unwrap(), "11.4");
+        let dir = sdks_dir(&bundle, Platform::MacOS);
+        assert_eq!(
+            std::fs::read_link(dir.join("MacOSX.sdk")).unwrap(),
+            Path::new("MacOSX11.4.sdk")
+        );
+        assert_eq!(
+            read_selection(&selection_path(&bundle)).unwrap()["macosx"],
+            "11.4"
+        );
+        let definition: SdkDefinition =
+            serde_json::from_slice(&std::fs::read(bundle.join("swift-sdk.json")).unwrap()).unwrap();
+        let macos = &definition.target_triples["arm64-apple-macosx"];
+        assert!(macos.sdk_root_path.ends_with("MacOSX11.4.sdk"));
+        // An SDK with no swift libraries of its own keeps the search path it
+        // was given, which is the only one naming a directory that exists.
+        assert!(macos.library_search_paths[0].ends_with("MacOSX27.0.sdk/usr/lib/swift"));
+
+        // A version the pool does not hold is no choice, and nothing moves.
+        assert!(use_version(&bundle, Platform::MacOS, "9.9").is_err());
+        assert_eq!(active_version(&bundle, Platform::MacOS).unwrap(), "11.4");
+        assert_eq!(
+            read_selection(&selection_path(&bundle)).unwrap()["macosx"],
+            "11.4"
+        );
+    }
+
+    /// A rebuilt bundle keeps the pool's choice: install and update write a
+    /// fresh `swift-sdk.json`, and the saved version answers again — while a
+    /// version the new bundle does not hold is dropped, and its platform
+    /// follows the pool's newest.
+    #[test]
+    fn a_rebuilt_bundle_re_applies_the_saved_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = pool_bundle(root.path(), "darwin.artifactbundle", "27.0");
+        normalize_base(&bundle, Platform::MacOS).unwrap();
+        std::fs::create_dir_all(sdks_dir(&bundle, Platform::MacOS).join("MacOSX11.4.sdk")).unwrap();
+        use_version(&bundle, Platform::MacOS, "11.4").unwrap();
+        // A saved version no rebuilt bundle holds, for a platform the user
+        // never chose.
+        std::fs::write(
+            selection_path(&bundle),
+            r#"{"iphoneos":"9.9","macosx":"11.4"}"#,
+        )
+        .unwrap();
+
+        // install(): a brand new bundle in SwiftPM's SDKs directory, built
+        // from an Xcode that ships 27.0, carrying the pool's trees over.
+        let rebuilt = pool_bundle(root.path(), "next.artifactbundle", "27.0");
+        copy_sdks(
+            &sdks_dir(&bundle, Platform::MacOS),
+            &sdks_dir(&rebuilt, Platform::MacOS),
+            Platform::MacOS,
+        )
+        .unwrap();
+        apply_saved_selection(&rebuilt).unwrap();
+
+        assert_eq!(active_version(&rebuilt, Platform::MacOS).unwrap(), "11.4");
+        // 9.9 was never imported: iphoneos follows the pool's newest.
+        assert_eq!(active_version(&rebuilt, Platform::PhoneOs).unwrap(), "27.0");
+        assert_eq!(
+            read_selection(&selection_path(&rebuilt)).unwrap()["macosx"],
+            "11.4"
+        );
     }
 }

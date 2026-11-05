@@ -949,12 +949,11 @@ impl<'a> Target<'a> {
             };
             out.extend(paths.into_iter().filter_map(|path| {
                 let kind = file_type_of(&path);
-                kind.is_compilable()
-                    .then(|| Source {
-                        path,
-                        kind,
-                        compiler_flags: Vec::new(),
-                    })
+                kind.is_compilable().then(|| Source {
+                    path,
+                    kind,
+                    compiler_flags: Vec::new(),
+                })
             }));
         }
         out

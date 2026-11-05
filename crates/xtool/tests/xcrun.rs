@@ -100,7 +100,13 @@ fn xcrun_gives_clang_the_apple_defaults() {
     let out_arg = out.to_str().unwrap().to_owned();
     stdout(
         env!("CARGO_BIN_EXE_xcrun"),
-        &["clang", "-dynamiclib", source.to_str().unwrap(), "-o", &out_arg],
+        &[
+            "clang",
+            "-dynamiclib",
+            source.to_str().unwrap(),
+            "-o",
+            &out_arg,
+        ],
     );
     let head = std::fs::read(&out).unwrap();
     assert_eq!(&head[0..4], b"\xcf\xfa\xed\xfe", "not a Mach-O dylib");
