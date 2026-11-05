@@ -1,23 +1,28 @@
 //! Anisette data: Apple's device attestation headers.
 //!
-//! xtool mints them itself. Apple's own attestation library — the
-//! `libstoreservicescore.so` + `libCoreADI.so` pair Apple ships in the Apple
-//! Music APK — is mapped into this process (see [`loader`]), provisioned
-//! against Grand Slam (see [`provider`]), and asked for passwords from then
-//! on. Provisioning needs no Apple ID; its state lives in
-//! `$XTOOL_HOME/anisette`, the machine identity in `$XTOOL_HOME/device.json`.
+//! xtool never mints these in-process; it asks a helper it trusts:
 //!
-//! `$XTOOL_ANISETTE_URL` opts out: set it to the base URL of an external
-//! anisette server (the `anisette` binary, other anisette servers, …) answering
-//! `GET /anisette` with JSON carrying at least `X-Apple-I-MD`,
-//! `X-Apple-I-MD-M` and `X-Apple-I-MD-RINFO`, and xtool asks it instead.
+//! - The **local sandbox** ([`helper`]): a `local` block in
+//!   `$XTOOL_HOME/anisette.json` names a reviewed ADI server and the
+//!   Apple-signed `adid` binary, both pinned by SHA-256, run inside
+//!   Bubblewrap with no network, home, inherited environment or agent
+//!   sockets. The sandboxed worker is this very binary
+//!   (`xtool anisette-worker`); only header JSON crosses stdout. See
+//!   `docs/LOCAL_ANISETTE.md`.
+//! - `$XTOOL_ANISETTE_URL`: an external anisette server (the `anisette`
+//!   binary, other anisette servers, …) answering `GET /anisette` (or `/`) with
+//!   JSON carrying at least `X-Apple-I-MD`, `X-Apple-I-MD-M` and
+//!   `X-Apple-I-MD-RINFO`.
+//! - `XTOOL_ANISETTE_COMMAND` / a `command` block in the same JSON file: any
+//!   argv that prints that JSON on stdout, run without a shell.
+//!
+//! The former built-in provider — Apple's Android ADI libraries mapped into
+//! this process, with provisioning in `$XTOOL_HOME/anisette` and a machine
+//! identity in `$XTOOL_HOME/device.json` — minted the identity class Apple's
+//! login endpoint refuses (HTTP 503); it is removed.
 
-pub mod adi;
-mod hooks;
-pub mod loader;
-mod provider;
+pub mod helper;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 
@@ -31,135 +36,47 @@ pub const XCODE_VERSION: &str = "26.5 (17F42)";
 /// `X-Apple-App-Info` for the developer-services login token.
 pub const XCODE_APP_INFO: &str = "com.apple.gs.xcode.auth";
 
-/// The device the built-in provider provisions as. The attestation libraries
-/// are Apple's *Android* ADI, so Grand Slam must be told an Android client:
-/// a Mac client-info carrying an Android machine id is refused (-80045), and
-/// naming `com.apple.dt.Xcode` is refused at Apple's edge outright — every
-/// `GsService2` request comes back a 190-byte HTML 503, whatever else it
-/// carries.
-/// `$XTOOL_CLIENT_INFO`/`$XTOOL_USER_AGENT` override.
+/// The client identity Grand Slam sees when an external server reports none
+/// of its own: an Android client, because the provider families that answer
+/// without a client-info endpoint provision the Android ADI, and a Mac
+/// client-info carrying an Android machine id is refused (-80045), while
+/// naming `com.apple.dt.Xcode` is refused at Apple's edge outright (xtool
+/// #337, #406; measured reports; measured reports). The local sandbox helper
+/// always names its own macOS identity, so this never mixes with it.
 pub const DEFAULT_CLIENT_INFO: &str = "<Pixel 7> <Android;14;UQ1A.240205.002> \
                                        <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 /// The akd daemon the client-info reports: Apple's own auth agent, the agent
 /// the GSA edge accepts for these requests.
 pub const DEFAULT_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
 
-/// The user agent of files written before the edge started screening it;
-/// reloaded files adopt the current one.
-const STALE_USER_AGENT: &str = "akd/1.0 CFNetwork/1410.1 Darwin/23.6.0";
+/// `X-Apple-I-MD-RINFO` for a provider that reports no routing class: the
+/// class `midFinishProvisioning` reported for the Android ADI provisioning.
+pub const DEFAULT_ROUTING_INFO: &str = "17106176";
 
-/// The virtual machine identity Grand Slam sees: one UUID, stored once in
-/// `$XTOOL_HOME/device.json` so re-logins keep working as the same "Mac".
-/// Everything else derives from it, exactly as the reference's
-/// `ADIDataProvider` does — the device id is its `localUserUID.uuidString`,
-/// the user id is that string's SHA-256, and the attestation library is
-/// provisioned as the UUID's 16 bytes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The virtual machine identity the headers describe, as the provider
+/// reports it: the device id is the identity's `localUserUID.uuidString`,
+/// the user id is that string's SHA-256. Nothing is stored: every header
+/// set arrives complete from the helper, and one request never mixes two
+/// devices.
+#[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub device_id: String,
     pub client_info: String,
     pub user_agent: String,
     /// `X-Apple-I-MD-LU`: SHA-256 of `device_id`, in upper-case hex.
-    #[serde(default)]
     pub local_user_id: String,
     /// `X-Apple-I-MD-RINFO`: the routing class provisioning assigned, as
     /// `midFinishProvisioning` reports it.
-    #[serde(default = "default_routing_info")]
     pub routing_info: String,
 }
 
-fn default_routing_info() -> String {
-    provider::ROUTING_INFO.to_owned()
-}
-
 impl DeviceInfo {
-    /// Load from `$XTOOL_HOME/device.json`, creating it on first use.
-    /// `$XTOOL_CLIENT_INFO`, `$XTOOL_USER_AGENT` and `$XTOOL_DEVICE_ID` override.
-    pub fn load() -> Result<Self> {
-        let path = device_path()?;
-        // "Absent" is fresh; "unreadable or corrupt" is an error. Minting a
-        // new device id over a file we failed to read leaves the provisioning
-        // key material bound to the old identifier, and every later request
-        // attests for a device that was never provisioned, forever.
-        let stored: Option<Self> = match std::fs::read(&path) {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| {
-                Error::msg(format!(
-                    "{} is corrupt ({e}) — move it away to start over with a fresh identity",
-                    path.display()
-                ))
-            })?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let fresh = stored.is_none();
-        let mut info = stored.unwrap_or_else(|| Self {
-            device_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
-            client_info: DEFAULT_CLIENT_INFO.to_owned(),
-            user_agent: DEFAULT_USER_AGENT.to_owned(),
-            local_user_id: String::new(),
-            routing_info: default_routing_info(),
-        });
-        if let Ok(v) = std::env::var("XTOOL_CLIENT_INFO") {
-            info.client_info = v;
-        }
-        if let Ok(v) = std::env::var("XTOOL_USER_AGENT") {
-            info.user_agent = v;
-        }
-        if let Ok(v) = std::env::var("XTOOL_DEVICE_ID") {
-            info.device_id = v;
-        }
-        // The user id is SHA-256 of the device id, always. Files written
-        // before the built-in provider have none, and a stored pair that
-        // disagrees (a persisted $XTOOL_DEVICE_ID override) would name two
-        // devices in every request.
-        let derived = info.local_user_id != local_user_id(&info.device_id);
-        if derived {
-            info.local_user_id = local_user_id(&info.device_id);
-        }
-        // Files written under the identity the edge now refuses keep their
-        // machine id — provisioning binds to it — and adopt the working
-        // client identity.
-        let rebased =
-            info.client_info.contains("com.apple.dt.Xcode") || info.user_agent == STALE_USER_AGENT;
-        if rebased {
-            if info.client_info.contains("com.apple.dt.Xcode") {
-                info.client_info = DEFAULT_CLIENT_INFO.to_owned();
-            }
-            if info.user_agent == STALE_USER_AGENT {
-                info.user_agent = DEFAULT_USER_AGENT.to_owned();
-            }
-        }
-        if fresh || derived || rebased {
-            paths::write_atomic(&path, &serde_json::to_vec_pretty(&info)?)?;
-        }
-        Ok(info)
-    }
-
-    /// Persist the routing class onto the durable record's own values, so
-    /// in-memory `$XTOOL_*` overrides never become the stored identity.
-    pub(crate) fn update_routing_info(routing_info: &str) -> Result<()> {
-        let path = device_path()?;
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Ok(());
-        };
-        let mut info: Self = serde_json::from_slice(&bytes)?;
-        if info.routing_info != routing_info {
-            info.routing_info = routing_info.to_owned();
-            paths::write_atomic(&path, &serde_json::to_vec_pretty(&info)?)?;
-        }
-        Ok(())
-    }
-
     pub fn dictionary(&self) -> Vec<(String, String)> {
         vec![
             ("X-MMe-Client-Info".to_owned(), self.client_info.clone()),
             ("X-Mme-Device-Id".to_owned(), self.device_id.clone()),
         ]
     }
-}
-
-fn device_path() -> Result<std::path::PathBuf> {
-    Ok(paths::home()?.join("device.json"))
 }
 
 /// `X-Apple-I-MD-LU`: SHA-256 of the device id in upper-case hex, the way
@@ -169,19 +86,6 @@ fn local_user_id(device_id: &str) -> String {
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect()
-}
-
-/// `ADISetAndroidID`: the 16 bytes of the device UUID — the identifier the
-/// reference hands the library, and the one provisioning binds to, so it must
-/// be the very id `X-Mme-Device-Id` reports.
-pub(crate) fn adi_identifier(device_id: &str) -> Result<[u8; 16]> {
-    uuid::Uuid::parse_str(device_id)
-        .map(|id| *id.as_bytes())
-        .map_err(|_| {
-            Error::msg(format!(
-                "the device id {device_id} is not a UUID; $XTOOL_DEVICE_ID must be one"
-            ))
-        })
 }
 
 /// One set of attestation headers, valid for a single request.
@@ -199,16 +103,31 @@ pub struct AnisetteData {
 }
 
 impl AnisetteData {
-    /// One fresh set of headers. The built-in provider mints them locally;
-    /// `$XTOOL_ANISETTE_URL` delegates to an anisette server instead.
+    /// One fresh set of headers, from the configured provider: the local
+    /// sandbox, an external server (`$XTOOL_ANISETTE_URL`) or a custom
+    /// command.
     pub async fn fetch(http: &reqwest::Client) -> Result<Self> {
         match paths::anisette_url() {
             Some(base) => Self::from_server(http, &base).await,
             None => match paths::anisette_command()? {
                 Some(command) => Self::from_command(http, &command).await,
-                None => provider::fetch(http).await,
+                None => match paths::anisette_local()? {
+                    Some(config) => Self::from_local(http, &config).await,
+                    None => Err(Error::msg(
+                        "no anisette provider: set $XTOOL_ANISETTE_URL, \
+                         $XTOOL_ANISETTE_COMMAND, or a \"local\" sandbox block \
+                         in $XTOOL_HOME/anisette.json (see docs/LOCAL_ANISETTE.md)",
+                    )),
+                },
             },
         }
+    }
+
+    /// Run the local sandbox helper: pins verified, state locked, one mint
+    /// inside Bubblewrap. The lock is held until the sandbox exits.
+    async fn from_local(http: &reqwest::Client, config: &paths::LocalAnisette) -> Result<Self> {
+        let (argv, _lock) = helper::prepare(config)?;
+        Self::from_command(http, &argv).await
     }
 
     async fn from_command(http: &reqwest::Client, command: &[String]) -> Result<Self> {
@@ -314,7 +233,13 @@ impl AnisetteData {
                 }
             }
         }
-        let mut device = DeviceInfo::load()?;
+        let mut device = DeviceInfo {
+            device_id: String::new(),
+            client_info: String::new(),
+            user_agent: String::new(),
+            local_user_id: String::new(),
+            routing_info: DEFAULT_ROUTING_INFO.to_owned(),
+        };
         let mut identity = (field("X-MMe-Client-Info"), field("User-Agent"));
         if identity.0.is_none() || identity.1.is_none() {
             let server = server
@@ -363,6 +288,20 @@ impl AnisetteData {
         }
         if let Some(v) = field("X-Mme-Device-Id") {
             device.device_id = v;
+        }
+        // A provider that keeps quiet about its client speaks for the
+        // Android client its family provisions; the local sandbox helper
+        // always names its own macOS identity (required above).
+        if device.client_info.is_empty() {
+            device.client_info = DEFAULT_CLIENT_INFO.to_owned();
+        }
+        if device.user_agent.is_empty() {
+            device.user_agent = DEFAULT_USER_AGENT.to_owned();
+        }
+        if device.device_id.is_empty() {
+            return Err(Error::msg(format!(
+                "the anisette provider at {base} reported no device identity (X-Mme-Device-Id)"
+            )));
         }
 
         let required = |key: &str| -> Result<String> {

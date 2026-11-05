@@ -26,12 +26,7 @@ const LOOKUP_URL: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 const GSA_CONTENT_TYPE: &str = "text/xml";
 
 /// The service URLs the Grand Slam lookup publishes. The client caches these
-/// per process; the built-in anisette provider calls this one directly.
-pub async fn lookup_endpoints(http: &reqwest::Client) -> Result<Endpoints> {
-    let device = DeviceInfo::load()?;
-    lookup_for_device(http, &device).await
-}
-
+/// per process.
 async fn lookup_for_device(http: &reqwest::Client, device: &DeviceInfo) -> Result<Endpoints> {
     let mut request = http
         .get(LOOKUP_URL)
@@ -80,7 +75,6 @@ pub struct Endpoints {
 
 pub struct GrandSlamClient {
     http: reqwest::Client,
-    device: DeviceInfo,
     endpoints: Mutex<Option<Endpoints>>,
     sms_cookies: Mutex<std::collections::BTreeMap<String, String>>,
 }
@@ -90,7 +84,6 @@ impl GrandSlamClient {
         Ok(Self {
             // GSA dislikes reused keep-alive connections.
             http: crate::tls::apple()?.pool_max_idle_per_host(0).build()?,
-            device: DeviceInfo::load()?,
             endpoints: Mutex::new(None),
             sms_cookies: Mutex::new(std::collections::BTreeMap::new()),
         })
@@ -98,10 +91,6 @@ impl GrandSlamClient {
 
     pub fn http(&self) -> &reqwest::Client {
         &self.http
-    }
-
-    pub fn device(&self) -> &DeviceInfo {
-        &self.device
     }
 
     /// Service URLs, fetched once per process.

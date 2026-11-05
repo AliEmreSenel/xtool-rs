@@ -75,6 +75,13 @@ struct Cli {
 enum Command {
     /// Check the toolchain, the SDK, usbmuxd and your sign-in
     Setup,
+    /// (internal) the anisette sandbox worker; run by the sandbox, not by you
+    #[command(hide = true)]
+    AnisetteWorker {
+        /// Address the ADI server listens on
+        #[arg(long, default_value = "127.0.0.1:16969")]
+        listen: String,
+    },
     /// Manage Apple Developer Services authentication (`login` when omitted)
     Auth {
         #[command(subcommand)]
@@ -292,11 +299,7 @@ enum AuthCmd {
         sms: bool,
     },
     /// Delete the stored credentials
-    Logout {
-        /// Also forget the saved two-factor authentication data
-        #[arg(short, long)]
-        reset_2fa: bool,
-    },
+    Logout,
     /// Show the stored credentials
     Status,
 }
@@ -583,6 +586,10 @@ pub async fn run() -> Result<()> {
 
     match Cli::parse().command {
         Command::Setup => setup().await,
+        Command::AnisetteWorker { listen } => {
+            gs::anisette::helper::worker(&listen).await?;
+            Ok(())
+        }
         Command::Auth { cmd } => {
             auth(cmd.unwrap_or(AuthCmd::Login {
                 username: None,
@@ -685,10 +692,13 @@ async fn setup() -> Result<()> {
     }
     println!("usbmuxd: {}", describe(mobdev::usbmux::devices()));
     match paths::anisette_url() {
-        Some(url) => println!("anisette: {url} (external server, legacy portal only)"),
+        Some(url) => println!("anisette: {url} (external server)"),
         None => match paths::anisette_command()? {
             Some(command) => println!("anisette: local helper ({})", command[0]),
-            None => println!("anisette: built in (provisions this machine on first use)"),
+            None => match paths::anisette_local()? {
+                Some(local) => println!("anisette: local sandbox ({})", local.server.display()),
+                None => println!("anisette: not configured — see docs/LOCAL_ANISETTE.md"),
+            },
         },
     }
     let token = ds::AuthToken::load()?;
@@ -789,18 +799,8 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
             println!("credentials saved to {}", token.save()?.display());
             Ok(())
         }
-        AuthCmd::Logout { reset_2fa } => {
+        AuthCmd::Logout => {
             ds::AuthToken::delete()?;
-            if reset_2fa {
-                // The provisioning the built-in provider signs two-factor
-                // requests with; the next request reprovisions this machine.
-                let path = paths::anisette_dir()?;
-                match std::fs::remove_dir_all(&path) {
-                    Ok(()) => println!("forgot the two-factor device data"),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => println!("could not clear the two-factor data: {e}"),
-                }
-            }
             println!("signed out");
             Ok(())
         }

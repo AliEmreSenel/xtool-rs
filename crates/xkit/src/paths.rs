@@ -51,33 +51,59 @@ pub fn usbmuxd_socket() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/var/run/usbmuxd"))
 }
 
-/// Base URL of an external anisette (Apple device attestation) server.
-/// Unset — the default — xtool mints the headers itself with the built-in
-/// provider; set it to delegate to a server (`anisette`, other anisette servers, …).
+/// Base URL of an external anisette (Apple device attestation) server:
+/// `anisette`, other anisette servers, … Unset — the default — xtool mints the
+/// headers through the local sandbox helper configured in
+/// `$XTOOL_HOME/anisette.json` (see `docs/LOCAL_ANISETTE.md`).
 pub fn anisette_url() -> Option<String> {
     std::env::var("XTOOL_ANISETTE_URL").ok()
 }
 
-/// A local header provider, invoked directly without a shell or inherited
-/// environment. Persist its argv in `$XTOOL_HOME/anisette.json` as `command`.
-pub fn anisette_command() -> Result<Option<Vec<String>>> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Config {
-        command: Vec<String>,
+/// The local sandbox helper: the pins are the review boundary; see
+/// `docs/LOCAL_ANISETTE.md` for the review and the build.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAnisette {
+    /// The reviewed ADI server executable.
+    pub server: PathBuf,
+    /// Its SHA-256 as lower-case hex: xtool refuses a binary that differs.
+    pub server_sha256: String,
+    /// The Apple-signed `adid` binary the server drives.
+    pub binary: PathBuf,
+    /// Private (0700) directory holding the provisioned `identity.json`.
+    pub state_dir: PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnisetteConfig {
+    command: Option<Vec<String>>,
+    local: Option<LocalAnisette>,
+}
+
+/// The saved `$XTOOL_HOME/anisette.json`; absent is `None`.
+fn anisette_config() -> Result<Option<AnisetteConfig>> {
+    let path = home()?.join("anisette.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(
+            serde_json::from_slice::<AnisetteConfig>(&bytes)
+                .map_err(|e| crate::Error::msg(format!("{}: {e}", path.display())))?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
+}
+
+/// A custom header provider, invoked directly without a shell or inherited
+/// environment. Persist its argv in `$XTOOL_HOME/anisette.json` as `command`,
+/// or name one absolute executable in `$XTOOL_ANISETTE_COMMAND`.
+pub fn anisette_command() -> Result<Option<Vec<String>>> {
     let command = if let Some(program) = std::env::var_os("XTOOL_ANISETTE_COMMAND") {
         vec![program.to_string_lossy().into_owned()]
     } else {
-        let path = home()?.join("anisette.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice::<Config>(&bytes)
-                    .map_err(|e| crate::Error::msg(format!("{}: {e}", path.display())))?
-                    .command
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        match anisette_config()?.and_then(|c| c.command) {
+            Some(command) => command,
+            None => return Ok(None),
         }
     };
     if command.is_empty() || !Path::new(&command[0]).is_absolute() {
@@ -88,28 +114,34 @@ pub fn anisette_command() -> Result<Option<Vec<String>>> {
     Ok(Some(command))
 }
 
-/// Where the built-in anisette provider keeps its provisioning (`adi.pb`).
-pub fn anisette_dir() -> Result<PathBuf> {
-    Ok(home()?.join("anisette"))
-}
-
-/// Where Apple's attestation natives are cached, one directory per ABI.
-pub fn anisette_lib_dir() -> Result<PathBuf> {
-    Ok(cache()?.join("anisette/lib").join(anisette_arch()?))
-}
-
-/// The directory name Apple's download uses for this machine's ABI.
-pub fn anisette_arch() -> Result<&'static str> {
-    match std::env::consts::ARCH {
-        "x86_64" => Ok("x86_64"),
-        "aarch64" => Ok("arm64-v8a"),
-        "x86" => Ok("x86"),
-        "arm" => Ok("armeabi-v7a"),
-        other => Err(crate::Error::msg(format!(
-            "Apple ships no attestation natives for {other}; set \
-             $XTOOL_ANISETTE_URL to use an anisette server"
-        ))),
+/// The local sandbox helper, when `$XTOOL_HOME/anisette.json` carries a
+/// `local` block.
+pub fn anisette_local() -> Result<Option<LocalAnisette>> {
+    let Some(local) = anisette_config()?.and_then(|c| c.local) else {
+        return Ok(None);
+    };
+    if local.server_sha256.len() != 64
+        || !local
+            .server_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(crate::Error::msg(
+            "anisette server_sha256 must be 64 lower-case hex digits",
+        ));
     }
+    for (what, path) in [
+        ("server", &local.server),
+        ("binary", &local.binary),
+        ("state_dir", &local.state_dir),
+    ] {
+        if !path.is_absolute() {
+            return Err(crate::Error::msg(format!(
+                "anisette {what} must name an absolute path"
+            )));
+        }
+    }
+    Ok(Some(local))
 }
 
 /// Where downloaded Swift SDKs (Darwin/iOS) are unpacked for toolset use.

@@ -358,9 +358,10 @@ partial lines, cancellation draining, EOF and disconnection errors.
 ## Local anisette
 
 Signing reuses the saved Apple session and the configured local anisette
-provider. Its reviewed offline sandbox remains in place. See
-[LOCAL_ANISETTE.md](LOCAL_ANISETTE.md) for its source pin, isolation and SMS
-authentication setup.
+provider. xtool mints its headers by running the reviewed ADI server in a
+native Bubblewrap sandbox (no in-process provider); `docs/LOCAL_ANISETTE.md`
+documents the source pin, the `local` block in `anisette.json`, the isolation
+and the SMS authentication setup.
 
 ## Verification record
 
