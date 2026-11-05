@@ -102,8 +102,6 @@ waiting. In another terminal, run a Linux LLDB with the remote-ios platform:
 
 ```text
 platform select remote-ios
-settings set target.memory-module-load-level minimal
-settings set target.preload-symbols false
 settings set target.process.memory-cache-line-size 16384
 settings set symbols.enable-external-lookup false
 settings set symbols.enable-lldb-index-cache true
@@ -169,6 +167,30 @@ files. Measured in interleaved pairs against the session above: 32.4 s and
 37.6 s with the cache warm, 37.0 s and 40.8 s without it, 36.7 s for the first
 session after a cleared cache. The app's own symbols, source and breakpoints
 need none of this.
+
+System-library *function names* never resolve over a userspace tunnel on
+a Linux host: a function name needs the binary's symbol table, and this
+host has none. The iPhoneOS SDK ships `.tbd` linker stubs, and the
+personalized developer image carries the Instruments daemons only. What
+LLDB does resolve is the module behind every address, from the module list
+it reads over the wire, and the app's own binary resolves fully, source
+line included. Measured on a crash session of the same 230-library app,
+where all 51 system frames are module-named (`libsystem_kernel.dylib`,
+`libsystem_c.dylib`, `libc++abi.dylib`) in every load-level setting:
+
+```text
+LLDB defaults                      connect 0.95 s   to main 33.5 s
+memory-module-load-level minimal   connect 0.94 s   to main 37.8 s
+complete + preload-symbols true    connect 0.93 s   to main 89.6 s
+```
+
+`minimal` and `preload-symbols false` change nothing you can see and cost
+time, so the printout leaves LLDB's module-load settings at their
+defaults. Real system symbols need the device's system binaries on the
+host: `com.apple.dt.fetchsymbols` streams them (~1-2 GB, iOS 27 protocol
+unverified), and a Linux LLDB additionally needs the dyld shared cache
+exploded into a dylib tree before `--sysroot` can use it. xtool
+implements neither.
 
 On this host, the existing Swift LLDB is `/usr/lib/swift/usr/bin/lldb`. It
 needs the already installed Python 3.12 runtime:

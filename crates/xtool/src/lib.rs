@@ -2433,8 +2433,6 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
                     }
                     eprintln!("debugger listening on 127.0.0.1:{port}");
                     eprintln!("LLDB: platform select remote-ios");
-                    eprintln!("      settings set target.memory-module-load-level minimal");
-                    eprintln!("      settings set target.preload-symbols false");
                     // Measured on iPhone 13 / iOS 27.0: LLDB's 512-byte default
                     // makes it read system libraries in 512-byte round trips, at
                     // the device's 16 KiB page size it takes a twentieth as many.
