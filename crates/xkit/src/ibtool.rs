@@ -586,7 +586,12 @@ fn array(items: Vec<u32>) -> Object {
 /// that reach it, the arrays the root dict names.
 fn archive(name: &str, roots: &[&El]) -> nib::Archive {
     let mut objects: Vec<&El> = Vec::new();
+    // A unit's top-level objects are its roots. `collect` takes a root and
+    // every element beneath it that carries an id, so a root's id is the
+    // graph's length plus one - the id it holds when its collection begins.
+    let mut top: Vec<u32> = Vec::new();
     for root in roots {
+        top.push(objects.len() as u32 + 1);
         collect(root, &mut objects);
     }
     // oid 0 is the root dict; the graph follows in document order, then the
@@ -626,9 +631,6 @@ fn archive(name: &str, roots: &[&El]) -> nib::Archive {
         records.len() as u32 - 1
     };
     let graph: Vec<u32> = (1..=objects.len() as u32).collect();
-    // `collect` takes a unit's root first, so the roots are the graph's
-    // first records, in order: they are the archive's top-level objects.
-    let top: Vec<u32> = (1..=roots.len() as u32).collect();
     let windows: Vec<u32> = objects
         .iter()
         .enumerate()
@@ -984,24 +986,73 @@ mod tests {
             archive.obj,
             "the stream rebuilds from its records"
         );
-        // The class table opens with the standard classes no record names.
+        // The class table opens with the standard classes, fixed: a
+        // record's class among them - NSObject, UIProxyObject - stands at
+        // its head place, not in the records' order.
         let names: Vec<String> = archive
             .classes
             .iter()
             .map(|c| String::from_utf8_lossy(c).into_owned())
             .collect();
-        let used: Vec<String> = records.iter().map(|r| r.class.clone()).collect();
         let head: Vec<String> = nib::STANDARD_CLASSES
             .iter()
             .map(|s| s.to_string())
-            .filter(|s| !used.contains(s))
             .collect();
         assert_eq!(names[..head.len()], head[..], "the standard head");
-        for c in nib::STANDARD_CLASSES {
-            assert!(names.iter().any(|n| n == c), "{c} in the class table");
-        }
         // The partial plist an iOS compile leaves is the empty dict.
         assert_eq!(std::fs::read(&partial).expect("partial"), EMPTY_PLIST);
+    }
+
+    #[test]
+    fn the_top_level_objects_are_the_roots_not_their_interior_ids() {
+        let dir = dir("top");
+        let input = dir.join("Cell.xib");
+        std::fs::write(&input, XIB).expect("write");
+        let out = dir.join("Cell.nib");
+        run(&s(&[
+            "--compile",
+            out.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ]))
+        .expect("compiles");
+        let archive = nib::Archive::read(&std::fs::read(&out).expect("nib")).expect("reads");
+        let records = archive.records().expect("records");
+        // The dict names an array for each list; an array's items are its
+        // references, in order.
+        let items = |key: &str| -> Vec<u32> {
+            let oid = records[0]
+                .properties
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| match v {
+                    ArchiveValue::Reference(oid) => *oid as usize,
+                    _ => panic!("the dict's {key} is not a reference"),
+                })
+                .expect(key);
+            records[oid]
+                .properties
+                .iter()
+                .map(|(_, v)| match v {
+                    ArchiveValue::Reference(oid) => *oid,
+                    _ => panic!("an array item is not a reference"),
+                })
+                .collect()
+        };
+        // The ids: 1 File's Owner, 2 its outlet, 3 First Responder, 4 the
+        // cell, 5 the label, 6 the connection record. The top level is the
+        // three direct children of `objects` - the outlet's id is not one
+        // of them, the cell's is.
+        assert_eq!(items("UINibTopLevelObjectsKey"), [1, 3, 4]);
+        assert_eq!(
+            items("UINibConnectionsKey"),
+            [6],
+            "the outlet is a connection"
+        );
+        assert_eq!(
+            items("UINibObjectsKey"),
+            [1, 2, 3, 4, 5],
+            "the graph is every element with an id"
+        );
     }
 
     #[test]

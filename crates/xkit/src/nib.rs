@@ -7,21 +7,23 @@
 //! 129 an iOS `ibtool` compiles for the apps xtool builds, every one of them
 //! this format. A file is a 50-byte header and six regions. The header is the
 //! ten-byte magic, the format version 1.10, the object count, the header's
-//! size, and a table of six little-endian u32s: two sizes counted from the
-//! end of the header and four offsets from the start of the file, naming
+//! size, and a table of six little-endian u32s: stream A's size in bytes and
+//! the class count - one varint per class - counted from the end of the
+//! header, and four offsets from the start of the file, naming
 //!
 //! ```text
-//! [50, 50+t4)        stream A   one varint per class: the records naming it
-//! [50+t4, 50+t0)     stream B
-//! [50+t0, t2)        stream C
+//! [50, t1)           stream A   one varint per class: the records naming it
+//! [t1, t1)           stream B   measured empty on every archive
+//! [t1, t2)           stream C   measured empty: t2 repeats the pool's start
 //! [t1, t3)           the string pool: varint-length-prefixed strings
 //! [t3, t5)           the object stream: the token stream below
 //! [t5, size)         the class table: C strings that state their length
 //! ```
 //!
-//! measured: the streams run from the header, the pool, the object stream and
-//! the class table run to the end of the file. `t2` names stream C's end and
-//! lands inside the pool in most files - it is not a bound the pool, the
+//! measured: stream A runs from the header to the pool, one varint per
+//! class, and its varints sum to the object count; the pool, the object
+//! stream and the class table run to the end of the file. `t2` names stream
+//! C's end and repeats the pool's start - it is not a bound the pool, the
 //! objects or the classes need.
 //!
 //! A varint is 7-bit chunks, most significant first, the chunk with the high
@@ -48,11 +50,11 @@
 //! order, so its markers land at the measured positions; the reader takes
 //! the indices from the file's pool, so a stream that interns the keys
 //! elsewhere still reads. The class table opens with the classes the encoder
-//! always knows - UIProxyObject, NSString, UIClassSwapper, NSDictionary,
-//! UIRuntimeOutletConnection, measured at the head in that order, each one
-//! skipped where a record's class takes it into the pool's order - and then
-//! names the classes the records carry, in the pool's order; stream A counts
-//! the records per class in the table's order. Every record stream of the 24
+//! always knows - NSString, UIClassSwapper, NSDictionary, NSObject,
+//! UIProxyObject, measured at the head of 22 of the 24 files in that order,
+//! fixed: a record's class among them stands at its head place - and then
+//! names the classes the records carry that the head does not hold, in the
+//! pool's order; stream A counts the records per class in the table's order. Every record stream of the 24
 //! rebuilds byte for byte from the records this module reads, and every
 //! archive this writer emits parses under the same grammar. The AppKit
 //! archives under the SDK carry a record encoding of their own inside the
@@ -109,15 +111,16 @@ pub const STANDARD_POOL: [&str; 12] = [
     "IBUINibLNEVersionKey",
 ];
 /// The classes the encoder always knows, in the measured order: the class
-/// table opens with those no record names, and the records' classes follow
-/// in the pool's order. Measured at the head of every iOS table, each one
-/// skipped where a record's class carries it into the pool's order.
+/// table opens with all five, fixed - a record's class among them stands at
+/// its head place - and the records' other classes follow in the pool's
+/// order. Measured at the head of 22 of the 24 iOS files; the two older
+/// files open with UIProxyObject first and carry UIRuntimeOutletConnection.
 pub const STANDARD_CLASSES: [&str; 5] = [
-    "UIProxyObject",
     "NSString",
     "UIClassSwapper",
     "NSDictionary",
-    "UIRuntimeOutletConnection",
+    "NSObject",
+    "UIProxyObject",
 ];
 
 /// The stream's markers: the pool's positions of the keys that state a
@@ -242,9 +245,11 @@ impl Archive {
             .chain(ENDIAN.iter().copied())
             .collect();
         // The streams run from the header; the pool, the object stream and
-        // the class table run to the end. Stream C is empty, so its end is
-        // where the pool starts.
-        let t4 = a.len() as u32;
+        // the class table run to the end. Stream A carries one varint per
+        // class, so its varint count is the class count the header names at
+        // 42; its bytes are the size it names at 26. Stream C is empty, so
+        // its end is where the pool starts.
+        let t4 = self.a.len() as u32;
         let t0 = (a.len() + b.len()) as u32;
         let t1 = (HEADER + a.len() + b.len()) as u32;
         let t2 = t1;
@@ -290,20 +295,21 @@ impl Archive {
             .step_by(4)
             .map(|at| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()))
             .collect();
-        // Streams A and B run from the header; the pool, the object stream
-        // and the class table run to the end. Stream C's end (t2) is not a
-        // bound anything needs - it lands inside the pool in most files.
-        let (a_end, b_end) = (HEADER + tab[4] as usize, HEADER + tab[0] as usize);
+        // Stream A is one varint per class and runs from the header to the
+        // pool; stream B is measured empty on every archive. The pool, the
+        // object stream and the class table run to the end. Stream C's end
+        // (t2) repeats the pool's start - it is not a bound anything needs.
+        let pool_start = tab[1] as usize;
         let (pool, obj, cls) = (
-            tab[1] as usize..tab[3] as usize,
+            pool_start..tab[3] as usize,
             tab[3] as usize..tab[5] as usize,
             tab[5] as usize..data.len(),
         );
-        if !(HEADER..=b_end).contains(&a_end) || pool.end > obj.start || obj.end > cls.start {
+        if pool_start < HEADER || pool_start > pool.end || obj.end > cls.start {
             return Err(Error::msg("an archive whose regions do not run in order"));
         }
-        let a = read_varints(data, HEADER, a_end)?;
-        let b = read_varints(data, a_end, b_end)?;
+        let a = read_varints(data, HEADER, pool_start)?;
+        let b = Vec::new();
         let mut pool_list = Vec::new();
         let mut at = pool.start;
         while at < pool.end {
@@ -560,9 +566,9 @@ impl Pool {
 
 /// Build one archive from objects: the pool opens with the measured prefix,
 /// so the stream's markers land at their measured positions; the class
-/// table opens with the standard classes no record names, names the
-/// records' classes in the pool's order, and stream A counts the records
-/// per class.
+/// table opens with the standard classes, fixed - a record's class among
+/// them stands at its head place - names the records' other classes in the
+/// pool's order, and stream A counts the records per class.
 pub fn build(objects: &[Object]) -> Archive {
     let mut pool = Pool::new();
     for s in STANDARD_POOL {
@@ -572,18 +578,17 @@ pub fn build(objects: &[Object]) -> Archive {
     for o in objects {
         obj.extend_from_slice(&write_tokens(&o.tokens(&mut pool), pool.strings()));
     }
+    let head: Vec<Vec<u8>> = STANDARD_CLASSES
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
     let used: Vec<Vec<u8>> = pool
         .strings()
         .iter()
-        .filter(|s| objects.iter().any(|o| o.class.as_bytes() == **s))
+        .filter(|s| !head.contains(s) && objects.iter().any(|o| o.class.as_bytes() == **s))
         .cloned()
         .collect();
-    let classes: Vec<Vec<u8>> = STANDARD_CLASSES
-        .iter()
-        .map(|s| s.as_bytes().to_vec())
-        .filter(|s| !used.contains(s))
-        .chain(used.iter().cloned())
-        .collect();
+    let classes: Vec<Vec<u8>> = head.into_iter().chain(used).collect();
     let a: Vec<u64> = classes
         .iter()
         .map(|c| {
@@ -735,22 +740,21 @@ mod tests {
             .iter()
             .map(|c| String::from_utf8(c.clone()).expect("a class name"))
             .collect();
-        // The standard classes no record names, then the records' classes
-        // in the pool's order - NSDictionary is a record's class, so it
-        // joins the records' order, not the head.
+        // The head is fixed: NSDictionary is a record's class and stands
+        // at its head place, the records' other classes follow in order.
         assert_eq!(
             names,
             [
-                "UIProxyObject",
                 "NSString",
                 "UIClassSwapper",
-                "UIRuntimeOutletConnection",
                 "NSDictionary",
+                "NSObject",
+                "UIProxyObject",
                 "UIView",
                 "UILabel"
             ]
         );
-        assert_eq!(archive.a, vec![0, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(archive.a, vec![0, 0, 1, 0, 0, 1, 1]);
     }
 
     #[test]
@@ -778,8 +782,10 @@ mod tests {
         );
     }
 
-    /// Apple's own iOS archives: the payloads of apps built by Apple's
-    /// toolchain, named by `XTOOL_GT_NIBS` as a directory to walk.
+    /// Archives compiled by Apple's own toolchain - a shipping app's
+    /// payloads, say - named by `XTOOL_GT_NIBS` as a directory to walk.
+    /// A corpus of xtool's own older output is not ground truth: read it
+    /// as a fixture, not as Apple's bytes.
     fn ground_truth_nibs() -> Vec<std::path::PathBuf> {
         let Ok(root) = std::env::var("XTOOL_GT_NIBS") else {
             return Vec::new();
@@ -812,6 +818,24 @@ mod tests {
         for path in &paths {
             let data = std::fs::read(path).expect("payload");
             let archive = Archive::read(&data).expect("Apple's payload reads");
+            assert_eq!(
+                archive.write(),
+                data,
+                "the archive rebuilds byte for byte: {}",
+                path.display()
+            );
+            assert_eq!(
+                archive.a.len(),
+                archive.classes.len(),
+                "one varint per class: {}",
+                path.display()
+            );
+            assert_eq!(
+                archive.a.iter().sum::<u64>() as u32,
+                archive.objects,
+                "the tallies name every object: {}",
+                path.display()
+            );
             let records = archive
                 .records()
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
