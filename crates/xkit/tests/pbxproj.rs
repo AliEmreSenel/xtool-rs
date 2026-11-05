@@ -18,6 +18,29 @@ fn project() -> Project {
 }
 
 #[test]
+fn all_digit_object_ids_preserve_the_project_graph() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/BuildTest/BuildTest.xcodeproj/project.pbxproj");
+    // These fixture ids share a prefix. Replacing its hex letters makes every
+    // id numeric, with enough leading zeroes to fit in an integer.
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("AA0000000000000000000A", "0000000000000000000000");
+    let project = Project::parse(&text, &path).expect("numeric object ids parse");
+    assert_eq!(project.configuration_names(), ["Debug", "Release"]);
+    let target = project.app_target().unwrap();
+    assert_eq!(target.name(), "BuildTest");
+    assert_eq!(target.product_file_name().as_deref(), Some("BuildTest.app"));
+    let settings = target.settings(Some("Debug"), None).unwrap();
+    assert_eq!(settings.bundle_id().as_deref(), Some("dev.xtool.buildtest"));
+    let sources = target.sources(&settings);
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().any(|s| s.path.ends_with("main.swift")));
+    assert!(sources.iter().any(|s| s.path.ends_with("Shader.metal")));
+    assert_eq!(target.resources(&settings).len(), 1);
+}
+
+#[test]
 fn the_project_and_its_single_app_target() {
     let project = project();
     assert_eq!(project.name(), "NetDisplay");

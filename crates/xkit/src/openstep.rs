@@ -308,8 +308,13 @@ fn utf8_len(first: u8) -> usize {
 /// or a real with a dot: Rust reads a 24-hex object id like
 /// `504642E53053488800601248` as scientific notation, and a reader that takes
 /// an id for a number drops the entry it names — a source file lost from a
-/// build phase. The format's own reals carry a dot.
+/// build phase. All 24-hex object ids must stay strings, including all-digit
+/// ids with leading zeroes that would otherwise parse as small integers.
+/// The format's own reals carry a dot.
 fn number(token: &str) -> Option<Value> {
+    if token.len() == 24 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     if let Ok(i) = token.parse::<i64>() {
         return Some(Value::from(i));
     }
@@ -396,6 +401,20 @@ mod tests {
             Some("504642E53053488800601248"),
             "an id is a string, not a number"
         );
+    }
+
+    #[test]
+    fn all_digit_object_ids_stay_strings() {
+        let d = dict(
+            r#"{
+            rootObject = 000000000000000000000005;
+            targets = (000000000000000000000004, 123456789012345678901234,);
+            }"#,
+        );
+        assert_eq!(d.str("rootObject"), Some("000000000000000000000005"));
+        let targets = d.array("targets").unwrap();
+        assert_eq!(targets[0].as_string(), Some("000000000000000000000004"));
+        assert_eq!(targets[1].as_string(), Some("123456789012345678901234"));
     }
 
     #[test]
