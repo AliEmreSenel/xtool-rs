@@ -2870,6 +2870,7 @@ impl<'a> Context<'a> {
         });
         let swift = self.swift_sources(target, settings, work)?;
         let mut objects = Vec::new();
+        let mut copied_resources = false;
         for phase in target.phases() {
             match phase {
                 Phase::Sources { .. } => {
@@ -2912,7 +2913,10 @@ impl<'a> Context<'a> {
                 // The links were collected, and their producers built,
                 // before anything compiled.
                 Phase::Frameworks { .. } => {}
-                Phase::Resources { .. } => self.copy_resources(target, settings, &dir, work)?,
+                Phase::Resources { .. } => {
+                    self.copy_resources(target, settings, &dir, work)?;
+                    copied_resources = true;
+                }
                 Phase::CopyFiles { .. } => self.copy_files(target, settings, &dir)?,
                 Phase::ShellScript {
                     name,
@@ -2945,6 +2949,12 @@ impl<'a> Context<'a> {
                     )));
                 }
             }
+        }
+
+        // Synchronized membership can supply resources even when the target
+        // has no explicit resources phase.
+        if !copied_resources {
+            self.copy_resources(target, settings, &dir, work)?;
         }
 
         // The Metal sources compiled to AIR modules above; metallib links

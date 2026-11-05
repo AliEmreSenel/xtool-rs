@@ -16,13 +16,11 @@
 //! its own name asks for the same thing `$(inherited)` does, and is merged so.
 //!
 //! A `PBXFileSystemSynchronizedRootGroup` (Xcode 16 folder references) is
-//! modelled for the sources phase, which its membership feeds: a synced
+//! modelled for the sources and resources phases: a synced
 //! folder compiles as a whole, and its exception sets remove paths from a
 //! synced target's membership and add them for a target the folder is not
-//! synced into ([`Target::sources`]). Resources from a synced folder, and
-//! conditional setting assignments (`KEY[sdk=…]`), are not modelled. A
-//! project that uses them builds from what the model does see, never from
-//! a guess.
+//! synced into ([`Target::sources`], [`Target::resources`]). Resource packages
+//! stay intact, and localized resources retain their locale directories.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -889,7 +887,10 @@ impl<'a> Target<'a> {
         // Xcode 16's synchronized folders carry the bulk of a target's
         // membership, and the sources phase lists only what the developer
         // pulled out of the folder. The two lists meet without a collision.
-        for source in self.synchronized_sources() {
+        for source in self.synchronized_files(settings) {
+            if !source.kind.is_compilable() {
+                continue;
+            }
             if !sources.iter().any(|listed| listed.path == source.path) {
                 sources.push(source);
             }
@@ -897,7 +898,7 @@ impl<'a> Target<'a> {
         sources
     }
 
-    /// The sources Xcode 16's synchronized folders bring to this target.
+    /// The files Xcode 16's synchronized folders bring to this target.
     ///
     /// A folder the target lists in `fileSystemSynchronizedGroups` joins the
     /// build as a whole: every compilable file under its path compiles, and
@@ -908,8 +909,13 @@ impl<'a> Target<'a> {
     /// notification extension compiles one class out of the app's folder
     /// this way: in its own module, so its sources name the class with no
     /// import to write.
-    fn synchronized_sources(&self) -> Vec<Source> {
+    fn synchronized_files(&self, settings: &Settings) -> Vec<Source> {
         let listed = strings(self.dict, "fileSystemSynchronizedGroups");
+        let locator = self.project.locator(
+            settings.sdk_root(),
+            settings.built_products(),
+            settings.developer_dir(),
+        );
         let mut out = Vec::new();
         for (id, value) in self.project.objects.iter() {
             let Some(group) = value.as_dictionary() else {
@@ -918,10 +924,14 @@ impl<'a> Target<'a> {
             if group.str("isa") != Some("PBXFileSystemSynchronizedRootGroup") {
                 continue;
             }
-            let Some(path) = group.str("path") else {
+            let file = FileReference {
+                id: id.clone(),
+                dict: group,
+                project: self.project,
+            };
+            let Some(root) = file.resolve(&locator) else {
                 continue;
             };
-            let root = self.project.src_root.join(path);
             // The exception sets naming this target: what stays out of a
             // synced folder, and the whole membership a folder outside the
             // target's list brings.
@@ -936,24 +946,45 @@ impl<'a> Target<'a> {
                 named.extend(
                     strings(exceptions, "membershipExceptions")
                         .into_iter()
-                        .map(|file| root.join(file)),
+                        .map(|file| normalize(&root.join(file))),
                 );
             }
-            let paths: Vec<PathBuf> = if listed.iter().any(|group_id| group_id == id) {
-                walk_files(&root)
-                    .into_iter()
-                    .filter(|path| !named.iter().any(|kept| kept == path))
-                    .collect()
+            let explicit_folders: Vec<_> = strings(group, "explicitFolders")
+                .into_iter()
+                .map(|path| root.join(path))
+                .collect();
+            let paths = if listed.iter().any(|group_id| group_id == id) {
+                synchronized_paths(&root, &named, &explicit_folders)
             } else {
                 named
+                    .into_iter()
+                    .flat_map(|path| {
+                        if path.is_dir()
+                            && !is_resource_package(&path)
+                            && !explicit_folders.contains(&path)
+                        {
+                            synchronized_paths(&path, &[], &explicit_folders)
+                        } else {
+                            vec![path]
+                        }
+                    })
+                    .collect()
             };
-            out.extend(paths.into_iter().filter_map(|path| {
-                let kind = file_type_of(&path);
-                kind.is_compilable().then(|| Source {
+            out.extend(paths.into_iter().map(|path| {
+                let relative = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+                let declared = group
+                    .dict("explicitFileTypes")
+                    .and_then(|types| types.str(&relative));
+                let kind = if explicit_folders.contains(&path) {
+                    FileType::Bundle
+                } else {
+                    FileType::from_pbx(declared, &path.to_string_lossy())
+                };
+                Source {
                     path,
                     kind,
                     compiler_flags: Vec::new(),
-                })
+                }
             }));
         }
         out
@@ -1063,7 +1094,8 @@ impl<'a> Target<'a> {
             settings.built_products(),
             settings.developer_dir(),
         );
-        self.files(PhaseKind::Resources, &locator)
+        let mut resources: Vec<Resource> = self
+            .files(PhaseKind::Resources, &locator)
             .into_iter()
             .flat_map(|(file, _)| {
                 // A variant group expands to one resource per locale; Xcode
@@ -1089,7 +1121,27 @@ impl<'a> Target<'a> {
                     })
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        for file in self.synchronized_files(settings) {
+            if !is_synchronized_resource(&file.path, file.kind)
+                || settings.info_plist().as_ref() == Some(&file.path)
+                || settings.entitlements().as_ref() == Some(&file.path)
+                || resources.iter().any(|resource| resource.path == file.path)
+            {
+                continue;
+            }
+            let locale = file.path.ancestors().skip(1).find_map(|parent| {
+                (parent.extension()?.to_str()? == "lproj")
+                    .then(|| parent.file_stem()?.to_str().map(str::to_owned))
+                    .flatten()
+            });
+            resources.push(Resource {
+                path: file.path,
+                kind: file.kind,
+                locale,
+            });
+        }
+        resources
     }
 
     /// The files of every CopyFiles phase, resolved, each with the directory
@@ -2272,10 +2324,58 @@ pub fn file_type_of(path: &Path) -> FileType {
     FileType::from_pbx(None, &name)
 }
 
-/// Every file under a directory, depth first. A directory the file system
-/// will not read — one a synchronized folder names that is not on disk —
-/// holds nothing.
-fn walk_files(dir: &Path) -> Vec<PathBuf> {
+/// Packages are build inputs in their own right, not groups of loose files.
+fn is_resource_package(path: &Path) -> bool {
+    matches!(
+        file_type_of(path),
+        FileType::AssetCatalog
+            | FileType::Bundle
+            | FileType::Framework
+            | FileType::XcFramework
+            | FileType::Product
+    ) || matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some(
+            "atlas"
+                | "scnassets"
+                | "mlmodelc"
+                | "xcstickers"
+                | "docc"
+                | "xcodeproj"
+                | "xcworkspace"
+        )
+    )
+}
+
+fn is_synchronized_resource(path: &Path, kind: FileType) -> bool {
+    !kind.is_compilable()
+        && !matches!(
+            kind,
+            FileType::Header
+                | FileType::Framework
+                | FileType::StaticLibrary
+                | FileType::Dylib
+                | FileType::XcFramework
+                | FileType::Product
+        )
+        && !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some(
+                "entitlements"
+                    | "xcconfig"
+                    | "pch"
+                    | "modulemap"
+                    | "docc"
+                    | "xcodeproj"
+                    | "xcworkspace"
+                    | "xctestplan"
+            )
+        )
+}
+
+/// Walk synchronized groups without dismantling catalogs, bundles or explicit
+/// folder references. Excluding a directory excludes all of its children.
+fn synchronized_paths(dir: &Path, excluded: &[PathBuf], folders: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -2284,13 +2384,21 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+                || excluded.iter().any(|excluded| path.starts_with(excluded))
+            {
+                continue;
+            }
+            if path.is_dir() && !is_resource_package(&path) && !folders.contains(&path) {
                 stack.push(path);
             } else {
                 out.push(path);
             }
         }
     }
+    out.sort();
     out
 }
 
@@ -3381,6 +3489,94 @@ mod tests {
         // set for it puts into its membership — compiled in its own module,
         // so its sources name the class with no import.
         assert_eq!(names("Extension"), ["Folder/Gift.swift", "Service.swift"]);
+    }
+
+    #[test]
+    fn synchronized_resources_preserve_packages_locales_and_target_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let text = SYNCED
+            .replace("path = Folder;", "path = Folder; explicitFolders = (Raw); explicitFileTypes = { shader = sourcecode.metal; };")
+            .replace("Keep/Info.plist,", "Keep/Info.plist, Excluded,")
+            .replace("Gift.swift,", "Gift.swift, Shared.wav,")
+            .replace("PRODUCT_NAME = App;", "PRODUCT_NAME = App; INFOPLIST_FILE = Container/Folder/Config.plist;")
+            .replace("children = (AA60, AA70, AA71);", "children = (AA60, AA70, AA71); path = Container;");
+        for file in [
+            "hero.png",
+            "sound.mp3",
+            "Shared.wav",
+            "Font.otf",
+            "Scene.sks",
+            "shader",
+            "Config.plist",
+            "App.entitlements",
+            "Prefix.pch",
+            "Settings.xcconfig",
+            "Source.swift",
+            "Header.h",
+            "Keep/Info.plist",
+            "Excluded/secret.mp3",
+            ".hidden/file.png",
+            ".DS_Store",
+            "fr.lproj/Localizable.strings",
+            "Base.lproj/Main.storyboard",
+            "Images.xcassets/hero.imageset/Contents.json",
+            "Images.xcassets/hero.imageset/hero.png",
+            "Extra.bundle/Inner/data.json",
+            "Extra.bundle/DoNotCompile.swift",
+            "Ships.atlas/ship.png",
+            "Raw/Inner/file.wav",
+        ] {
+            let path = root.join("Container/Folder").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
+        let project = Project::parse(&text, &root.join("Sync.xcodeproj/project.pbxproj")).unwrap();
+        let app = project.target("App").unwrap();
+        let settings = app.settings(None, None).unwrap();
+        let mut resources: Vec<_> = app
+            .resources(&settings)
+            .into_iter()
+            .map(|r| {
+                (
+                    r.path
+                        .strip_prefix(root.join("Container/Folder"))
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    r.locale,
+                )
+            })
+            .collect();
+        resources.sort();
+        assert_eq!(
+            resources,
+            vec![
+                ("Base.lproj/Main.storyboard".into(), Some("Base".into())),
+                ("Extra.bundle".into(), None),
+                ("Font.otf".into(), None),
+                ("Images.xcassets".into(), None),
+                ("Raw".into(), None),
+                ("Scene.sks".into(), None),
+                ("Shared.wav".into(), None),
+                ("Ships.atlas".into(), None),
+                ("fr.lproj/Localizable.strings".into(), Some("fr".into())),
+                ("hero.png".into(), None),
+                ("sound.mp3".into(), None),
+            ]
+        );
+        let sources = app.sources(&settings);
+        assert!(sources
+            .iter()
+            .any(|s| s.path.ends_with("shader") && s.kind == FileType::Metal));
+        assert!(!sources
+            .iter()
+            .any(|s| s.path.ends_with("DoNotCompile.swift")));
+        let extension = project.target("Extension").unwrap();
+        let settings = extension.settings(None, None).unwrap();
+        let resources = extension.resources(&settings);
+        assert_eq!(resources.len(), 1);
+        assert!(resources[0].path.ends_with("Shared.wav"));
     }
 
     #[test]

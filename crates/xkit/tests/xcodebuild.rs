@@ -146,3 +146,121 @@ fn builds_the_metal_shader_into_the_apps_metallib() {
         ["fillKernel"]
     );
 }
+
+#[test]
+fn synchronized_media_reaches_the_app_and_ipa_without_an_explicit_resources_phase() {
+    let Some(installed) = sdk::DarwinSDK::current().unwrap() else {
+        eprintln!("skipped: no Darwin SDK installed");
+        return;
+    };
+    let Ok(tools) = xcodebuild::Tools::find() else {
+        eprintln!("skipped: Swift toolchain is not installed");
+        return;
+    };
+    let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fixture_root = fixture().parent().unwrap().to_path_buf();
+    for file in ["main.swift", "Shader.metal", "App/Info.plist"] {
+        let destination = root.join(file);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::copy(fixture_root.join(file), destination).unwrap();
+    }
+    let project_dir = root.join("BuildTest.xcodeproj");
+    std::fs::create_dir(&project_dir).unwrap();
+    let text = std::fs::read_to_string(fixture().join("project.pbxproj")).unwrap()
+        .replace("objects = {", "objects = { MEDIA = { isa = PBXFileSystemSynchronizedRootGroup; path = Media; sourceTree = SOURCE_ROOT; };")
+        .replace("name = BuildTest;", "name = BuildTest; fileSystemSynchronizedGroups = (MEDIA);")
+        .replace("AA0000000000000000000A16 /* Resources */,", "");
+    std::fs::write(project_dir.join("project.pbxproj"), text).unwrap();
+    let media = [
+        ("Audio/theme.mp3", "theme.mp3", b"audio payload".as_slice()),
+        ("Fonts/Custom.otf", "Custom.otf", b"font payload".as_slice()),
+        (
+            "Particles/Burst.sks",
+            "Burst.sks",
+            b"particle payload".as_slice(),
+        ),
+        (
+            "Extra.bundle/Inner/data.json",
+            "Extra.bundle/Inner/data.json",
+            b"{}".as_slice(),
+        ),
+        (
+            "fr.lproj/Localizable.strings",
+            "fr.lproj/Localizable.strings",
+            b"\"play\" = \"Jouer\";".as_slice(),
+        ),
+    ];
+    for (source, _, bytes) in media {
+        let path = root.join("Media").join(source);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let set = root.join("Media/Images.xcassets/hero.imageset");
+    std::fs::create_dir_all(&set).unwrap();
+    std::fs::write(
+        set.join("Contents.json"),
+        r#"{"images":[{"filename":"hero.png","scale":"1x"}]}"#,
+    )
+    .unwrap();
+    let mut png = png::Encoder::new(std::fs::File::create(set.join("hero.png")).unwrap(), 1, 1);
+    png.set_color(png::ColorType::Rgb);
+    png.write_header()
+        .unwrap()
+        .write_image_data(&[10, 20, 30])
+        .unwrap();
+    let mut info = plist::Value::from_file(root.join("App/Info.plist")).unwrap();
+    info.as_dictionary_mut().unwrap().insert(
+        "UIAppFonts".into(),
+        vec![plist::Value::from("Custom.otf")].into(),
+    );
+    info.to_file_xml(root.join("App/Info.plist")).unwrap();
+    let project = pbxproj::Project::open(&project_dir).unwrap();
+    let build = xcodebuild::build(&xcodebuild::Request {
+        target: project.app_target().unwrap(),
+        configuration: Some("Debug".into()),
+        sdk: &paths,
+        out_dir: &root.join("out"),
+        tools: &tools,
+        tool_program: None,
+    })
+    .unwrap();
+    let app = build.app.unwrap();
+    let ipa = root.join("BuildTest.ipa");
+    xkit::pack::write_ipa(&app, &ipa).unwrap();
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(ipa).unwrap()).unwrap();
+    for (_, destination, bytes) in media {
+        assert_eq!(std::fs::read(app.dir.join(destination)).unwrap(), bytes);
+        let mut archived = Vec::new();
+        std::io::Read::read_to_end(
+            &mut zip
+                .by_name(&format!("Payload/BuildTest.app/{destination}"))
+                .unwrap(),
+            &mut archived,
+        )
+        .unwrap();
+        assert_eq!(archived, bytes);
+    }
+    let info = plist::Value::from_file(app.dir.join("Info.plist")).unwrap();
+    assert_eq!(
+        info.as_dictionary().unwrap()["UIAppFonts"]
+            .as_array()
+            .unwrap()[0]
+            .as_string(),
+        Some("Custom.otf")
+    );
+    let car = std::fs::read(app.dir.join("Assets.car")).unwrap();
+    let mut archived_car = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zip.by_name("Payload/BuildTest.app/Assets.car").unwrap(),
+        &mut archived_car,
+    )
+    .unwrap();
+    assert_eq!(archived_car, car);
+    let bom = xkit::car::Bom::parse(&car).unwrap();
+    assert_eq!(bom.records("FACETKEYS", true).unwrap()[0].0, b"hero");
+    assert_eq!(&bom.records("RENDITIONS", true).unwrap()[0].1[..4], b"ISTC");
+    assert!(!app.dir.join("Images.xcassets").exists());
+    assert!(!app.dir.join("Audio").exists());
+}
