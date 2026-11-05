@@ -119,6 +119,22 @@ The server prints these commands when it starts, naming the `<sdk>` it found:
 the iPhoneOS SDK of the installed Darwin SDK bundle, the same one a build
 links against.
 
+One command runs all of it:
+
+```sh
+xtool debug lldb --launch <installed-bundle-id> --executable <build>/Debug-iphoneos/App.app/App
+```
+
+It starts the forwarder as a child, writes the setup above to a script, and
+opens LLDB at a ready prompt: target created, `main` broken, device
+connected. `Ctrl-D` ends LLDB and the forwarder with it; the forwarder's
+diagnostics print after the session. The tool picks the LLDB that works on
+Linux: `--lldb`, `$XTOOL_LLDB`, the Swift toolchain's lldb beside the `swift`
+on `PATH` (with its Python runtime, overridable with
+`XTOOL_LLDB_PYTHONHOME`), then `lldb` on `PATH`. LLDB 22+ resolves no system
+modules over a userspace tunnel (measured), so the toolchain's build is
+chosen first and its version is printed.
+
 The settings are what a userspace tunnel needs. Linux LLDB has no Xcode to
 search, so it reports `SDK Path: <unable to locate SDK>`, finds no on-disk dyld
 shared cache, and reads every system library out of the device's memory

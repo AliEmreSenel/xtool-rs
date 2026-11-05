@@ -2386,6 +2386,27 @@ enum DebugCmd {
         #[command(flatten)]
         conn: Connection,
     },
+    /// Run LLDB on an app: forwarder, session setup, ready prompt
+    #[command(group(clap::ArgGroup::new("lldb-process").args(["attach", "launch"]).required(true)))]
+    Lldb {
+        #[arg(long, default_value_t = 12345)]
+        port: u16,
+        /// Attach to a running process, leaving it stopped
+        #[arg(long, conflicts_with = "launch")]
+        attach: Option<u32>,
+        /// Launch this installed bundle suspended, then attach
+        #[arg(long, conflicts_with = "attach")]
+        launch: Option<String>,
+        /// The installed app's local executable: symbols, source, breakpoints
+        #[arg(long)]
+        executable: PathBuf,
+        /// LLDB to run. Default: $XTOOL_LLDB, the Swift toolchain's lldb,
+        /// then `lldb` on PATH.
+        #[arg(long)]
+        lldb: Option<PathBuf>,
+        #[command(flatten)]
+        conn: Connection,
+    },
 }
 
 /// The debugger service is a raw manifest-port connection. Developer services
@@ -2432,25 +2453,17 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
                         remote = server.into_inner();
                     }
                     eprintln!("debugger listening on 127.0.0.1:{port}");
-                    eprintln!("LLDB: platform select remote-ios");
-                    // Measured on iPhone 13 / iOS 27.0: LLDB's 512-byte default
-                    // makes it read system libraries in 512-byte round trips, at
-                    // the device's 16 KiB page size it takes a twentieth as many.
-                    eprintln!("      settings set target.process.memory-cache-line-size 16384");
-                    eprintln!("      settings set symbols.enable-external-lookup false");
-                    // LLDB can keep the symbol tables it reads out of device
-                    // memory on disk, so the next session of the same device
-                    // parses them from disk: measured 36.3 s to 32.3 s for a
-                    // 230-library app, first session after a cleared cache.
-                    eprintln!("      settings set symbols.enable-lldb-index-cache true");
-                    match debugger_sysroot() {
-                        Some(sdk) => eprintln!(
-                            "      target create --sysroot {} /path/to/App.app/Executable",
-                            sdk.display()
-                        ),
-                        None => eprintln!("      target create /path/to/App.app/Executable"),
+                    // The measured-fast setup as LLDB commands; `xtool debug
+                    // lldb` applies them for you.
+                    eprintln!("LLDB:");
+                    for line in lldb_setup_lines(
+                        port,
+                        Path::new("/path/to/App.app/Executable"),
+                        debugger_sysroot().as_deref(),
+                        true,
+                    ) {
+                        eprintln!("  {line}");
                     }
-                    eprintln!("      process connect connect://127.0.0.1:{port}");
                     let (mut local, _) = loop {
                         match listener.accept() {
                             Ok(connection) => break connection,
@@ -2470,6 +2483,89 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
                 Ok(())
             })
             .await
+        }
+
+        DebugCmd::Lldb {
+            port,
+            attach,
+            launch,
+            executable,
+            lldb,
+            conn,
+        } => {
+            // The forwarder runs as a child of this process; its diagnostics
+            // go to a log file so they cannot interleave with LLDB's
+            // terminal, and print after the session.
+            let dir = std::env::temp_dir().join(format!("xtool-lldb-{}", std::process::id()));
+            std::fs::create_dir_all(&dir)?;
+            let log_path = dir.join("server.log");
+            let script_path = dir.join("init.lldb");
+            let mut server = {
+                use std::process::Stdio;
+                let mut cmd = std::process::Command::new(std::env::current_exe()?);
+                cmd.arg("debug")
+                    .arg("server")
+                    .arg("--port")
+                    .arg(port.to_string())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::from(std::fs::File::create(&log_path)?));
+                if let Some(bundle_id) = &launch {
+                    cmd.arg("--launch").arg(bundle_id);
+                }
+                if let Some(pid) = attach {
+                    cmd.arg("--attach").arg(pid.to_string());
+                }
+                if let Some(udid) = &conn.udid {
+                    cmd.arg("--udid").arg(udid);
+                }
+                if conn.usb {
+                    cmd.arg("--usb");
+                }
+                if conn.network {
+                    cmd.arg("--network");
+                }
+                cmd.spawn().context("cannot start the debug forwarder")?
+            };
+            let result = (|| -> Result<()> {
+                let listening = wait_for_listener(&mut server, &log_path)?;
+                std::fs::write(
+                    &script_path,
+                    lldb_setup_lines(
+                        listening,
+                        &executable,
+                        debugger_sysroot().as_deref(),
+                        launch.is_some(),
+                    )
+                    .join("\n")
+                        + "\n",
+                )?;
+                let (bin, pythonhome) = find_lldb(lldb.as_deref())?;
+                let mut cmd = std::process::Command::new(&bin);
+                cmd.arg("-s").arg(&script_path);
+                if let Some(home) = &pythonhome {
+                    cmd.env("PYTHONHOME", home);
+                    cmd.env("LD_LIBRARY_PATH", home.join("lib"));
+                }
+                let status = cmd
+                    .status()
+                    .with_context(|| format!("cannot run {}", bin.display()))?;
+                if !status.success() {
+                    anyhow::bail!("lldb exited with {status}");
+                }
+                Ok(())
+            })();
+            let _ = server.kill();
+            let _ = server.wait();
+            for line in std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| !line.starts_with("debugger listening"))
+            {
+                eprintln!("server: {line}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            result
         }
 
         DebugCmd::Attach { pid, conn } => {
@@ -2506,6 +2602,131 @@ fn debugger_sysroot() -> Option<PathBuf> {
         .flatten()
         .and_then(|bundle| sdk::iphoneos_sdk(&bundle.bundle).ok())
         .filter(|sdk| sdk.is_dir())
+}
+
+/// LLDB's setup for a device session, as command lines.
+///
+/// Measured on iPhone 13 / iOS 27.0, 230-library app
+/// (docs/DEVICE_WORKFLOW.md): the 16 KiB memory-cache line takes
+/// `process connect` from 8.2 s to 0.9 s — reads leave at the device's page
+/// size, not LLDB's 512-byte default — and the index cache takes the next
+/// session of the same device from 36.3 s to 32.4 s by keeping the symbol
+/// tables LLDB reads out of device memory on disk. LLDB's own module-load
+/// defaults resolve every frame's module at the same connect cost as
+/// `minimal` and reach `main` 3.7 s faster, so they stay untouched.
+fn lldb_setup_lines(
+    port: u16,
+    executable: &Path,
+    sysroot: Option<&Path>,
+    at_main: bool,
+) -> Vec<String> {
+    let mut lines = vec![
+        "platform select remote-ios".to_string(),
+        "settings set target.process.memory-cache-line-size 16384".to_string(),
+        "settings set symbols.enable-external-lookup false".to_string(),
+        "settings set symbols.enable-lldb-index-cache true".to_string(),
+    ];
+    lines.push(match sysroot {
+        Some(sdk) => format!(
+            "target create --sysroot {} {}",
+            sdk.display(),
+            executable.display()
+        ),
+        None => format!("target create {}", executable.display()),
+    });
+    if at_main {
+        lines.push("breakpoint set --name main".to_string());
+    }
+    lines.push(format!("process connect connect://127.0.0.1:{port}"));
+    lines
+}
+
+/// The LLDB to run, and the Python home the Swift toolchain's build needs.
+/// Order: `--lldb`, `$XTOOL_LLDB`, the Swift toolchain's lldb (beside
+/// `swift`), `lldb` on PATH. Measured on this host: LLDB 22+ resolves no
+/// system modules over a userspace tunnel, the toolchain's 21 resolves all
+/// of them, so it is chosen first and the version is always printed.
+fn find_lldb(requested: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {
+    let python = python_home();
+    let mut candidates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    if let Some(path) = requested {
+        let toolchain = path.components().any(|c| c.as_os_str() == "swift");
+        candidates.push((path.to_path_buf(), python.filter(|_| toolchain)));
+    } else {
+        if let Some(path) = std::env::var_os("XTOOL_LLDB") {
+            candidates.push((PathBuf::from(path), None));
+        }
+        if let Ok(swift) = toolchain::swift_binary() {
+            if let Ok(tool) = toolchain::driver(&swift, "lldb") {
+                candidates.push((tool, python.clone()));
+            }
+        }
+        if let Some(path) = toolchain::which("lldb") {
+            candidates.push((path, None));
+        }
+    }
+    for (bin, home) in candidates {
+        let Ok(out) = std::process::Command::new(&bin).arg("--version").output() else {
+            continue;
+        };
+        let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        eprintln!("lldb: {} ({version})", bin.display());
+        let major = version
+            .rsplit(' ')
+            .next()
+            .and_then(|v| v.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok());
+        if home.is_none() && major.is_some_and(|major| major >= 22) {
+            eprintln!(
+                "warning: lldb {version} resolves no system modules over a userspace tunnel on \
+                 Linux (measured); the Swift toolchain's lldb does. Pass --lldb to choose it."
+            );
+        }
+        return Ok((bin, home));
+    }
+    anyhow::bail!("no runnable lldb found; pass --lldb <path> (XTOOL_LLDB also works)")
+}
+
+/// The Python 3.12 runtime the Swift toolchain's LLDB embeds.
+fn python_home() -> Option<PathBuf> {
+    if let Some(set) = std::env::var_os("XTOOL_LLDB_PYTHONHOME") {
+        return Some(PathBuf::from(set));
+    }
+    let root = std::env::var_os("HOME")
+        .map(PathBuf::from)?
+        .join(".local/share/uv/python");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("cpython-3.12"))
+                && path.join("bin/python3").is_file()
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// Wait for the forwarder child to listen, and return the port it bound.
+fn wait_for_listener(server: &mut std::process::Child, log: &Path) -> Result<u16> {
+    for _ in 0..600 {
+        if let Ok(text) = std::fs::read_to_string(log) {
+            if let Some(line) = text
+                .lines()
+                .find_map(|l| l.strip_prefix("debugger listening on 127.0.0.1:"))
+            {
+                return line.trim().parse().context("malformed listener line");
+            }
+        }
+        if server.try_wait()?.is_some() {
+            anyhow::bail!("the debug forwarder exited before it listened");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    anyhow::bail!("timed out waiting for the debug forwarder")
 }
 
 fn relay_debugger(
@@ -2830,5 +3051,52 @@ mod debug_cli_tests {
                 .is_ok()
         );
         assert!(Cli::try_parse_from(["xtool", "debug", "server", "--attach", "1",]).is_ok());
+    }
+
+    #[test]
+    fn lldb_setup_applies_the_measured_settings() {
+        let lines = lldb_setup_lines(
+            12345,
+            Path::new("/build/App.app/App"),
+            Some(Path::new("/sdk/iPhoneOS.sdk")),
+            true,
+        );
+        assert_eq!(lines[0], "platform select remote-ios");
+        assert!(lines
+            .iter()
+            .any(|line| line == "settings set target.process.memory-cache-line-size 16384"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "settings set symbols.enable-lldb-index-cache true"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "target create --sysroot /sdk/iPhoneOS.sdk /build/App.app/App"));
+        assert!(lines.iter().any(|line| line == "breakpoint set --name main"));
+        assert_eq!(
+            lines.last().unwrap(),
+            "process connect connect://127.0.0.1:12345"
+        );
+    }
+
+    #[test]
+    fn lldb_setup_attach_skips_breakpoint_and_sysroot() {
+        let lines = lldb_setup_lines(999, Path::new("/App"), None, false);
+        assert!(!lines.iter().any(|line| line.contains("breakpoint")));
+        assert!(!lines.iter().any(|line| line.contains("--sysroot")));
+        assert!(lines.iter().any(|line| line == "target create /App"));
+    }
+
+    #[test]
+    fn debug_lldb_requires_one_process_mode_and_an_executable() {
+        assert!(Cli::try_parse_from([
+            "xtool", "debug", "lldb", "--launch", "app", "--executable", "/App"
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["xtool", "debug", "lldb", "--attach", "1", "--executable", "/App"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["xtool", "debug", "lldb", "--executable", "/App"]).is_err());
+        assert!(Cli::try_parse_from(["xtool", "debug", "lldb", "--launch", "app"]).is_err());
     }
 }
