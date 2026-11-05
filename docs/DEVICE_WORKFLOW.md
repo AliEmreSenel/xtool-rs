@@ -120,30 +120,34 @@ The server prints these commands when it starts, naming the `<sdk>` it found:
 the iPhoneOS SDK of the installed Darwin SDK bundle, the same one a build
 links against.
 
-The settings are what the tunnel needs. Linux LLDB has no Xcode to search, so
-without `--sysroot` it reports `SDK Path: <unable to locate SDK>`, finds no
-on-disk dyld shared cache, and reads every system library out of the device's
-memory instead: 131 KiB shared-cache slices, library metadata in 512-byte
-reads (LLDB's default cache line, against the device's 16 KiB page), and one
-symbol lookup per round trip. Measured on the paired iPhone 13 (iOS 27.0) for
-a launch-to-`main`-to-detach session of a 230-library app:
+The settings are what a userspace tunnel needs. Linux LLDB has no Xcode to
+search, so without `--sysroot` it reports `SDK Path: <unable to locate SDK>`,
+finds no on-disk dyld shared cache, and reads every system library out of the
+device's memory instead. Its default 512-byte memory cache line turns that
+into thousands of round trips against the device's 16 KiB page, and on Linux
+`symbols.enable-external-lookup` is on, so every library without debug info
+also asks debuginfod for it. Measured on the paired iPhone 13 (iOS 27.0) for a
+launch-to-`main`-to-detach session of a 230-library app, with the tunnel's
+delayed ACK already disabled:
 
 ```text
-without the cache line and sysroot   connect 8.1 s   to main 40.1 s   48.7 s
-with them                            connect 0.9 s   to main 35.6 s   36.7 s
+first two settings only       connect 8.1 s   to main 40.1 s   48.7 s
+all four, with --sysroot      connect 0.9 s   to main  3.4 s   10.1 s
 ```
 
-That session moves 7.9 MB in 3529 packets over a tunnel that carries about
-2 MB/s. 1334 of those packets are `qSymbol` lookups, 653 of them asking for
-`dispatch_queue_offsets` — debugserver cannot resolve it on iOS 27, so LLDB
-asks the device again on every stop, one round trip at a time. A local copy of
-the device's shared cache would remove the system-library reads; the app's own
-symbols, source and breakpoints need neither. The lookup itself is not the
-slow part: `platform select remote-ios` takes 0.15 s and performs no file
+The tunnel is the other half of that. A GDB-remote session is one request per
+round trip, so its latency is what you feel: the tunnel answers every device
+packet at once, which carries bulk reads at about
+87 MB/s (1 MiB in 12 ms) against 1.9 MB/s before. Apparent SDK lookup is not
+the slow part: `platform select remote-ios` takes 0.15 s and performs no file
 system search on Linux.
 
-Framework function expressions can require matching shared-cache symbols and
-SDK support beyond the app's executable and debug information.
+What a session still does is ask the device for symbols it cannot resolve
+locally: 1334 `qSymbol` round trips, 653 of them for `dispatch_queue_offsets`,
+which debugserver will not answer on iOS 27, so LLDB asks again on every stop.
+At the tunnel's current latency that is about 2.6 s. A local copy of the
+device's shared cache would remove the system-library reads too; the app's own
+symbols, source and breakpoints need neither.
 
 On this host, the existing Swift LLDB is `/usr/lib/swift/usr/bin/lldb`. It
 needs the already installed Python 3.12 runtime:
