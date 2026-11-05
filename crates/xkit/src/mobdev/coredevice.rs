@@ -57,7 +57,12 @@ fn error_description(error: &Xpc) -> String {
     messages.join(" ")
 }
 
-fn launch_request(bundle_id: &str, args: &[String], suspended: bool) -> Result<Xpc> {
+fn launch_request(
+    bundle_id: &str,
+    args: &[String],
+    suspended: bool,
+    stdio: Option<[u8; 16]>,
+) -> Result<Xpc> {
     let empty = || Xpc::Dict(Vec::new());
     let input = dict([
         (
@@ -74,7 +79,20 @@ fn launch_request(bundle_id: &str, args: &[String], suspended: bool) -> Result<X
                     "arguments",
                     Xpc::Array(args.iter().cloned().map(Xpc::String).collect()),
                 ),
-                ("environmentVariables", empty()),
+                (
+                    "environmentVariables",
+                    if stdio.is_some() {
+                        // Apple's development launch mode mirrors os_log/NSLog
+                        // into stderr, alongside print/printf. This is also used
+                        // by LLDB's DarwinLog plugin when stderr echo is enabled.
+                        dict([
+                            ("OS_ACTIVITY_DT_MODE", Xpc::String("YES".into())),
+                            ("OS_ACTIVITY_MODE", Xpc::String("debug".into())),
+                        ])
+                    } else {
+                        empty()
+                    },
+                ),
                 ("standardIOUsesPseudoterminals", Xpc::Bool(true)),
                 ("startStopped", Xpc::Bool(suspended)),
                 ("terminateExisting", Xpc::Bool(true)),
@@ -87,7 +105,17 @@ fn launch_request(bundle_id: &str, args: &[String], suspended: bool) -> Result<X
                 ),
             ]),
         ),
-        ("standardIOIdentifiers", empty()),
+        (
+            "standardIOIdentifiers",
+            stdio
+                .map(|id| {
+                    dict([
+                        ("standardOutput", Xpc::Uuid(id)),
+                        ("standardError", Xpc::Uuid(id)),
+                    ])
+                })
+                .unwrap_or_else(empty),
+        ),
     ]);
     Ok(dict([
         ("CoreDevice.CoreDeviceDDIProtocolVersion", Xpc::Int64(2)),
@@ -125,7 +153,20 @@ pub fn launch<S: Read + Write>(
     args: &[String],
     suspended: bool,
 ) -> Result<u32> {
-    let reply = super::rsd::remote_request(stream, launch_request(bundle_id, args, suspended)?)?;
+    launch_with_stdio(stream, bundle_id, args, suspended, None)
+}
+
+/// Launch with a preopened `com.apple.coredevice.openstdiosocket` UUID.
+/// When supplied, attach both outputs and enable development log mirroring.
+pub fn launch_with_stdio<S: Read + Write>(
+    stream: &mut S,
+    bundle_id: &str,
+    args: &[String],
+    suspended: bool,
+    stdio: Option<[u8; 16]>,
+) -> Result<u32> {
+    let reply =
+        super::rsd::remote_request(stream, launch_request(bundle_id, args, suspended, stdio)?)?;
     let output = get(&reply, "CoreDevice.output").ok_or_else(|| {
         Error::msg(format!(
             "CoreDevice launch failed: {}",
@@ -154,4 +195,39 @@ pub fn launch<S: Read + Write>(
             "CoreDevice launch returned no process identifier: {output:?}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn console_launch_attaches_both_outputs_before_starting_the_process() {
+        let id = [0x42; 16];
+        let request = launch_request("app", &[], true, Some(id)).unwrap();
+        let input = get(&request, "CoreDevice.input").unwrap();
+        let stdio = get(input, "standardIOIdentifiers").unwrap();
+        assert_eq!(get(stdio, "standardOutput"), Some(&Xpc::Uuid(id)));
+        assert_eq!(get(stdio, "standardError"), Some(&Xpc::Uuid(id)));
+        assert_eq!(
+            get(get(input, "options").unwrap(), "startStopped"),
+            Some(&Xpc::Bool(true))
+        );
+        let environment = get(get(input, "options").unwrap(), "environmentVariables").unwrap();
+        assert_eq!(
+            get(environment, "OS_ACTIVITY_DT_MODE"),
+            Some(&Xpc::String("YES".into()))
+        );
+        assert_eq!(
+            get(environment, "OS_ACTIVITY_MODE"),
+            Some(&Xpc::String("debug".into()))
+        );
+        let request = launch_request("app", &[], false, None).unwrap();
+        assert!(
+            matches!(get(get(&request,"CoreDevice.input").unwrap(),"standardIOIdentifiers"),Some(Xpc::Dict(v)) if v.is_empty())
+        );
+        let input = get(&request, "CoreDevice.input").unwrap();
+        assert!(
+            matches!(get(get(input,"options").unwrap(), "environmentVariables"), Some(Xpc::Dict(v)) if v.is_empty())
+        );
+    }
 }

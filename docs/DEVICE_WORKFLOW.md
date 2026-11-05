@@ -91,7 +91,7 @@ be development-signed with `get-task-allow`.
 For an interactive session, start a forwarder in one terminal:
 
 ```sh
-xtool debug server --launch <installed-bundle-id> --port 12345
+xtool debug server --launch <installed-bundle-id> --console --port 12345
 # Or: xtool debug server --attach <pid> --port 12345
 ```
 
@@ -116,6 +116,8 @@ process detach
 Use the exact executable that was installed so addresses and symbols match.
 Without local system symbols, LLDB can read dyld/system metadata from device
 memory during the first session; that initial symbol loading can take time.
+Framework function expressions can require matching shared-cache symbols and
+SDK support beyond the app's executable and debug information.
 
 On this host, the existing Swift LLDB is `/usr/lib/swift/usr/bin/lldb`. It
 needs the already installed Python 3.12 runtime:
@@ -125,6 +127,65 @@ PYTHONHOME="$HOME/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu" \
 LD_LIBRARY_PATH="$HOME/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu/lib" \
   /usr/lib/swift/usr/bin/lldb
 ```
+
+### App console
+
+Capture an app's real stdout/stderr, including early startup output:
+
+```sh
+xtool launch --console <installed-bundle-id>
+```
+
+For debugging with console output, use this in the server terminal:
+
+```sh
+xtool debug server --launch <installed-bundle-id> --console --port 12345
+```
+
+Connect LLDB using the commands above, then `continue`. LLDB uses Apple's
+native ARM64 register description directly; no register mapping is needed.
+App output appears in the **xtool server terminal**; breakpoints, registers,
+and debugger commands stay in the LLDB terminal.
+
+The console attaches before launch through CoreDevice's process stdio socket.
+It merges stdout and stderr, preserves partial lines and UTF-8 bytes, and
+flushes each received chunk immediately. Apple's pseudoterminal supplies CRLF
+line endings. Console launches also set `OS_ACTIVITY_DT_MODE=YES` and
+`OS_ACTIVITY_MODE=debug` so development `NSLog`/`os_log` messages mirror to
+stderr. Privacy redaction and logging performed outside this process still
+follow iOS rules. This works without application source changes.
+
+`launch --console` stays connected until the app exits; Ctrl-C closes the
+capture. A debug server captures until its debugger disconnects. Console
+capture requires a fresh `--launch`; attaching to an existing PID cannot
+recover or redirect its startup stdout/stderr. Both launch commands replace
+an existing instance of that bundle. Mount the developer image first if the
+console service is unavailable.
+
+To save app output while still displaying it:
+
+```sh
+xtool launch --console <installed-bundle-id> | tee app-console.log
+```
+
+Launch/debugger status goes to stderr. Device-wide diagnostics remain
+available separately:
+
+```sh
+xtool logs --grep MyRhythm
+```
+
+That command filters the system log by text; it does not capture Swift
+`print()` or provide strict process filtering. Use the process console for
+app-specific output.
+
+On the paired iPhone, LLDB connected to the console-enabled launch, hit the
+relocated `main` source breakpoint in MyRhythm, read registers/backtrace, and
+stopped on the app's `SIGABRT`. Its UIKit development logs and exception output
+streamed in the server terminal. LLDB and the console server exited cleanly.
+Current workspace checks: 326 tests passed, two ignored; formatting and
+clippy with warnings denied passed. Byte-stream tests cover split Unicode,
+partial lines, cancellation draining, EOF and disconnection errors.
 
 ## Local anisette
 

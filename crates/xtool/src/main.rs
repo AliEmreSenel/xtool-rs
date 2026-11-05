@@ -13,6 +13,8 @@ use xkit::{
     xcodeproject, Error, Result as XResult,
 };
 
+mod console;
+
 #[derive(Parser)]
 #[command(
     name = "xtool",
@@ -153,6 +155,9 @@ enum Command {
     /// Launch an installed app
     Launch {
         bundle_id: String,
+        /// Stream this launch's stdout/stderr until the app exits
+        #[arg(long)]
+        console: bool,
         /// Arguments passed to the app
         args: Vec<String>,
         #[command(flatten)]
@@ -572,7 +577,8 @@ async fn main() -> Result<()> {
             bundle_id,
             args,
             conn,
-        } => launch(bundle_id, args, conn).await,
+            console,
+        } => launch(bundle_id, args, conn, console).await,
         Command::Apps { conn } => apps(conn).await,
         Command::Logs { conn, grep } => logs(conn, grep).await,
         Command::Tunnel { conn } => tunnel(conn).await,
@@ -1886,9 +1892,19 @@ async fn uninstall(bundle_id: String, conn: Connection) -> Result<()> {
     .await
 }
 
-async fn launch(bundle_id: String, args: Vec<String>, conn: Connection) -> Result<()> {
+async fn launch(
+    bundle_id: String,
+    args: Vec<String>,
+    conn: Connection,
+    capture: bool,
+) -> Result<()> {
     let udid = conn.target()?;
     on_device(move || {
+        let console = if capture {
+            Some(console::Console::start(udid.clone())?)
+        } else {
+            None
+        };
         with_tunnel(udid.as_deref(), &mut |net, rsd| {
             if rsd
                 .services
@@ -1896,9 +1912,20 @@ async fn launch(bundle_id: String, args: Vec<String>, conn: Connection) -> Resul
                 .any(|s| s.name == "com.apple.coredevice.appservice")
             {
                 let mut stream = open_service(net, rsd, "com.apple.coredevice.appservice")?;
-                let pid = mobdev::coredevice::launch(&mut stream, &bundle_id, &args, false)?;
-                println!("launched {bundle_id} (pid {pid})");
+                let pid = mobdev::coredevice::launch_with_stdio(
+                    &mut stream,
+                    &bundle_id,
+                    &args,
+                    false,
+                    console.as_ref().map(|c| c.id),
+                )?;
+                eprintln!("launched {bundle_id} (pid {pid})");
                 return Ok(());
+            }
+            if capture {
+                return Err(Error::msg(
+                    "console launch requires the CoreDevice app service",
+                ));
             }
             let executable = {
                 let stream = open_service(net, rsd, SVC_INSTALLATION)?;
@@ -1912,7 +1939,11 @@ async fn launch(bundle_id: String, args: Vec<String>, conn: Connection) -> Resul
             server.detach()?;
             println!("launched {bundle_id} (pid {pid})");
             Ok(())
-        })
+        })?;
+        if let Some(console) = console {
+            console.wait()?;
+        }
+        Ok(())
     })
     .await
 }
@@ -2096,17 +2127,20 @@ enum DebugCmd {
         #[command(flatten)]
         conn: Connection,
     },
-    /// Forward one LLDB/GDB session to the device (loopback only)
+    /// Forward one LLDB session to the device (loopback only)
     #[command(group(clap::ArgGroup::new("process").args(["attach", "launch"]).required(true)))]
     Server {
         #[arg(long, default_value_t = 12345)]
         port: u16,
-        /// Attach before accepting LLDB, leaving the process stopped
+        /// Attach before accepting the debugger, leaving the process stopped
         #[arg(long, conflicts_with = "launch")]
         attach: Option<u32>,
-        /// Launch this installed bundle suspended, then attach for LLDB
+        /// Launch this installed bundle suspended, then attach
         #[arg(long, conflicts_with = "attach")]
         launch: Option<String>,
+        /// Stream the launched app's stdout/stderr in this terminal
+        #[arg(long, requires = "launch", conflicts_with = "attach")]
+        console: bool,
         #[command(flatten)]
         conn: Connection,
     },
@@ -2121,17 +2155,28 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
             attach,
             launch,
             conn,
+            console: capture,
         } => {
             let udid = conn.target()?;
             on_device(move || {
-                with_tunnel(udid.as_deref(), &mut |net, rsd| {
+                // Fail on an occupied port before relaunching or stopping an app.
+                let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+                listener.set_nonblocking(true)?;
+                let port = listener.local_addr()?.port();
+                let console = if capture {
+                    Some(console::Console::start(udid.clone())?)
+                } else {
+                    None
+                };
+                let result = with_tunnel(udid.as_deref(), &mut |net, rsd| {
                     let pid = if let Some(bundle_id) = &launch {
                         let mut stream = open_service(net, rsd, "com.apple.coredevice.appservice")?;
-                        Some(mobdev::coredevice::launch(
+                        Some(mobdev::coredevice::launch_with_stdio(
                             &mut stream,
                             bundle_id,
                             &[],
                             true,
+                            console.as_ref().map(|c| c.id),
                         )?)
                     } else {
                         attach
@@ -2141,17 +2186,13 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
                         let mut server = mobdev::services::DebugServer::new(remote);
                         server.prepare_forwarding()?;
                         server.attach_pid(pid)?;
-                        println!("attached to pid {pid}; waiting for LLDB");
+                        eprintln!("attached to pid {pid}; waiting for debugger");
                         remote = server.into_inner();
                     }
-                    let listener =
-                        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
-                    listener.set_nonblocking(true)?;
-                    let port = listener.local_addr()?.port();
-                    println!("debugger listening on 127.0.0.1:{port}");
-                    println!("LLDB: platform select remote-ios; gdb-remote 127.0.0.1:{port}");
-                    use std::io::Write;
-                    std::io::stdout().flush()?;
+                    eprintln!("debugger listening on 127.0.0.1:{port}");
+                    eprintln!("LLDB: platform select remote-ios");
+                    eprintln!("      target create /path/to/App.app/Executable");
+                    eprintln!("      process connect connect://127.0.0.1:{port}");
                     let (mut local, _) = loop {
                         match listener.accept() {
                             Ok(connection) => break connection,
@@ -2164,7 +2205,11 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
                     local.set_nonblocking(true)?;
                     local.set_nodelay(true)?;
                     relay_debugger(&mut local, &mut remote)
-                })
+                });
+                let captured = console.map(console::Console::finish).transpose();
+                result?;
+                captured?;
+                Ok(())
             })
             .await
         }
@@ -2202,7 +2247,11 @@ fn relay_debugger(
     let mut to_device = Vec::new();
     let mut to_host = Vec::new();
     let mut buffer = [0u8; 16384];
+    let mut remote_closed = false;
     loop {
+        if remote_closed && to_host.is_empty() {
+            return Ok(());
+        }
         if to_device.len() < 65536 {
             match local.read(&mut buffer) {
                 Ok(0) => return Ok(()),
@@ -2211,7 +2260,7 @@ fn relay_debugger(
                 Err(e) => return Err(e.into()),
             }
         }
-        if !to_device.is_empty() {
+        if !remote_closed && !to_device.is_empty() {
             match remote.try_write(&to_device) {
                 Ok(n) => {
                     to_device.drain(..n);
@@ -2220,12 +2269,9 @@ fn relay_debugger(
                 Err(e) => return Err(e.into()),
             }
         }
-        if to_host.len() < 65536 {
+        if !remote_closed && to_host.len() < 65536 {
             match remote.try_read(&mut buffer) {
-                Ok(0) => {
-                    local.write_all(&to_host)?;
-                    return Ok(());
-                }
+                Ok(0) => remote_closed = true,
                 Ok(n) => to_host.extend_from_slice(&buffer[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e.into()),
@@ -2491,5 +2537,29 @@ impl gs::TwoFactorDelegate for Prompt {
 
     fn notify(&mut self, message: &str) {
         println!("→ {message}");
+    }
+}
+
+#[cfg(test)]
+mod debug_cli_tests {
+    use super::*;
+
+    #[test]
+    fn console_requires_a_new_launch_and_rejects_attach() {
+        for args in [
+            vec!["xtool", "debug", "server", "--console", "--attach", "1"],
+            vec!["xtool", "debug", "server", "--console"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn launch_console_and_plain_attach_are_valid() {
+        assert!(
+            Cli::try_parse_from(["xtool", "debug", "server", "--console", "--launch", "app",])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["xtool", "debug", "server", "--attach", "1",]).is_ok());
     }
 }
