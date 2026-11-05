@@ -133,7 +133,9 @@ build script that runs `xcodebuild -project App.xcodeproj` runs xtool's build.
 installed beside it, and a tool xtool does not implement — `clang`, `swiftc`,
 `libtool` — is resolved beside the Swift driver and run there, so a script that
 builds with `xcrun clang` and `$(xcrun --show-sdk-path --sdk iphoneos)` builds
-here too.
+here too. clang runs carry the toolchain's defaults: the `-sdk` named becomes
+clang's `-target` and `-isysroot`, with the SDK's own linker at the link, so
+`xcrun clang -dynamiclib` writes a Mach-O slice, not a host binary.
 
 `dev build` writes `./xtool/<Product>.app`, and `--ipa` writes
 `./xtool/<Product>.ipa` beside it, matching upstream's layout. `dev run` zips to

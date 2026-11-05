@@ -1558,54 +1558,43 @@ async fn xcodebuild_cmd(args: &[String]) -> Result<()> {
 
 /// Answer xcrun's command line: the tool it names is run by xtool, with
 /// xcrun's own options taken off the front first. The SDK is xtool's one
-/// installed Darwin SDK, so `-sdk` is consumed and not consulted; `--find`
-/// answers the path of the tool `cargo install` put beside this executable,
-/// so a build script that asks xcrun where a tool lives gets xtool's copy.
+/// installed Darwin SDK: `-sdk` names which of its platforms the SDK
+/// answers and the platform clang builds for; `--find` answers the path
+/// of the tool `cargo install` put beside this executable, so a build
+/// script that asks xcrun where a tool lives gets xtool's copy.
 /// A tool xtool does not implement is the toolchain's own: `clang`, `swiftc`
 /// and the rest live beside the `swift` driver, and xcrun runs them there —
 /// the rule the build's xcrun shim follows.
 async fn xcrun_cmd(args: &[String]) -> Result<()> {
     let mut find = false;
+    let mut sdk: Option<String> = None;
+    let mut show: Option<&str> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
             "-f" | "--find" => find = true,
-            "-sdk" | "--sdk" => index += 1,
+            "-sdk" | "--sdk" => {
+                index += 1;
+                sdk = args.get(index).cloned();
+            }
             "-x" | "--export_names" | "-l" | "--log" => {}
-            "--show-sdk-path" => {
-                println!("{}", sdk::iphoneos_sdk(&require_sdk()?.bundle)?.display());
-                return Ok(());
-            }
-            "--show-sdk-version" => {
-                // The SDK's directory name ends in the version a script asks
-                // xcrun for: iPhoneOS27.1.sdk answers 27.1, as the build's
-                // own shim reads it.
-                let sdk = sdk::iphoneos_sdk(&require_sdk()?.bundle)?;
-                let name = sdk
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let version: String = name
-                    .trim_end_matches(".sdk")
-                    .chars()
-                    .skip_while(|c| !c.is_ascii_digit())
-                    .collect();
-                println!("{version}");
-                return Ok(());
-            }
+            "--show-sdk-path" => show = Some("path"),
+            "--show-sdk-version" => show = Some("version"),
             "--" => {
                 index += 1;
                 break;
             }
-            _ if arg.starts_with("--sdk=") => {}
+            _ if arg.starts_with("--sdk=") => sdk = Some(arg["--sdk=".len()..].to_owned()),
             _ if arg.starts_with('-') => {
                 return Err(anyhow::anyhow!("xcrun: unknown option `{arg}`"));
             }
             _ => break,
         }
         index += 1;
+    }
+    if let Some(what) = show {
+        return show_sdk(what, sdk.as_deref());
     }
     let tool = args
         .get(index)
@@ -1628,10 +1617,106 @@ async fn xcrun_cmd(args: &[String]) -> Result<()> {
         println!("{}", program.display());
         return Ok(());
     }
+    // The compiler is not the host's: clang answers with the Apple platform
+    // the SDK names, as the toolchain's xcrun hands it.
+    let args = match program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+    {
+        "clang" | "clang++" => apple_clang_args(rest, sdk.as_deref())?,
+        _ => rest.to_vec(),
+    };
     // exec: the tool's answer — its exit code and its streams — is xcrun's.
     use std::os::unix::process::CommandExt;
-    let error = std::process::Command::new(&program).args(rest).exec();
+    let error = std::process::Command::new(&program).args(&args).exec();
     Err(anyhow::Error::new(error)).with_context(|| format!("xcrun: cannot run {}", program.display()))
+}
+
+/// The version an SDK's directory name ends in: `iPhoneOS27.1.sdk` answers
+/// 27.1 — the rule the build's own shim reads.
+fn sdk_version_of(sdk: &Path) -> String {
+    sdk.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim_end_matches(".sdk")
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .collect()
+}
+
+/// The SDK xcrun answers for, in the shape asked: its directory, and the
+/// version its directory name ends in.
+fn show_sdk(what: &str, sdk_name: Option<&str>) -> Result<()> {
+    let bundle = require_sdk()?;
+    let key = match sdk_name {
+        None | Some("iphoneos") => "arm64-apple-ios",
+        Some("iphonesimulator") => "arm64-apple-ios-simulator",
+        Some(other) => return Err(anyhow::anyhow!("xcrun: no SDK named {other}")),
+    };
+    let paths = sdk::SdkPaths::for_triple(&bundle.bundle, key)?;
+    match what {
+        "path" => println!("{}", paths.sdk.display()),
+        _ => println!("{}", sdk_version_of(&paths.sdk)),
+    }
+    Ok(())
+}
+
+/// The compiler's arguments, as the toolchain's xcrun hands them: clang
+/// defaults to the Apple platform the SDK names, not to the Linux host —
+/// whose crt cannot start an Apple binary — so a script running `clang
+/// -dynamiclib` builds the Mach-O slice it means. The SDK is the sysroot,
+/// the toolset's linker links, and the flags go in front of the caller's,
+/// where the caller's own `-target` and `-isysroot` land last and win, as
+/// in the build's clang shim.
+fn apple_clang_args(args: &[String], sdk_name: Option<&str>) -> Result<Vec<String>> {
+    let version =
+        std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_owned());
+    let triple = match sdk_name {
+        None | Some("iphoneos") => format!("arm64-apple-ios{version}"),
+        Some("iphonesimulator") => format!("arm64-apple-ios{version}-simulator"),
+        Some(_) => return Ok(args.to_vec()),
+    };
+    let bundle = require_sdk()?;
+    let paths = sdk::SdkPaths::for_triple(&bundle.bundle, &triple)?;
+    let mut out = vec![
+        "-target".to_owned(),
+        triple,
+        "-isysroot".to_owned(),
+        paths.sdk.display().to_string(),
+    ];
+    // A compile links nothing; a link must not reach the host's GNU ld.
+    let compile = args.iter().any(|arg| {
+        ["-c", "-E", "-S", "-M", "-MM", "-fsyntax-only", "--print-search-dirs", "-###"]
+            .contains(&arg.as_str())
+    });
+    if !compile {
+        if let Some(linker) = paths.linker {
+            out.push(format!("-fuse-ld={}", linker.display()));
+        }
+        // This clang hands its Mach-O linker no platform for the simulator
+        // triple, and ld64.lld names it on the link: the arch and the
+        // platform, at the deployment version of the triple and the SDK
+        // version the SDK's directory carries.
+        if sdk_name == Some("iphonesimulator") {
+            out.extend([
+                "-Xlinker".to_owned(),
+                "-arch".to_owned(),
+                "-Xlinker".to_owned(),
+                "arm64".to_owned(),
+                "-Xlinker".to_owned(),
+                "-platform_version".to_owned(),
+                "-Xlinker".to_owned(),
+                "ios-simulator".to_owned(),
+                "-Xlinker".to_owned(),
+                version,
+                "-Xlinker".to_owned(),
+                sdk_version_of(&paths.sdk),
+            ]);
+        }
+    }
+    out.extend(args.iter().cloned());
+    Ok(out)
 }
 
 /// The installed Darwin SDK, named for xcrun's SDK answers.
@@ -2348,6 +2433,11 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
                     // the device's 16 KiB page size it takes a twentieth as many.
                     eprintln!("      settings set target.process.memory-cache-line-size 16384");
                     eprintln!("      settings set symbols.enable-external-lookup false");
+                    // LLDB can keep the symbol tables it reads out of device
+                    // memory on disk, so the next session of the same device
+                    // parses them from disk: measured 36.3 s to 32.3 s for a
+                    // 230-library app, first session after a cleared cache.
+                    eprintln!("      settings set symbols.enable-lldb-index-cache true");
                     match debugger_sysroot() {
                         Some(sdk) => eprintln!(
                             "      target create --sysroot {} /path/to/App.app/Executable",

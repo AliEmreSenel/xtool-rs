@@ -30,7 +30,7 @@ fn xcrun_finds_every_tool_binary_beside_it() {
 
 #[test]
 fn xcrun_runs_the_tool_it_names() {
-    // The SDK flag is taken and not consulted: xtool has one SDK.
+    // The SDK flag names xtool's one installed SDK.
     let out = stdout(
         env!("CARGO_BIN_EXE_xcrun"),
         &["-sdk", "iphoneos", "xcstringstool", "--version"],
@@ -74,4 +74,57 @@ fn xcrun_runs_the_toolchain_tools_it_does_not_implement() {
     assert!(path.trim_end().ends_with("/clang"), "{path}");
     let out = stdout(env!("CARGO_BIN_EXE_xcrun"), &["clang", "--version"]);
     assert!(out.contains("clang version"), "{out}");
+}
+
+#[test]
+fn xcrun_gives_clang_the_apple_defaults() {
+    if xkit::toolchain::which("swift").is_none()
+        || xkit::sdk::DarwinSDK::current().ok().flatten().is_none()
+    {
+        eprintln!("no toolchain and SDK on this host; nothing to build with");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("xtool-xcrun-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("mock.c");
+    std::fs::write(&source, "int xtool_stub(void) { return 0; }\n").unwrap();
+    // -dynamiclib with no -target of its own: xcrun's defaults build the
+    // slice the script means — a Mach-O dylib, not a host binary that
+    // dies on the host's crt and a missing main.
+    let out = dir.join("Mock");
+    let out_arg = out.to_str().unwrap().to_owned();
+    stdout(
+        env!("CARGO_BIN_EXE_xcrun"),
+        &["clang", "-dynamiclib", source.to_str().unwrap(), "-o", &out_arg],
+    );
+    let head = std::fs::read(&out).unwrap();
+    assert_eq!(&head[0..4], b"\xcf\xfa\xed\xfe", "not a Mach-O dylib");
+    // The same through the simulator: ld64.lld gets its platform from
+    // xcrun, and the slice comes out Mach-O too.
+    let sim = dir.join("Mock-sim");
+    let sim_arg = sim.to_str().unwrap().to_owned();
+    stdout(
+        env!("CARGO_BIN_EXE_xcrun"),
+        &[
+            "-sdk",
+            "iphonesimulator",
+            "clang",
+            "-dynamiclib",
+            source.to_str().unwrap(),
+            "-o",
+            &sim_arg,
+        ],
+    );
+    let head = std::fs::read(&sim).unwrap();
+    assert_eq!(
+        &head[0..4],
+        b"\xcf\xfa\xed\xfe",
+        "not a Mach-O simulator dylib"
+    );
+    // -sdk names the platform the SDK answers for.
+    let path = stdout(
+        env!("CARGO_BIN_EXE_xcrun"),
+        &["--show-sdk-path", "--sdk", "iphonesimulator"],
+    );
+    assert!(path.contains("iPhoneSimulator"), "{path}");
 }
