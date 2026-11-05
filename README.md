@@ -164,6 +164,13 @@ settings expanded), its resources and its entitlements. `--sign` provisions and
 signs the bundle and `--install` puts it on a device, as `dev` does for SwiftPM
 projects.
 
+A CocoaPods project opens as the workspace it is built as: `project build
+App.xcworkspace`, and `xcodebuild -workspace App.xcworkspace -scheme App`,
+build the app project the scheme names, and the `Pods` project the workspace
+lists beside it opens with the build — its pods compile as the app's
+dependencies, and the app's `Pods-App` xcconfig reaches the build as the
+project's own settings.
+
 See [device signing and debugging](docs/DEVICE_WORKFLOW.md) for the verified
 iOS device workflow, developer profile trust, personalized image assets and
 LLDB connection commands.

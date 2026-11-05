@@ -949,12 +949,11 @@ impl<'a> Target<'a> {
             };
             out.extend(paths.into_iter().filter_map(|path| {
                 let kind = file_type_of(&path);
-                kind.is_compilable()
-                    .then(|| Source {
-                        path,
-                        kind,
-                        compiler_flags: Vec::new(),
-                    })
+                kind.is_compilable().then(|| Source {
+                    path,
+                    kind,
+                    compiler_flags: Vec::new(),
+                })
             }));
         }
         out
@@ -2607,6 +2606,77 @@ pub fn copy_destination(dst_path: &str, subfolder_spec: i64) -> String {
     }
 }
 
+/// The directories one workspace's `contents.xcworkspacedata` lists: each
+/// FileRef resolved against the workspace's own directory. Xcode opens a
+/// workspace's members beside its project: a CocoaPods project's own
+/// `.xcodeproj` and `Pods/Pods.xcodeproj`.
+pub fn workspace_members(workspace: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(workspace.join("contents.xcworkspacedata")) else {
+        return Vec::new();
+    };
+    let base = workspace.parent().unwrap_or(Path::new("."));
+    let mut members = Vec::new();
+    for location in text
+        .split("location = \"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+    {
+        for prefix in ["group:", "container:"] {
+            if let Some(path) = location.strip_prefix(prefix) {
+                let path = normalize(&base.join(path));
+                if path.is_dir() {
+                    members.push(path);
+                }
+            }
+        }
+    }
+    members
+}
+
+/// The `.xcodeproj` a build opened as a workspace runs in. Xcode builds the
+/// member its scheme names: the command carries `-scheme` (or `-target`), and
+/// the project that defines it is the one that builds. With neither, it is the
+/// member that carries an app target — the app a build installs, not the
+/// `Pods` project CocoaPods places beside it, whose targets a build of the app
+/// reaches through a dependency and never as its own.
+pub fn project_in_workspace(
+    workspace: &Path,
+    scheme: Option<&str>,
+    target: Option<&str>,
+) -> Result<PathBuf> {
+    let mut projects: Vec<(PathBuf, Project)> = Vec::new();
+    for member in workspace_members(workspace) {
+        // A member that is no project — a package directory Xcode builds as a
+        // graph of its own — answers no scheme of the workspace.
+        if let Ok(project) = Project::open(&member) {
+            projects.push((member, project));
+        }
+    }
+    let named = projects.iter().find(|(_, project)| {
+        scheme.is_some_and(|scheme| project.schemes().iter().any(|s| s == scheme))
+            || target.is_some_and(|target| project.target(target).is_some())
+    });
+    if let Some((path, _)) = named {
+        return Ok(path.clone());
+    }
+    if scheme.is_none() && target.is_none() {
+        if let Some((path, _)) = projects
+            .iter()
+            .find(|(_, project)| project.targets().iter().any(|t| t.is_app()))
+        {
+            return Ok(path.clone());
+        }
+        if let Some((path, _)) = projects.first() {
+            return Ok(path.clone());
+        }
+    }
+    Err(Error::msg(format!(
+        "{} names no project to build: a workspace builds the .xcodeproj \
+         whose scheme the command names",
+        workspace.display()
+    )))
+}
+
 /// Lexically normalise a path: drop `.` segments and resolve `..` segments
 /// against the names in front of them, without touching the filesystem.
 /// A path that normalises to nothing is the current directory.
@@ -3678,5 +3748,90 @@ mod tests {
             ],
             "each locale's file rides its group's place on disk"
         );
+    }
+
+    /// One `.xcodeproj` on disk: `name` builds an app (true) or a framework,
+    /// and carries a shared scheme of its own.
+    fn write_project(dir: &Path, name: &str, app: bool) -> PathBuf {
+        let project = dir.join(format!("{name}.xcodeproj"));
+        std::fs::create_dir_all(project.join("xcshareddata/xcschemes")).expect("dirs");
+        let product_type = if app {
+            APP_PRODUCT_TYPE
+        } else {
+            "com.apple.product-type.framework"
+        };
+        std::fs::write(
+            project.join("project.pbxproj"),
+            format!(
+                r#"// !$*UTF8*$!
+{{
+	archiveVersion = 1;
+	classes = {{}};
+	objectVersion = 50;
+	objects = {{
+		AA01 = {{isa = PBXProject; attributes = {{}}; buildConfigurationList = AA10; compatibilityVersion = "Xcode 9.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en); mainGroup = AA20; projectDirPath = ""; projectRoot = ""; targets = (AA02); }};
+		AA02 = {{isa = PBXNativeTarget; buildPhases = (); dependencies = (); name = "{name}"; productName = "{name}"; productType = "{product_type}"; }};
+		AA10 = {{isa = XCConfigurationList; buildConfigurations = (AA11); defaultConfigurationName = Release; }};
+		AA11 = {{isa = XCBuildConfiguration; buildSettings = {{}}; name = Release; }};
+		AA20 = {{isa = PBXGroup; children = (); sourceTree = "<group>"; }};
+	}};
+	rootObject = AA01;
+}}
+"#
+            ),
+        )
+        .expect("pbxproj");
+        std::fs::write(
+            project.join(format!("xcshareddata/xcschemes/{name}.xcscheme")),
+            "<Scheme/>",
+        )
+        .expect("scheme");
+        project
+    }
+
+    #[test]
+    fn a_workspace_builds_the_project_its_scheme_names() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        let app = write_project(root, "App", true);
+        // CocoaPods puts its project one directory down, and a hard include
+        // of one that is missing — a checkout before `pod install` — leaves
+        // the app's project as the workspace's only member on disk.
+        std::fs::create_dir_all(root.join("Pods")).expect("pods");
+        let pods = write_project(&root.join("Pods"), "Pods", false);
+        let workspace = root.join("App.xcworkspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(
+            workspace.join("contents.xcworkspacedata"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version = "1.0">
+   <FileRef location = "group:App.xcodeproj"></FileRef>
+   <FileRef location = "group:Pods/Pods.xcodeproj"></FileRef>
+</Workspace>
+"#,
+        )
+        .expect("contents");
+        assert_eq!(workspace_members(&workspace), [app.clone(), pods.clone()]);
+        // Xcode builds the member its scheme lives in.
+        assert_eq!(
+            project_in_workspace(&workspace, Some("App"), None).expect("app"),
+            app
+        );
+        assert_eq!(
+            project_in_workspace(&workspace, Some("Pods"), None).expect("pods"),
+            pods
+        );
+        // A target's name answers the same question.
+        assert_eq!(
+            project_in_workspace(&workspace, None, Some("App")).expect("app"),
+            app
+        );
+        // With neither, the member that carries the app.
+        assert_eq!(
+            project_in_workspace(&workspace, None, None).expect("app"),
+            app
+        );
+        // A scheme no member defines builds nothing.
+        assert!(project_in_workspace(&workspace, Some("Other"), None).is_err());
     }
 }

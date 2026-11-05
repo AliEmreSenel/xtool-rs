@@ -284,31 +284,6 @@ fn workspace_dir(project: &Project) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-/// The directories one workspace's `contents.xcworkspacedata` lists: each
-/// FileRef resolved against the workspace's own directory.
-fn workspace_members(workspace: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(workspace.join("contents.xcworkspacedata")) else {
-        return Vec::new();
-    };
-    let base = workspace.parent().unwrap_or(Path::new("."));
-    let mut members = Vec::new();
-    for location in text
-        .split("location = \"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next())
-    {
-        for prefix in ["group:", "container:"] {
-            if let Some(path) = location.strip_prefix(prefix) {
-                let path = pbxproj::normalize(&base.join(path));
-                if path.is_dir() {
-                    members.push(path);
-                }
-            }
-        }
-    }
-    members
-}
-
 fn module_maps(scratch: &Path) -> Vec<PathBuf> {
     let mut maps = Vec::new();
     let intermediates = scratch.join("out/Intermediates.noindex");
@@ -559,9 +534,9 @@ pub enum XcodebuildAction {
 }
 
 /// Read `xcodebuild`'s command line: Xcode's flags, xtool's build. A flag
-/// this host cannot honor - a workspace, a simulator SDK, a setting
-/// override, a test action - fails the command by name, so a script learns
-/// what the build does not do instead of watching it pretend.
+/// this host cannot honor - a simulator SDK, a setting override, a test
+/// action - fails the command by name, so a script learns what the build
+/// does not do instead of watching it pretend.
 pub fn xcodebuild_plan(args: &[String]) -> Result<XcodebuildPlan> {
     let flag = |name: &str| {
         args.iter()
@@ -569,12 +544,25 @@ pub fn xcodebuild_plan(args: &[String]) -> Result<XcodebuildPlan> {
             .and_then(|index| args.get(index + 1))
             .map(String::as_str)
     };
-    if let Some(workspace) = flag("-workspace") {
-        return Err(Error::msg(format!(
-            "xcodebuild: -workspace {workspace} is not carried: a project's \
-             .xcodeproj is what builds"
-        )));
-    }
+    // Xcode opens one project or one workspace. A workspace's build runs in
+    // the app project its scheme names: `-workspace Foo.xcworkspace
+    // -scheme Foo` builds `Foo.xcodeproj`, and the `Pods` project the same
+    // workspace lists opens with the build beside it, as any workspace's
+    // members do, its pods building as the app's dependencies.
+    let project = match (flag("-project"), flag("-workspace")) {
+        (Some(_), Some(_)) => {
+            return Err(Error::msg(
+                "xcodebuild: -project and -workspace name two roots: give one",
+            ))
+        }
+        (Some(project), None) => Some(PathBuf::from(project)),
+        (None, Some(workspace)) => Some(pbxproj::project_in_workspace(
+            Path::new(workspace),
+            flag("-scheme"),
+            flag("-target"),
+        )?),
+        (None, None) => None,
+    };
     if let Some(setting) = args
         .iter()
         .find(|arg| !arg.starts_with('-') && arg.contains('='))
@@ -639,7 +627,7 @@ pub fn xcodebuild_plan(args: &[String]) -> Result<XcodebuildPlan> {
     };
     Ok(XcodebuildPlan {
         action,
-        project: flag("-project").map(PathBuf::from),
+        project,
         target: flag("-target").or(flag("-scheme")).map(str::to_owned),
         configuration: flag("-configuration").map(str::to_owned),
         out: match flag("-derivedDataPath") {
@@ -1254,7 +1242,7 @@ impl<'a> Context<'a> {
         // producers, and every package directory it lists answers a product
         // no reference of the project names.
         if let Some(workspace) = workspace_dir(request.target.project()) {
-            for member in workspace_members(&workspace) {
+            for member in pbxproj::workspace_members(&workspace) {
                 if member.extension().is_some_and(|ext| ext == "xcodeproj") {
                     tracing::debug!("workspace: opening project {}", member.display());
                     if let Err(e) = context.opened(&member) {
@@ -5628,7 +5616,6 @@ mod tests {
     #[test]
     fn what_xcodebuild_cannot_do_fails_by_name() {
         for args in [
-            vec!["-workspace".to_owned(), "A.xcworkspace".to_owned()],
             vec!["CODE_SIGNING_ALLOWED=NO".to_owned(), "build".to_owned()],
             vec!["-sdk".to_owned(), "iphonesimulator".to_owned()],
             vec!["-arch".to_owned(), "x86_64".to_owned()],
@@ -5637,6 +5624,61 @@ mod tests {
             let error = xcodebuild_plan(&args).unwrap_err().to_string();
             assert!(error.starts_with("xcodebuild:"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_workspace_names_the_project_its_scheme_builds() {
+        // `pod install` leaves the app's project in a workspace beside the
+        // Pods project it generated, and the build script runs
+        // `xcodebuild -workspace App.xcworkspace -scheme App`: the scheme
+        // lives in the app, so the app's `.xcodeproj` is what opens.
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("App.xcodeproj");
+        std::fs::create_dir_all(app.join("xcshareddata/xcschemes")).unwrap();
+        std::fs::write(
+            app.join("project.pbxproj"),
+            r#"// !$*UTF8*$!
+{ archiveVersion = 1; classes = {}; objectVersion = 50;
+  objects = {
+    AA01 = {isa = PBXProject; attributes = {}; buildConfigurationList = AA10; mainGroup = AA20; projectDirPath = ""; projectRoot = ""; targets = (AA02);};
+    AA02 = {isa = PBXNativeTarget; buildPhases = (); dependencies = (); name = App; productName = App; productType = "com.apple.product-type.application";};
+    AA10 = {isa = XCConfigurationList; buildConfigurations = (AA11); defaultConfigurationName = Release;};
+    AA11 = {isa = XCBuildConfiguration; buildSettings = {}; name = Release;};
+    AA20 = {isa = PBXGroup; children = (); sourceTree = "<group>";};
+  }; rootObject = AA01; }
+"#,
+        )
+        .unwrap();
+        std::fs::write(app.join("xcshareddata/xcschemes/App.xcscheme"), "<Scheme/>").unwrap();
+        let workspace = root.path().join("App.xcworkspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("contents.xcworkspacedata"),
+            r#"<Workspace version = "1.0">
+   <FileRef location = "group:App.xcodeproj"></FileRef>
+   <FileRef location = "group:Pods/Pods.xcodeproj"></FileRef>
+</Workspace>
+"#,
+        )
+        .unwrap();
+        let plan = xcodebuild_plan(&[
+            "-workspace".to_owned(),
+            workspace.display().to_string(),
+            "-scheme".to_owned(),
+            "App".to_owned(),
+            "build".to_owned(),
+        ])
+        .expect("plan");
+        assert_eq!(plan.project, Some(app));
+        assert_eq!(plan.target.as_deref(), Some("App"));
+        // Two roots name two builds.
+        assert!(xcodebuild_plan(&[
+            "-workspace".to_owned(),
+            "App.xcworkspace".to_owned(),
+            "-project".to_owned(),
+            "App.xcodeproj".to_owned(),
+        ])
+        .is_err());
     }
 
     #[test]

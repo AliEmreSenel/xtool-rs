@@ -1476,9 +1476,14 @@ async fn dev(cmd: DevCmd) -> Result<()> {
 }
 
 /// The project a `project` command reads: the path it was given, else the one
-/// in this directory.
+/// in this directory. A `.xcworkspace` builds through the app project its
+/// scheme names, which is the member carrying an app target — a CocoaPods
+/// project is opened as a workspace, and its `Pods` project is the other.
 fn open_project(path: Option<PathBuf>) -> Result<pbxproj::Project> {
     let path = match path {
+        Some(path) if path.extension().is_some_and(|x| x == "xcworkspace") => {
+            pbxproj::project_in_workspace(&path, None, None)?
+        }
         Some(path) => path,
         None => pbxproj::Project::discover(Path::new("."))?,
     };
