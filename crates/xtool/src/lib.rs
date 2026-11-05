@@ -1561,6 +1561,9 @@ async fn xcodebuild_cmd(args: &[String]) -> Result<()> {
 /// installed Darwin SDK, so `-sdk` is consumed and not consulted; `--find`
 /// answers the path of the tool `cargo install` put beside this executable,
 /// so a build script that asks xcrun where a tool lives gets xtool's copy.
+/// A tool xtool does not implement is the toolchain's own: `clang`, `swiftc`
+/// and the rest live beside the `swift` driver, and xcrun runs them there —
+/// the rule the build's xcrun shim follows.
 async fn xcrun_cmd(args: &[String]) -> Result<()> {
     let mut find = false;
     let mut index = 0;
@@ -1570,6 +1573,28 @@ async fn xcrun_cmd(args: &[String]) -> Result<()> {
             "-f" | "--find" => find = true,
             "-sdk" | "--sdk" => index += 1,
             "-x" | "--export_names" | "-l" | "--log" => {}
+            "--show-sdk-path" => {
+                println!("{}", sdk::iphoneos_sdk(&require_sdk()?.bundle)?.display());
+                return Ok(());
+            }
+            "--show-sdk-version" => {
+                // The SDK's directory name ends in the version a script asks
+                // xcrun for: iPhoneOS27.1.sdk answers 27.1, as the build's
+                // own shim reads it.
+                let sdk = sdk::iphoneos_sdk(&require_sdk()?.bundle)?;
+                let name = sdk
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let version: String = name
+                    .trim_end_matches(".sdk")
+                    .chars()
+                    .skip_while(|c| !c.is_ascii_digit())
+                    .collect();
+                println!("{version}");
+                return Ok(());
+            }
             "--" => {
                 index += 1;
                 break;
@@ -1585,12 +1610,35 @@ async fn xcrun_cmd(args: &[String]) -> Result<()> {
     let tool = args
         .get(index)
         .ok_or_else(|| anyhow::anyhow!("xcrun: no tool named"))?;
-    if find {
-        return find_tool(tool);
+    let rest = &args[index + 1..];
+    if TOOLS.contains(&tool.as_str()) {
+        return if find {
+            find_tool(tool)
+        } else {
+            // The tool's own arguments, answered by the same dispatcher; the
+            // indirection is what lets an `xcrun` name run back through it.
+            Box::pin(run_as(tool, rest)).await
+        };
     }
-    // The tool's own arguments, answered by the same dispatcher; the
-    // indirection here is what lets a name run back through it.
-    Box::pin(run_as(tool, &args[index + 1..])).await
+    // The toolchain's tool: `swift` is usually a link into the toolchain, and
+    // the drivers belong beside the toolchain, not beside the link.
+    let swift = toolchain::swift_binary()?;
+    let program = toolchain::driver(&swift, tool)?;
+    if find {
+        println!("{}", program.display());
+        return Ok(());
+    }
+    // exec: the tool's answer — its exit code and its streams — is xcrun's.
+    use std::os::unix::process::CommandExt;
+    let error = std::process::Command::new(&program).args(rest).exec();
+    Err(anyhow::Error::new(error)).with_context(|| format!("xcrun: cannot run {}", program.display()))
+}
+
+/// The installed Darwin SDK, named for xcrun's SDK answers.
+fn require_sdk() -> Result<sdk::DarwinSDK> {
+    sdk::DarwinSDK::current()?.ok_or_else(|| {
+        anyhow::anyhow!("xcrun: no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`")
+    })
 }
 
 /// Print where the tool xcrun names lives: the binary `cargo install` put

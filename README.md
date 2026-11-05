@@ -128,9 +128,12 @@ and `run` when the subcommand is left off.
 their own — `xcodebuild`, `actool`, `metal`, `metallib`, `ibtool`, `mig`,
 `xcstringstool`, `xcrun` — each answering the way `xtool <tool>` does, so a
 build script that runs `xcodebuild -project App.xcodeproj` runs xtool's build.
-`xcrun` carries `-sdk`, `--find` and the tool run: `xcrun -sdk iphoneos actool
-…` compiles, and `xcrun --find xcodebuild` answers the binary installed beside
-it.
+`xcrun` carries `-sdk`, `--find`, the SDK answers and the tool run: `xcrun
+-sdk iphoneos actool …` compiles, `xcrun --find xcodebuild` answers the binary
+installed beside it, and a tool xtool does not implement — `clang`, `swiftc`,
+`libtool` — is resolved beside the Swift driver and run there, so a script that
+builds with `xcrun clang` and `$(xcrun --show-sdk-path --sdk iphoneos)` builds
+here too.
 
 `dev build` writes `./xtool/<Product>.app`, and `--ipa` writes
 `./xtool/<Product>.ipa` beside it, matching upstream's layout. `dev run` zips to
