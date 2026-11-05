@@ -821,7 +821,7 @@ impl SdkPaths {
                 })
                 .unwrap_or_default()
         };
-        let sdk = joined("sdkRootPath")
+        let mut sdk = joined("sdkRootPath")
             .ok_or_else(|| Error::msg(format!("{} names no sdkRootPath", file.display())))?;
         let swift_resources = joined("swiftResourcesPath")
             .ok_or_else(|| Error::msg(format!("{} names no swiftResourcesPath", file.display())))?;
@@ -858,6 +858,18 @@ impl SdkPaths {
                 let plugins = platform.join("Developer/usr/lib/swift/host/plugins");
                 (server.is_file() && plugins.is_dir()).then_some((plugins, server))
             });
+        // Keep the Linux toolset/runtime overlays from the installed bundle,
+        // while compiling against the explicitly selected developer tree.
+        if let Some(developer) = crate::developer::selected_dir()? {
+            let default = std::fs::canonicalize(bundle.join("Developer")).ok();
+            if default.as_ref() != Some(&developer) {
+                let platform = Platform::ALL
+                    .into_iter()
+                    .find(|p| p.triples().contains(&key.as_str()))
+                    .ok_or_else(|| Error::msg(format!("no developer SDK platform for {key}")))?;
+                sdk = crate::developer::sdk_path(&developer, platform)?;
+            }
+        }
         Ok(SdkPaths {
             bundle: bundle.to_path_buf(),
             sdk,

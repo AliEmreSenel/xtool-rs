@@ -1160,7 +1160,7 @@ impl<'a> Context<'a> {
         let work = out.join("Intermediates");
         std::fs::create_dir_all(&products)?;
         std::fs::create_dir_all(&work)?;
-        let developer = request.sdk.bundle.join("Developer");
+        let developer = crate::developer::for_bundle(&request.sdk.bundle)?;
         let settings = request.target.settings_with(
             configuration,
             Some(&request.sdk.sdk),
@@ -3544,6 +3544,7 @@ impl<'a> Context<'a> {
             for tool in resourcetools::TOOLS
                 .iter()
                 .chain(std::iter::once(&"xcodebuild"))
+                .chain(std::iter::once(&"xcode-select"))
             {
                 let script = format!("#!/bin/sh\nexec {exe} {tool} \"$@\"\n", exe = exe);
                 write_script(&self.bin.join(tool), &script)?;

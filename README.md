@@ -137,6 +137,20 @@ here too. clang runs carry the toolchain's defaults: the `-sdk` named becomes
 clang's `-target` and `-isysroot`, with the SDK's own linker at the link, so
 `xcrun clang -dynamiclib` writes a Mach-O slice, not a host binary.
 
+`xcode-select` is available both as a standalone command and as
+`xtool xcode-select`. It accepts `-p`/`--print-path`, `-s`/`--switch <path>`,
+`-r`/`--reset`, and help/version queries. A path may name an `Xcode.app`,
+a Darwin SDK bundle, or its developer directory. Selection is saved per user
+in `$XTOOL_HOME/developer-directory.json`; `DEVELOPER_DIR` takes precedence.
+Reset removes that saved selection, restoring the installed Darwin SDK default.
+`--install` directs callers to `xtool sdk install <Xcode.xip>`.
+
+The selected tree supplies SDK roots for `xcrun` and Xcode-project builds;
+build scripts receive the same `DEVELOPER_DIR` and `xcode-select` command.
+The Linux cross-toolset and runtime overlays still come from the installed
+Darwin Swift SDK. SwiftPM's SDK registration and SDK version pool remain
+managed by `xtool sdk`.
+
 `dev build` writes `./xtool/<Product>.app`, and `--ipa` writes
 `./xtool/<Product>.ipa` beside it, matching upstream's layout. `dev run` zips to
 a scratch file that the install consumes, so nothing extra lands in the project.

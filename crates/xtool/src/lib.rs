@@ -27,7 +27,7 @@ mod console;
 /// `cc` is one of them because a build script bakes `$(xcrun --find cc)` into
 /// its `$CC`, and that name must answer a compiler that builds for the SDK,
 /// not for the host.
-pub const TOOLS: [&str; 9] = [
+pub const TOOLS: [&str; 10] = [
     "actool",
     "cc",
     "ibtool",
@@ -37,6 +37,7 @@ pub const TOOLS: [&str; 9] = [
     "xcodebuild",
     "xcstringstool",
     "xcrun",
+    "xcode-select",
 ];
 
 /// Answer one tool's command line the way `xtool <name> <args>` does: the
@@ -48,6 +49,10 @@ pub async fn run_as(name: &str, args: &[String]) -> Result<()> {
         "mig" => mig(args),
         "cc" => cc_cmd(args).await,
         "xcrun" => xcrun_cmd(args).await,
+        "xcode-select" => {
+            print!("{}", xkit::developer::run(args)?);
+            Ok(())
+        }
         other => Err(anyhow::anyhow!("xtool has no subcommand `{other}`")),
     }
 }
@@ -162,6 +167,12 @@ enum Command {
     #[command(name = "xcrun", disable_help_flag = true)]
     Xcrun {
         /// xcrun's own options, then the tool to run and its arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Select the developer directory used by xtool
+    #[command(name = "xcode-select", disable_help_flag = true)]
+    XcodeSelect {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -642,6 +653,7 @@ pub async fn run() -> Result<()> {
         Command::Ibtool { args } => run_as("ibtool", &args).await,
         Command::Xcodebuild { args } => run_as("xcodebuild", &args).await,
         Command::Xcrun { args } => run_as("xcrun", &args).await,
+        Command::XcodeSelect { args } => run_as("xcode-select", &args).await,
         Command::ResourceTool { tool, args } => resource_tool(&tool, &args),
         Command::Genstrings { args } => xkit::genstrings::run(&args).map_err(anyhow::Error::from),
         Command::Ds { cmd } => ds(cmd).await,
@@ -1834,17 +1846,26 @@ fn sdk_version_of(sdk: &Path) -> String {
 /// The SDK xcrun answers for, in the shape asked: its directory, and the
 /// version its directory name ends in.
 fn show_sdk(what: &str, sdk_name: Option<&str>) -> Result<()> {
-    let bundle = require_sdk()?;
     let key = match sdk_name {
         None | Some("iphoneos") => "arm64-apple-ios",
         Some("iphonesimulator") => "arm64-apple-ios-simulator",
         Some("macosx") => "arm64-apple-macosx",
         Some(other) => return Err(anyhow::anyhow!("xcrun: no SDK named {other}")),
     };
-    let paths = sdk::SdkPaths::for_triple(&bundle.bundle, key)?;
+    let selected = xkit::developer::selected_dir()?;
+    let path = if let Some(developer) = selected {
+        let platform = sdk::Platform::ALL
+            .into_iter()
+            .find(|p| p.triples().contains(&key))
+            .unwrap();
+        xkit::developer::sdk_path(&developer, platform)?
+    } else {
+        let bundle = require_sdk()?;
+        sdk::SdkPaths::for_triple(&bundle.bundle, key)?.sdk
+    };
     match what {
-        "path" => println!("{}", paths.sdk.display()),
-        _ => println!("{}", sdk_version_of(&paths.sdk)),
+        "path" => println!("{}", path.display()),
+        _ => println!("{}", sdk_version_of(&path)),
     }
     Ok(())
 }

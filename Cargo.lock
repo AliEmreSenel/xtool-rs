@@ -3154,6 +3154,7 @@ dependencies = [
  "clap",
  "dialoguer",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
