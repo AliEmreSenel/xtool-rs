@@ -302,3 +302,45 @@ fn a_configuration_a_project_does_not_have_falls_back_to_its_default() {
     let debug = target.settings(Some("Debug"), Some(sdk)).unwrap();
     assert_eq!(debug.configuration(), "Debug");
 }
+
+#[test]
+fn module_names_expand_in_scene_delegate_names_and_the_build_environment() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/BuildTest/BuildTest.xcodeproj/project.pbxproj");
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("PRODUCT_NAME = BuildTest;", "PRODUCT_NAME = \"My App\";");
+    let project = Project::parse(&text, &path).unwrap();
+    let target = project.app_target().unwrap();
+    let settings = target.settings(Some("Debug"), None).unwrap();
+    assert_eq!(
+        settings.get("PRODUCT_MODULE_NAME").as_deref(),
+        Some("My_App")
+    );
+    assert_eq!(
+        settings.expand("$(PRODUCT_MODULE_NAME).SceneDelegate", 0),
+        "My_App.SceneDelegate"
+    );
+    assert_eq!(
+        settings
+            .environment()
+            .get("PRODUCT_MODULE_NAME")
+            .map(String::as_str),
+        Some("My_App")
+    );
+    let text = text.replace(
+        "PRODUCT_NAME = \"My App\";",
+        "PRODUCT_NAME = \"My App\"; PRODUCT_MODULE_NAME = CustomModule;",
+    );
+    let project = Project::parse(&text, &path).unwrap();
+    assert_eq!(
+        project
+            .app_target()
+            .unwrap()
+            .settings(Some("Debug"), None)
+            .unwrap()
+            .get("PRODUCT_MODULE_NAME")
+            .as_deref(),
+        Some("CustomModule")
+    );
+}

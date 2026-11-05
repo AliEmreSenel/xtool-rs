@@ -1389,6 +1389,7 @@ fn builtin_vars(
     for (key, value) in [
         ("PRODUCT_NAME", target.product_name()),
         ("EXECUTABLE_NAME", target.product_name()),
+        ("PRODUCT_MODULE_NAME", "$(PRODUCT_NAME:c99extidentifier)"),
         ("IPHONEOS_DEPLOYMENT_TARGET", crate::pack::MIN_OS_VERSION),
         ("EXTENSIONS_FOLDER_PATH", "Extensions"),
         ("SWIFT_VERSION", "5.0"),
@@ -1508,7 +1509,7 @@ impl Settings {
             env.insert(key.clone(), self.expand(&words(value).join(" "), 0));
         }
         for (key, value) in &self.vars {
-            env.insert(key.clone(), value.clone());
+            env.insert(key.clone(), self.expand(value, 0));
         }
         env
     }
@@ -1605,9 +1606,10 @@ impl Settings {
                 out.push_str(&rest[at..]);
                 return out;
             };
-            // `$(VAR:standard)` asks for the standard path form of the value;
-            // paths are written in one form here, so the modifier is dropped.
-            let name = tail[..end].split(':').next().unwrap_or_default();
+            // Xcode derives module names using its identifier modifier.
+            let mut parts = tail[..end].split(':');
+            let name = parts.next().unwrap_or_default();
+            let modifiers: Vec<_> = parts.collect();
             // A name built out of a setting names a setting of its own. One app
             // chooses the kernel's log handler with
             // `APP_LOGGER = $(APP_LOGGER_$(PLATFORM_NAME))`, and the name
@@ -1620,7 +1622,13 @@ impl Settings {
             };
             if depth < MAX_DEPTH && name != "inherited" {
                 if let Some(value) = self.var(&name) {
-                    out.push_str(&self.expand(&value, depth + 1));
+                    let mut value = self.expand(&value, depth + 1);
+                    for modifier in &modifiers {
+                        if matches!(*modifier, "c99extidentifier" | "identifier") {
+                            value = crate::xcodebuild::module_name(&value);
+                        }
+                    }
+                    out.push_str(&value);
                 }
             }
             rest = &tail[end + 1..];
