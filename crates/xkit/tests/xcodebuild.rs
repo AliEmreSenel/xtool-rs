@@ -258,6 +258,15 @@ fn synchronized_media_reaches_the_app_and_ipa_without_an_explicit_resources_phas
     )
     .unwrap();
     assert_eq!(archived_car, car);
+    let image = std::fs::read(app.dir.join("hero.png")).unwrap();
+    assert_eq!(image, std::fs::read(set.join("hero.png")).unwrap());
+    let mut archived_image = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zip.by_name("Payload/BuildTest.app/hero.png").unwrap(),
+        &mut archived_image,
+    )
+    .unwrap();
+    assert_eq!(archived_image, image);
     let bom = xkit::car::Bom::parse(&car).unwrap();
     assert_eq!(bom.records("FACETKEYS", true).unwrap()[0].0, b"hero");
     assert_eq!(&bom.records("RENDITIONS", true).unwrap()[0].1[..4], b"ISTC");

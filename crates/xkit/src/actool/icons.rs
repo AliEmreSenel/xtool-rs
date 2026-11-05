@@ -34,8 +34,8 @@ pub(super) fn emit(dir: &Path, icon: &Asset) -> Result<()> {
     let source = icon
         .renditions
         .iter()
-        .filter(|r| r.appearance == 0)
-        .filter_map(|r| r.payload.get(36..))
+        .filter(|r| r.default_appearance)
+        .filter_map(|r| r.source_png.as_deref())
         .filter(|p| p.starts_with(b"\x89PNG\r\n\x1a\n") && p.len() >= 24)
         .max_by_key(|p| u32::from_be_bytes(p[16..20].try_into().unwrap()))
         .ok_or_else(|| Error::msg(format!("{}: app icon needs a PNG image", icon.name)))?;

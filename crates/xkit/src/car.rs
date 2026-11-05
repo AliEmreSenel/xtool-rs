@@ -41,7 +41,7 @@
 //!
 //! The payload decoders here cover the blocks a build reads and writes: the
 //! catalog header, its extended metadata, the rendition key format, the
-//! per-rendition `CSIX` header with its TLV chain, and the facet-key token
+//! per-rendition `CTSI` header with its TLV chain, and the facet-key token
 //! list. Attribute ids are carried as numbers on purpose: Apple's own
 //! id-to-name table is not measured yet, and a guessed name is worse than
 //! none.
@@ -54,10 +54,10 @@ use crate::{Error, Result};
 const MAGIC: &[u8] = b"BOMStore";
 /// The header's size: it always runs to offset 1024.
 const HEADER_SIZE: usize = 1024;
-/// `CSIX` rendition headers are exactly this long, name included.
+/// `CTSI` rendition headers are exactly this long, name included.
 pub const CSI_HEADER_SIZE: usize = 184;
 
-/// Decode a big-endian u32 field as a C four-char code (`CTAR`, `CSIX`).
+/// Decode a big-endian u32 field as a C four-char code (`CTAR`, `CTSI`).
 pub fn tag(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -507,7 +507,7 @@ impl StoreBuilder {
         self.slots.len() as u32
     }
 
-    /// Tile the store: the 1024-byte header, slots 8-byte aligned from 512,
+    /// Tile the store: the 1024-byte header, slots 16-byte aligned from 512,
     /// the name table, and the slot index at the end of the file.
     pub fn finish(&self) -> Vec<u8> {
         let mut addrs = vec![(0u32, 0u32); self.slots.len()];
@@ -516,7 +516,8 @@ impl StoreBuilder {
             if b.is_empty() {
                 continue;
             }
-            at = (at + 7) & !7;
+            // Match the alignment of keys and payloads in native catalogs.
+            at = (at + 15) & !15;
             addrs[i] = (at, b.len() as u32);
             at += b.len() as u32;
         }
@@ -816,7 +817,7 @@ impl KeyFormat {
     }
 }
 
-/// One rendition's `CSIX` header: the 184 bytes a rendition payload starts
+/// One rendition's `CTSI` header: the 184 bytes a rendition payload starts
 /// with, before its TLV chain and its pixel data.
 #[derive(Debug, Clone, Default)]
 pub struct CsiHeader {
@@ -828,7 +829,7 @@ pub struct CsiHeader {
     pub width: u32,
     /// Pixels down.
     pub height: u32,
-    /// Scale factor: 1 for 1x, 2 for 2x, 3 for 3x.
+    /// Scale factor in hundredths: 100 for 1x, 200 for 2x.
     pub scale: u32,
     /// Pixel format, as the four-char code (`BGRA`, `GA8 `, `SVG `, `PDF `).
     pub pixel_format: String,
@@ -844,7 +845,7 @@ pub struct CsiHeader {
     pub name: String,
     /// Bytes of TLV chain that follow the header.
     pub tlv_length: u32,
-    /// Always 0 across the corpus.
+    /// Bitmap-list version, normally 1.
     pub tlv_unknown: u32,
     /// Bytes of the rendition payload after the TLV chain.
     pub rend_len: u32,
@@ -854,7 +855,7 @@ impl CsiHeader {
     /// Decode the first 184 bytes of a rendition payload.
     pub fn parse(s: &[u8]) -> Result<Self> {
         if s.len() < CSI_HEADER_SIZE {
-            return Err(Error::msg("csix: payload shorter than 184 bytes"));
+            return Err(Error::msg("csi: payload shorter than 184 bytes"));
         }
         Ok(Self {
             version: le_u32(s, 4)?,
@@ -870,7 +871,7 @@ impl CsiHeader {
             name: cstr(&s[40..168]),
             tlv_length: le_u32(s, 168)?,
             tlv_unknown: le_u32(s, 172)?,
-            rend_len: le_u32(s, 176)?,
+            rend_len: le_u32(s, 180)?,
         })
     }
 }
@@ -1196,17 +1197,17 @@ mod tests {
     #[test]
     fn a_csi_header_reads_its_measured_fields() {
         let mut s = vec![0u8; CSI_HEADER_SIZE];
-        s[..4].copy_from_slice(b"XISC");
+        s[..4].copy_from_slice(b"ISTC");
         s[4..8].copy_from_slice(&4u32.to_le_bytes());
         s[12..16].copy_from_slice(&64u32.to_le_bytes());
         s[16..20].copy_from_slice(&64u32.to_le_bytes());
-        s[20..24].copy_from_slice(&2u32.to_le_bytes());
+        s[20..24].copy_from_slice(&200u32.to_le_bytes());
         s[24..28].copy_from_slice(b"BGRA");
         s[36..38].copy_from_slice(&0x3ECu16.to_le_bytes());
         s[40..47].copy_from_slice(b"AppIcon");
         let h = CsiHeader::parse(&s).unwrap();
         assert_eq!(h.width, 64);
-        assert_eq!(h.scale, 2);
+        assert_eq!(h.scale, 200);
         assert_eq!(h.pixel_format, "ARGB");
         assert_eq!(h.layout, 0x3EC);
         assert_eq!(h.name, "AppIcon");
