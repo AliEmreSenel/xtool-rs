@@ -3153,7 +3153,6 @@ dependencies = [
  "anyhow",
  "clap",
  "dialoguer",
- "plist",
  "serde_json",
  "tokio",
  "tracing",

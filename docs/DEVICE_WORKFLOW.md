@@ -121,9 +121,6 @@ links against.
 After `xtool symbols pull` it names the device's own exploded system
 instead (System symbols below) — real Mach-O, what system function names
 need.
-After `xtool symbols pull` it names the device's own exploded system
-instead (System symbols below) — real Mach-O, what system function names
-need.
 
 One command runs all of it:
 
@@ -150,7 +147,7 @@ Mach-O whose `LC_UUID` can match a loaded binary. Its default 512-byte memory
 cache line turns the reads into thousands of round trips against the device's
 16 KiB page, and on Linux `symbols.enable-external-lookup` is on, so every
 library without debug info also asks debuginfod for it. Measured on the paired
-iPhone 13 (iOS 27.0) for a launch-to-`main`-to-detach session of a 230-library
+iPhone 13 (iOS 27.0) for a launch-to-`main`-to-detach session of a 664-image
 app, one build both rows:
 
 ```text
@@ -166,7 +163,7 @@ wire in 8.2 s: 0.96 MB/s, one request every 2.3 ms. At 16 KiB it is 1011 reads
 and 19.3 MB in 0.86 s: 22 MB/s, 0.36 ms per request. It is the size of the
 reads, not the width of the tunnel. What is left is not the tunnel: `continue`
 to `main` takes 35-40 s with two packets on the wire, which is the device
-launching an app that loads 230 libraries. Compression is not the missing
+launching an app that loads 664 libraries. Compression is not the missing
 piece, LLDB negotiates `QEnableCompression:type:zlib-deflate` with debugserver
 by itself, and SDK lookup is not it either: `platform select remote-ios` takes
 0.15 s and performs no file system search on Linux.
@@ -176,9 +173,9 @@ copy of. The `--sysroot` above carries `.tbd` stubs and headers, no Mach-O
 whose `LC_UUID` can match a loaded binary, so the reads continue and the
 sysroot's real job is the expression evaluator. What would remove them is a
 directory tree of the device's own dylibs - Linux LLDB cannot unpack a raw
-shared cache - pulled from the device's `com.apple.dt.fetchsymbols` service and
-named with `platform select remote-ios --sysroot <dir>`; xtool does not
-implement that fetch. The `qSymbol` loop is one-sided and cheap: debugserver
+shared cache - pulled from the device and named with
+`platform select remote-ios --sysroot <dir>`; `xtool symbols pull` fetches
+and explodes exactly that (System symbols below). The `qSymbol` loop is one-sided and cheap: debugserver
 asks LLDB for `dispatch_queue_offsets`, LLDB on Linux has no `libdispatch`
 symbol to answer with, and it never caches a failed lookup, so it re-fires the
 probe on every module-load event - 667 probes and 667 empty answers, inside
@@ -196,7 +193,7 @@ host has none. The iPhoneOS SDK ships `.tbd` linker stubs, and the
 personalized developer image carries the Instruments daemons only. What
 LLDB does resolve is the module behind every address, from the module list
 it reads over the wire, and the app's own binary resolves fully, source
-line included. Measured on a crash session of the same 230-library app,
+line included. Measured on a crash session of the same 664-image app,
 where all 51 system frames are module-named (`libsystem_kernel.dylib`,
 `libsystem_c.dylib`, `libc++abi.dylib`) in every load-level setting:
 
@@ -234,57 +231,72 @@ SDK artifactbundle segfaults the toolchain's 6.4.2 expression engine.
 
 ### System symbols
 
-The system's function names come from the device's own binaries:
+The debugger's expressions need real system binaries, not the SDK's `.tbd`
+stubs:
 
 ```sh
 xtool symbols pull
 ```
 
-The command downloads the device's `dyld` and dyld shared cache parts over
-its `com.apple.dt.fetchsymbols` service, saves them under
-`$XTOOL_CACHE/symbols/<version>-<build>/`, and explodes the cache with
-`ipsw` into the `sysroot/` directory there: the system's real dylibs at
-their system paths. `xtool debug lldb`, and the `debug server` printout,
-pass that directory to LLDB's `--sysroot` when it exists — system frames
-then carry function names — and fall back to the iPhoneOS SDK's `.tbd`
-stubs when it does not.
+The command downloads the device's dyld shared cache parts and the `dyld`
+that loads them over its `com.apple.dt.remoteFetchSymbols` service \u2014 the
+door iOS 17+ has. That service sits in the RSD manifest (measured iOS
+27.0, port 64385) and speaks RemoteXPC: the download rides the developer
+tunnel's HTTP/2 session, list answers as XPC dictionaries, file bytes as
+plain stream data, one stream per file. The older lockdown service
+`com.apple.dt.fetchsymbols` \u2014 4-byte command framing, what iOS 16 and
+below answer with \u2014 is not offered on 17+, and the manifest's lockdown
+shim refuses to start developer services (`InvalidService`). The service
+exists only with the personalized developer image mounted (`xtool ddi
+mount-personalized`). Files are saved under
+`$XTOOL_CACHE/symbols/<version>-<build>/` at their device paths (on iOS
+17+ the cache lives in the OS cryptex), and the cache is exploded
+natively (xkit's `dsc` module) into the `sysroot/` directory there: the
+system's real dylibs at their system paths, every load command kept \u2014
+UUID included \u2014 and the cache's companion `dyld` at
+`sysroot/usr/lib/dyld`. `xtool debug lldb`, and the `debug server`
+printout, pass that directory to LLDB's `--sysroot` when it exists, and
+fall back to the iPhoneOS SDK's `.tbd` stubs when it does not.
 
-The download is gigabytes and the exploded tree is more, so the cache must
-sit on a full disk: `XTOOL_CACHE=/path/on/a/large/disk xtool symbols pull`
-(the exploded tree costs several times the ~1 GiB download; keep ~15 GiB
-free). A cache part already on disk with the announced size is not
-fetched again, so an interrupted pull resumes; progress prints every
-64 MiB. `ipsw` must be on `PATH` (`$XTOOL_IPSW` overrides it). The service
-lives behind the developer tunnel, so it needs the mounted developer image
-and a USB connection like every other developer service.
+Measured iOS 27.0 (iPhone 13): the exploded files match the debug
+server's image-list UUIDs (Foundation, UIKitCore, libsystem_kernel), and
+at `main` 664 images load, 663 of them the sysroot's Mach-Os. The
+rebuilt files clear `MH_DYLIB_IN_CACHE` (while the bit is set LLDB
+rewrites every segment's `fileoff` off the text address and discards
+the file's own layout), and `xtool debug lldb` maps device paths into
+the sysroot with `target modules search-paths add / <sysroot>/` (LLDB's
+remote-ios platform looks for binaries under `<sysroot>/Symbols/`,
+which the exploded tree is not, and LLDB on Linux parses no raw cache
+at all — hardlinking its files into the sysroot changes nothing). Crash
+backtraces then name system functions: `libsystem_kernel.dylib`__
+pthread_kill + 8`, `libsystem_pthread.dylib`pthread_kill + 268`,
+`libsystem_c.dylib`abort + 148` — and the "being read from process
+memory" warning is gone for them. The sysroot deliberately omits one
+image, `/usr/lib/libobjc.A.dylib`: LLDB 21's ObjC trampoline crashes
+(measured SIGSEGV in AppleObjCTrampolineHandler) when that module loads
+from disk, so the runtime keeps reading it from device memory and its
+few frames print module-only. The session breaks at throws with
+`breakpoint set --name __cxa_throw` — its symbol rides libc++abi on
+disk — so a C++/Objective-C++ throw stops at `__cxa_throw` with the
+throw stack, and `po $x0` inspects the thrown object.
+`breakpoint set -E objc` is not used: its locations need libobjc's
+symbols from disk, and LLDB 21 SIGSEGVs initializing that module
+(measured). Names Apple itself redacts in the cache print as
+`<redacted> + N` (measured: libc++abi, CoreFoundation, UIKitCore
+frames). The app's own binary resolves fully, source line
+included, and expressions work against the sysroot
+(`e import Foundation`, `po "hello"`).
+
+The download is gigabytes and the exploded tree is bigger (measured iOS
+27.0: a 6.7 GiB download, a 26 GiB sysroot), so the cache must sit on a
+full disk: `XTOOL_CACHE=/path/on/a/large/disk xtool symbols pull` (keep
+~30 GiB free). A cache part already on disk with the announced size is
+not fetched again, so an interrupted pull resumes; download progress
+prints every 64 MiB and the explode every 500 images. The service lives
+behind the developer tunnel, so it needs the mounted developer image and
+a USB connection like every other developer service.
 
 ### App console
-
-### System symbols
-
-The system's function names come from the device's own binaries:
-
-```sh
-xtool symbols pull
-```
-
-The command downloads the device's `dyld` and dyld shared cache parts
-over its `com.apple.dt.fetchsymbols` service, saves them under
-`$XTOOL_CACHE/symbols/<version>-<build>/`, and explodes the cache with
-`ipsw` into the `sysroot/` directory there: the system's real dylibs at
-their system paths. `xtool debug lldb`, and the `debug server` printout,
-pass that directory to LLDB's `--sysroot` when it exists — system frames
-then carry function names — and fall back to the iPhoneOS SDK's `.tbd`
-stubs when it does not.
-
-The download is gigabytes and the exploded tree is more, so the cache
-must sit on a full disk: `XTOOL_CACHE=/path/on/a/large/disk xtool symbols
-pull` (keep ~15 GiB free). A cache part already on disk with the
-announced size is not fetched again, so an interrupted pull resumes;
-progress prints every 64 MiB. `ipsw` must be on `PATH` (`$XTOOL_IPSW`
-overrides it). The service lives behind the developer tunnel, so it needs
-the mounted developer image and a USB connection like every other
-developer service.
 
 Capture an app's real stdout/stderr, including early startup output:
 

@@ -29,6 +29,7 @@ pub mod air;
 pub mod airc;
 pub mod car;
 pub mod ds;
+pub mod dsc;
 pub mod error;
 pub mod genstrings;
 pub mod gs;

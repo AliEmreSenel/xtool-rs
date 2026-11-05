@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use xkit::mobdev::xpc::Xpc;
 use xkit::{
     ds, gs, lsp, mobdev, model, pack, paths, pbxproj, provision, sdk, sign, toolchain, xcodebuild,
     xcodeproject, Error, Result as XResult,
@@ -63,7 +64,7 @@ pub async fn run_named(name: &str) -> Result<()> {
     version,
     about = "Cross-platform Xcode replacement",
     after_help = "Env: XTOOL_HOME, XTOOL_CACHE, XTOOL_LOCKDOWN_DIR, XTOOL_USBMUXD_SOCKET,\n\
-                  XTOOL_ANISETTE_URL, XTOOL_SWIFT, XTOOL_IPSW, XTOOL_LLDB, RUST_LOG"
+                  XTOOL_ANISETTE_URL, XTOOL_SWIFT, XTOOL_LLDB, RUST_LOG"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -2402,7 +2403,7 @@ pub enum CrashCmd {
     },
 }
 
-/// The system binaries the debugger has no other way to name.
+/// The system binaries the debugger's expressions resolve against.
 #[derive(Subcommand)]
 enum SymbolsCmd {
     /// Download the device's dyld shared cache and explode it into a sysroot
@@ -2418,23 +2419,19 @@ enum SymbolsCmd {
 const SVC_CRASH_COPY: &str = "com.apple.crashreportcopymobile.shim.remote";
 const SVC_AFC: &str = "com.apple.afc.shim.remote";
 const SVC_INSTALLATION: &str = "com.apple.mobile.installation_proxy.shim.remote";
-/// The debugger is not in the manifest (measured iOS 27.0): the RSD
-/// `connect` request is the only door it has.
+/// The debugger, in the manifest (measured iPhone 13 / iOS 27.0 at :64401).
 const SVC_DEBUGPROXY: &str = "com.apple.internal.dt.remote.debugproxy";
-/// The system symbols service is not in the manifest (measured iOS 27.0):
-/// the lockdown shim's StartService is the only door it has, the way the
-/// debugger's RSD `connect` is the debugproxy's.
-const SVC_FETCH_SYMBOLS: &str = "com.apple.dt.fetchsymbols";
-/// The manifest's lockdown shims, tried in order. They answer lockdown's
-/// StartService inside the tunnel, for services the manifest does not list.
-const SVC_LOCKDOWN_SHIMS: [&str; 2] = [
-    "com.apple.mobile.lockdown.remote.trusted",
-    "com.apple.mobile.lockdown.remote.full",
+/// The system symbols service, on its manifest port (measured iOS 27.0 at
+/// :64385, with the personalized developer image mounted). iOS 17 moved it
+/// from lockdown's `com.apple.dt.fetchsymbols` — whose 4-byte command
+/// framing the shim's StartService refuses with `InvalidService` — to this
+/// RemoteXPC service, which speaks XPC on the wire.
+const SVC_FETCH_SYMBOLS: &str = "com.apple.dt.remoteFetchSymbols";
+/// The side-channel id the list request carries. Any uuid works: the
+/// service does not read it back (the reference client sends a fresh one).
+const SIDE_CHANNEL: [u8; 16] = [
+    0x78, 0x74, 0x6f, 0x6f, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2a,
 ];
-/// The symbols service's commands: `0000` asks for the file list, `1`
-/// selects one file; its index follows as four big-endian bytes.
-const LIST_FILES: [u8; 4] = 0x3030_3030u32.to_be_bytes();
-const GET_FILE: [u8; 4] = 1u32.to_be_bytes();
 
 /// Crash reports, over the developer tunnel. (Measured on iPhone 13 /
 /// iOS 27.0: the copy service is listed in the manifest, its socket is plain
@@ -2486,178 +2483,191 @@ async fn symbols(cmd: SymbolsCmd) -> Result<()> {
     }
 }
 
-/// The download. The service is not in the manifest (measured iOS 27.0), so
-/// the lockdown shim's StartService opens it, and every command needs a
-/// fresh service connection — the reference client's client reconnects for each
-/// file the same way.
+/// The download. One tunnel, one service connection: the session lists the
+/// files, then serves each one on a stream of its own. The files keep the
+/// device's layout — on iOS 17+ the cache lives in the OS cryptex.
 fn pull_symbols(udid: Option<&str>) -> XResult<PathBuf> {
-    use std::io::{Read, Write};
     let mut client = mobdev::Lockdown::connect(udid)?;
     let version = client.string_or("ProductVersion", "0.0");
     let build = client.string_or("BuildVersion", "0.0");
     let udid = client.udid().to_owned();
-    let record = mobdev::pairing::PairRecord::load(&udid)?
-        .ok_or_else(|| Error::msg("the device is not paired with this machine"))?;
     let dir = symbols_dir(&version, &build)?;
     std::fs::create_dir_all(&dir)?;
     eprintln!("symbols: iOS {version} ({build}) -> {}", dir.display());
     with_tunnel(Some(udid.as_str()), &mut |net, rsd| {
-        let files = {
-            let (port, tls) = start_symbols_service(net, rsd)?;
-            let mut stream = service_stream(net, port, tls, &record)?;
-            stream.write_all(&LIST_FILES)?;
-            stream.flush()?;
-            read_ack(&mut stream, &LIST_FILES)?;
-            symbol_file_list(&mut stream)?
-        };
-        eprintln!("symbols: {} files", files.len());
-        for (index, name) in files.iter().enumerate() {
-            let Some(file_name) = Path::new(name).file_name() else {
-                continue;
-            };
-            let path = dir.join(file_name);
-            let (port, tls) = start_symbols_service(net, rsd)?;
-            let mut stream = service_stream(net, port, tls, &record)?;
-            stream.write_all(&GET_FILE)?;
-            stream.flush()?;
-            read_ack(&mut stream, &GET_FILE)?;
-            stream.write_all(&(index as u32).to_be_bytes())?;
-            stream.flush()?;
-            let mut size = [0u8; 8];
-            stream.read_exact(&mut size)?;
-            let size = u64::from_be_bytes(size);
-            if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
-                eprintln!("symbols: {name} {}, already downloaded", mib(size));
+        let stream = open_service(net, rsd, SVC_FETCH_SYMBOLS).map_err(|_| {
+            Error::msg("no symbols service in the manifest; mount the personalized developer image with `xtool ddi mount-personalized <directory>`")
+        })?;
+        let mut session = mobdev::rsd::XpcSession::open(stream)?;
+        let files = symbol_file_list(&mut session)?;
+        let total: u64 = files.iter().map(|(_, size)| *size).sum();
+        eprintln!("symbols: {} files, {}", files.len(), gib(total));
+        let mut bar = Bar::new(total);
+        for (index, (path, size)) in files.iter().enumerate() {
+            // The device's layout is the sysroot's layout: the absolute
+            // device path joins the download directory, it never replaces it.
+            let file = dir.join(path.trim_start_matches('/'));
+            let name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path)
+                .to_owned();
+            if std::fs::metadata(&file).is_ok_and(|meta| meta.len() == *size) {
+                bar.done += size;
+                eprintln!("symbols: {path} {}, already downloaded", mib(*size));
                 continue;
             }
-            let mut file = std::fs::File::create(&path)?;
-            copy_exact(&mut stream, &mut file, size, name)?;
-            eprintln!("symbols: {name} {}", mib(size));
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            eprintln!("symbols: {path} {}", mib(*size));
+            session.open_file(index as u32)?;
+            let mut out = std::fs::File::create(&file)?;
+            let base = bar.done;
+            session.read_file(index as u32, *size, &mut out, &mut |done| {
+                bar.set(base + done);
+                bar.show(index, files.len(), &name);
+            })?;
+            bar.done = base + size;
         }
+        bar.finish();
         Ok(())
     })?;
     Ok(dir)
 }
 
-/// The door to a service the manifest does not list: the lockdown shim
-/// answers lockdown's StartService inside the tunnel, and its answer names
-/// the port and whether the service's stream needs the pairing TLS.
-fn start_symbols_service(net: &mut mobdev::tunnel::Net, rsd: &Rsd) -> XResult<(u16, bool)> {
-    use xkit::plistx::{self, DictExt};
-    let mut shim = open_shim(net, rsd)?;
-    let request = plistx::dict_with(|d| {
-        d.insert("Label".into(), plist::Value::from(mobdev::LABEL));
-        d.insert("Request".into(), plist::Value::from("StartService"));
-        d.insert("Service".into(), plist::Value::from(SVC_FETCH_SYMBOLS));
-    });
-    mobdev::send_frame(&mut shim, &plistx::encode_xml(&request)?)?;
-    let reply = mobdev::recv_plist(&mut shim)?;
-    let answer = plistx::expect_dict(reply)?;
-    if let Some(name) = answer.str("Error") {
-        return Err(Error::Device {
-            name: name.to_owned(),
-            description: answer
-                .str("ErrorDescription")
-                .unwrap_or("no description")
-                .to_owned(),
-        });
+/// The service's list: one request answers with the count, then one reply
+/// per file names it and announces its size — the cache's parts and the
+/// dyld that loads them, at their device paths.
+fn symbol_file_list(
+    session: &mut mobdev::rsd::XpcSession<impl std::io::Read + std::io::Write>,
+) -> XResult<Vec<(String, u64)>> {
+    session.request(Xpc::Dict(vec![
+        ("XPCDictionary_sideChannel".into(), Xpc::Uuid(SIDE_CHANNEL)),
+        ("DSCFilePaths".into(), Xpc::Array(vec![])),
+    ]))?;
+    let answer = session.response("DSCFilePaths")?;
+    let count = lookup(&answer, "DSCFilePaths")
+        .and_then(number)
+        .ok_or_else(|| Error::msg("the symbols service's list answer has no count"))?;
+    let mut files = Vec::new();
+    for _ in 0..count {
+        let reply = session.response("DSCFilePaths")?;
+        let entry = lookup(&reply, "DSCFilePaths")
+            .ok_or_else(|| Error::msg("the symbols service's file reply has no entry"))?;
+        files.push(
+            symbol_file(entry).ok_or_else(|| {
+                Error::msg("the symbols service's file reply has no path and size")
+            })?,
+        );
     }
-    let port = answer
-        .int("Port")
-        .ok_or_else(|| Error::msg("the shim's StartService answer has no port"))?
-        as u16;
-    Ok((port, answer.boolean("EnableServiceSSL").unwrap_or(false)))
+    Ok(files)
 }
 
-/// The manifest's lockdown shim, tried in order.
-fn open_shim<'a>(net: &'a mut mobdev::tunnel::Net, rsd: &Rsd) -> XResult<mobdev::tunnel::Conn<'a>> {
-    for name in SVC_LOCKDOWN_SHIMS {
-        if let Ok(conn) = open_service(net, rsd, name) {
-            return Ok(conn);
-        }
-    }
-    Err(Error::msg("the device manifest has no lockdown shim"))
+/// One file entry: `{"filePath": …, "fileTransfer": {"expectedLength": …,
+/// "xpcFileTransfer": …}}`. Measured on the wire (iPhone 13 / iOS 27.0); the
+/// transfer object nests the same size again, and the daemon's announcement
+/// only decodes once the FILE_TRANSFER type decodes too.
+fn symbol_file(entry: &Xpc) -> Option<(String, u64)> {
+    let path = lookup(entry, "filePath")?.as_str()?.to_owned();
+    let size = number(lookup(lookup(entry, "fileTransfer")?, "expectedLength")?)?;
+    Some((path, size))
 }
 
-/// A stream that reads and writes. A trait object names one principal
-/// trait, so the pair needs a supertrait of its own.
-trait ReadWrite: std::io::Read + std::io::Write {}
-impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
-
-/// The service's stream: plain, or TLS with the pairing record when the
-/// StartService answer asks for it.
-fn service_stream<'a>(
-    net: &'a mut mobdev::tunnel::Net,
-    port: u16,
-    tls: bool,
-    record: &mobdev::pairing::PairRecord,
-) -> XResult<Box<dyn ReadWrite + 'a>> {
-    let stream = net.connect(port)?;
-    if tls {
-        Ok(Box::new(mobdev::tls_connect(
-            stream,
-            record.root_cert_pem()?,
-            record.host_cert_pem()?,
-            record.root_key_pem()?,
-        )?))
-    } else {
-        Ok(Box::new(stream))
+/// One key of a dictionary.
+fn lookup<'a>(value: &'a Xpc, key: &str) -> Option<&'a Xpc> {
+    match value {
+        Xpc::Dict(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
     }
 }
 
-/// The answer to `0000`: the files the service will send, in the order its
-/// `1` command counts them.
-fn symbol_file_list(stream: &mut impl std::io::Read) -> XResult<Vec<String>> {
-    use xkit::plistx::DictExt;
-    Ok(mobdev::recv_plist(stream)?
-        .as_dictionary()
-        .and_then(|files| files.array("files"))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|file| file.as_string())
-        .map(str::to_owned)
-        .collect())
-}
-
-/// The service answers each command by echoing its four bytes.
-fn read_ack(stream: &mut impl std::io::Read, want: &[u8; 4]) -> XResult<()> {
-    let mut ack = [0u8; 4];
-    stream.read_exact(&mut ack)?;
-    if &ack != want {
-        return Err(Error::msg(format!(
-            "the symbols service answered {ack:02x?} to {want:02x?}"
-        )));
+/// A dictionary number as u64.
+fn number(value: &Xpc) -> Option<u64> {
+    match value {
+        Xpc::UInt64(v) => Some(*v),
+        Xpc::Int64(v) => u64::try_from(*v).ok(),
+        _ => None,
     }
-    Ok(())
-}
-
-/// Copy `size` bytes, reporting every 64 MiB: the cache is gigabytes and a
-/// tunnel is not instant.
-fn copy_exact(
-    reader: &mut impl std::io::Read,
-    writer: &mut impl std::io::Write,
-    size: u64,
-    name: &str,
-) -> XResult<()> {
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut done = 0u64;
-    let mut shown = 0u64;
-    while done < size {
-        let want = std::cmp::min(buffer.len() as u64, size - done) as usize;
-        reader.read_exact(&mut buffer[..want])?;
-        writer.write_all(&buffer[..want])?;
-        done += want as u64;
-        if done - shown >= 64 << 20 {
-            shown = done;
-            eprintln!("symbols: {name} {} / {}", mib(done), mib(size));
-        }
-    }
-    Ok(())
 }
 
 /// A byte count as MiB, for the progress lines.
 fn mib(size: u64) -> String {
     format!("{:.0} MiB", size as f64 / 1_048_576.0)
+}
+
+/// A byte count as GiB, for the bar.
+fn gib(size: u64) -> String {
+    format!("{:.1} GiB", size as f64 / (1u64 << 30) as f64)
+}
+
+/// The download's one-line bar: overall percent, bytes, speed, the file in
+/// flight. File announcements print above it, one line each.
+struct Bar {
+    total: u64,
+    done: u64,
+    /// Bytes that actually arrived, and when the first of them did: a
+    /// resumed pull counts cached files in the percent, never in the speed.
+    fetched: u64,
+    start: Option<std::time::Instant>,
+}
+
+impl Bar {
+    fn new(total: u64) -> Bar {
+        Bar {
+            total,
+            done: 0,
+            fetched: 0,
+            start: None,
+        }
+    }
+
+    /// One tick: the bytes landed so far, counted over every file.
+    fn set(&mut self, done: u64) {
+        let added = done.saturating_sub(self.done);
+        if added > 0 && self.start.is_none() {
+            self.start = Some(std::time::Instant::now());
+        }
+        self.fetched += added;
+        self.done = done;
+    }
+
+    fn show(&self, index: usize, count: usize, name: &str) {
+        const WIDTH: u64 = 24;
+        let filled = self
+            .done
+            .checked_mul(WIDTH)
+            .and_then(|scaled| scaled.checked_div(self.total))
+            .unwrap_or(WIDTH);
+        let bar: String = (0..WIDTH)
+            .map(|i| if i < filled { '#' } else { '-' })
+            .collect();
+        let speed = self.start.map_or(0.0, |start| {
+            self.fetched as f64 / start.elapsed().as_secs_f64().max(0.001) / 1_048_576.0
+        });
+        eprint!(
+            "\rsymbols: [{bar}] {:>3}%  {} / {}  {speed:>5.1} MiB/s  {}/{} {name}\x1b[K",
+            self.pct(),
+            gib(self.done),
+            gib(self.total),
+            index + 1,
+            count,
+        );
+    }
+
+    fn pct(&self) -> u64 {
+        self.done
+            .checked_mul(100)
+            .and_then(|scaled| scaled.checked_div(self.total))
+            .unwrap_or(100)
+    }
+
+    /// A fresh line once the download is over.
+    fn finish(&self) {
+        if self.fetched > 0 {
+            eprintln!();
+        }
+    }
 }
 
 /// One system version's symbols: `$XTOOL_CACHE/symbols/<version>-<build>`.
@@ -2669,9 +2679,9 @@ fn symbols_dir(version: &str, build: &str) -> XResult<PathBuf> {
 }
 
 /// The exploded sysroot for the attached device, once `symbols pull` has
-/// produced one. Real binaries name the system's functions and the
-/// debugger's expressions resolve against them; the SDK's stubs do neither,
-/// so this wins when it exists.
+/// produced one. Real Mach-O binaries, UUID-matched to the device: what
+/// the debugger's expressions resolve against and what names its system
+/// frames. The SDK's `.tbd` stubs do neither, so this wins when it exists.
 fn symbols_sysroot(udid: Option<&str>) -> Option<PathBuf> {
     let mut client = mobdev::Lockdown::connect(udid).ok()?;
     let version = client.string_or("ProductVersion", "0.0");
@@ -2680,66 +2690,21 @@ fn symbols_sysroot(udid: Option<&str>) -> Option<PathBuf> {
     sysroot.is_dir().then_some(sysroot)
 }
 
-/// Explode the cache with `ipsw`: every dylib the shared cache holds lands
-/// at its system path, and LLDB reads function names from the result.
+/// Explode the cache natively: every dylib the shared cache holds lands
+/// at its system path, as real Mach-O files the debugger can resolve
+/// against.
 fn explode_cache(dir: &Path) -> XResult<()> {
-    use std::process::Stdio;
-    let ipsw = std::env::var_os("XTOOL_IPSW")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ipsw"));
-    let cache = cache_base(dir)?;
     let sysroot = dir.join("sysroot");
     println!("sysroot: {}", sysroot.display());
-    let status = std::process::Command::new(&ipsw)
-        .args(["dyld", "extract", "--all", "-o"])
-        .arg(&sysroot)
-        .arg(&cache)
-        // ipsw prints one line per dylib: thousands of them.
-        .stdout(Stdio::null())
-        .status()
-        .map_err(|e| {
-            Error::msg(format!(
-                "cannot run {} ({e}); install ipsw, or set $XTOOL_IPSW",
-                ipsw.display()
-            ))
-        })?;
-    if !status.success() {
-        return Err(Error::msg(format!(
-            "{} exited with {status}",
-            ipsw.display()
-        )));
-    }
-    // The cache's companion dyld belongs where the system has it.
-    let dyld = dir.join("dyld");
+    xkit::dsc::explode(dir, &sysroot)?;
+    // The cache's companion dyld belongs where the system has it; the
+    // download keeps the device's layout, so it sits at usr/lib/dyld.
+    let dyld = dir.join("usr/lib/dyld");
     if dyld.is_file() {
         std::fs::create_dir_all(sysroot.join("usr/lib"))?;
         std::fs::copy(&dyld, sysroot.join("usr/lib/dyld"))?;
     }
     Ok(())
-}
-
-/// The file ipsw reads: iOS 17 split the cache into numbered parts and
-/// `.00` is the head of them; older systems ship one plain file.
-fn cache_base(dir: &Path) -> XResult<PathBuf> {
-    for name in ["dyld_shared_cache_arm64e.00", "dyld_shared_cache_arm64e"] {
-        let path = dir.join(name);
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    let mut parts: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("dyld_shared_cache_arm64e."))
-        })
-        .collect();
-    parts.sort();
-    parts.into_iter().next().ok_or_else(|| {
-        Error::msg("the download has no dyld shared cache; run `xtool symbols pull`")
-    })
 }
 
 /// Debugger subcommands, over the developer tunnel's debugproxy.
@@ -2986,14 +2951,20 @@ fn debugger_sysroot() -> Option<PathBuf> {
 
 /// LLDB's setup for a device session, as command lines.
 ///
-/// Measured on iPhone 13 / iOS 27.0, 230-library app
+/// Measured on iPhone 13 / iOS 27.0, an app that loads 664 images
 /// (docs/DEVICE_WORKFLOW.md): the 16 KiB memory-cache line takes
 /// `process connect` from 8.2 s to 0.9 s — reads leave at the device's page
 /// size, not LLDB's 512-byte default — and the index cache takes the next
 /// session of the same device from 36.3 s to 32.4 s by keeping the symbol
 /// tables LLDB reads out of device memory on disk. LLDB's own module-load
 /// defaults resolve every frame's module at the same connect cost as
-/// `minimal` and reach `main` 3.7 s faster, so they stay untouched.
+/// `minimal` and reach `main` 3.7 s faster, so they stay untouched. The
+/// search path maps device paths into the exploded sysroot — LLDB's
+/// remote-ios platform seeks `<sysroot>/Symbols/...`, which the tree is
+/// not — so system frames carry function names. The __cxa_throw
+/// breakpoint stops at an Objective-C (or C++) throw, before its SIGABRT;
+/// `breakpoint set -E objc` is not used because its trampoline needs
+/// libobjc read from disk, and LLDB 21 SIGSEGVs initializing that module.
 fn lldb_setup_lines(
     port: u16,
     executable: &Path,
@@ -3014,9 +2985,24 @@ fn lldb_setup_lines(
         ),
         None => format!("target create {}", executable.display()),
     });
+    if let Some(sysroot) = sysroot {
+        // The remote-ios platform looks for system binaries under
+        // `<sysroot>/Symbols/`, which the exploded tree is not; mapping
+        // device paths straight into it loads the images from disk and
+        // system frames then carry function names.
+        lines.push(format!(
+            "target modules search-paths add / {}/",
+            sysroot.display()
+        ));
+    }
     if at_main {
         lines.push("breakpoint set --name main".to_string());
     }
+    // Stop at a throw, before its SIGABRT: an Objective-C (and C++) throw
+    // runs through __cxa_throw, whose symbol rides libc++abi on disk. Not
+    // `breakpoint set -E objc`: its trampoline needs libobjc read from
+    // disk, and LLDB 21 SIGSEGVs initializing that module — measured.
+    lines.push("breakpoint set --name __cxa_throw".to_string());
     lines.push(format!("process connect connect://127.0.0.1:{port}"));
     lines
 }
@@ -3460,7 +3446,14 @@ mod debug_cli_tests {
             .any(|line| line == "target create --sysroot /sdk/iPhoneOS.sdk /build/App.app/App"));
         assert!(lines
             .iter()
+            .any(|line| line == "target modules search-paths add / /sdk/iPhoneOS.sdk/"));
+        assert!(lines
+            .iter()
             .any(|line| line == "breakpoint set --name main"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "breakpoint set --name __cxa_throw"));
+        assert!(!lines.iter().any(|line| line.contains("-E objc")));
         assert_eq!(
             lines.last().unwrap(),
             "process connect connect://127.0.0.1:12345"
@@ -3468,10 +3461,16 @@ mod debug_cli_tests {
     }
 
     #[test]
-    fn lldb_setup_attach_skips_breakpoint_and_sysroot() {
+    fn lldb_setup_attach_skips_main_breakpoint_and_sysroot() {
         let lines = lldb_setup_lines(999, Path::new("/App"), None, false);
-        assert!(!lines.iter().any(|line| line.contains("breakpoint")));
+        assert!(!lines
+            .iter()
+            .any(|line| line == "breakpoint set --name main"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "breakpoint set --name __cxa_throw"));
         assert!(!lines.iter().any(|line| line.contains("--sysroot")));
+        assert!(!lines.iter().any(|line| line.contains("search-paths")));
         assert!(lines.iter().any(|line| line == "target create /App"));
     }
 
@@ -3507,21 +3506,50 @@ mod debug_cli_tests {
     }
 
     #[test]
-    fn symbol_list_reads_the_files_key() {
-        let reply = xkit::plistx::dict_with(|d| {
-            d.insert(
-                "files".into(),
-                plist::Value::Array(vec![
-                    plist::Value::from("dyld"),
-                    plist::Value::from("dyld_shared_cache_arm64e.01"),
+    fn the_bar_counts_cached_bytes_in_percent_not_in_speed() {
+        let mut bar = Bar::new(100);
+        bar.done += 40; // a cached file: the percent moves, nothing was fetched
+        bar.set(40);
+        assert_eq!(bar.pct(), 40);
+        assert_eq!(bar.fetched, 0);
+        bar.set(70);
+        assert_eq!(bar.fetched, 30);
+        assert_eq!(bar.pct(), 70);
+    }
+
+    #[test]
+    fn symbol_file_reads_the_path_and_size() {
+        // Measured on the wire (iPhone 13 / iOS 27.0): the size is
+        // `expectedLength`, next to a `xpcFileTransfer` object that carries
+        // it again.
+        let entry = Xpc::Dict(vec![
+            (
+                "filePath".into(),
+                Xpc::String(
+                    "/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01"
+                        .into(),
+                ),
+            ),
+            (
+                "fileTransfer".into(),
+                Xpc::Dict(vec![
+                    ("expectedLength".into(), Xpc::UInt64(1 << 30)),
+                    (
+                        "xpcFileTransfer".into(),
+                        Xpc::FileTransfer {
+                            id: 247,
+                            object: Box::new(Xpc::Dict(vec![("s".into(), Xpc::UInt64(1 << 30))])),
+                        },
+                    ),
                 ]),
-            );
-        });
-        let body = xkit::plistx::encode_xml(&reply).unwrap();
-        let stream = [&(body.len() as u32).to_be_bytes()[..], body.as_slice()].concat();
+            ),
+        ]);
         assert_eq!(
-            symbol_file_list(&mut &stream[..]).unwrap(),
-            ["dyld", "dyld_shared_cache_arm64e.01"]
+            symbol_file(&entry).unwrap(),
+            (
+                "/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01".to_owned(),
+                1 << 30
+            )
         );
     }
 }

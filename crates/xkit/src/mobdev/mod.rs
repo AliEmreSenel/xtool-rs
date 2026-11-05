@@ -242,7 +242,7 @@ fn write_all(stream: &mut Stream, buf: &[u8]) -> Result<()> {
 /// The framing the plist services use: a big-endian u32 length, then the
 /// plist bytes. Lockdownd's [`Stream`] and the tunnel's `Conn` both carry
 /// it, so the services speak through one pair of helpers.
-pub fn send_frame<S: Write>(stream: &mut S, body: &[u8]) -> Result<()> {
+pub(crate) fn send_frame<S: Write>(stream: &mut S, body: &[u8]) -> Result<()> {
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
     frame.extend_from_slice(body);
@@ -252,7 +252,7 @@ pub fn send_frame<S: Write>(stream: &mut S, body: &[u8]) -> Result<()> {
 }
 
 /// One length-prefixed plist (binary and XML answers both decode).
-pub fn recv_plist<S: Read>(stream: &mut S) -> Result<plist::Value> {
+pub(crate) fn recv_plist<S: Read>(stream: &mut S) -> Result<plist::Value> {
     let mut len = [0u8; 4];
     stream.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;

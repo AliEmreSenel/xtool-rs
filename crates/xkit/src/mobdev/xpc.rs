@@ -27,6 +27,9 @@ pub const FLAG_ALWAYS_SET: u32 = 0x1;
 pub const FLAG_DATA_PRESENT: u32 = 0x100;
 /// The sender expects an answer on the reply channel.
 pub const FLAG_WANTING_REPLY: u32 = 0x10000;
+/// Opens a file's transfer stream on the receiving side: the file's bytes
+/// follow on that stream as plain DATA frames.
+pub const FLAG_FILE_TX_STREAM_RESPONSE: u32 = 0x200_0000;
 
 /// One XPC value. Only the types RemoteXPC puts on the wire appear here.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +44,13 @@ pub enum Xpc {
     String(String),
     Uuid([u8; 16]),
     Fd(u32),
+    /// The daemon's file-transfer announcement: a transfer id and the
+    /// dictionary describing the transfer — its size is the `s` key. The
+    /// bytes themselves travel on a stream of their own.
+    FileTransfer {
+        id: u64,
+        object: Box<Xpc>,
+    },
     Array(Vec<Xpc>),
     /// Ordered: the wire keeps the device's key order.
     Dict(Vec<(String, Xpc)>),
@@ -56,6 +66,7 @@ const T_DATA: u32 = 0x8000;
 const T_STRING: u32 = 0x9000;
 const T_UUID: u32 = 0xa000;
 const T_FD: u32 = 0xb000;
+const T_FILE_TRANSFER: u32 = 0x1a000;
 const T_ARRAY: u32 = 0xe000;
 const T_DICT: u32 = 0xf000;
 
@@ -72,6 +83,14 @@ impl Xpc {
         let end = bytes.len();
         let (value, at) = Self::read(bytes, 0, end)?;
         Ok((value, bytes[at..].to_vec()))
+    }
+
+    /// The text of a string value.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Xpc::String(text) => Some(text),
+            _ => None,
+        }
     }
 
     fn write(&self, out: &mut Vec<u8>) {
@@ -114,6 +133,13 @@ impl Xpc {
             Xpc::Fd(fd) => {
                 out.extend_from_slice(&T_FD.to_le_bytes());
                 out.extend_from_slice(&fd.to_le_bytes());
+            }
+            Xpc::FileTransfer { id, object } => {
+                // A fixed layout, not a size-prefixed one: the id, then the
+                // object (`xpc_message.py:153-157`).
+                out.extend_from_slice(&T_FILE_TRANSFER.to_le_bytes());
+                out.extend_from_slice(&id.to_le_bytes());
+                object.write(out);
             }
             Xpc::Array(items) => {
                 out.extend_from_slice(&T_ARRAY.to_le_bytes());
@@ -173,6 +199,17 @@ impl Xpc {
                 Ok((Xpc::Uuid(uuid), at + 16))
             }
             T_FD => Ok((Xpc::Fd(take_u32(bytes, at, end)?), at + 4)),
+            T_FILE_TRANSFER => {
+                let id = take_u64(bytes, at, end)?;
+                let (object, next) = Self::read(bytes, at + 8, end)?;
+                Ok((
+                    Xpc::FileTransfer {
+                        id,
+                        object: Box::new(object),
+                    },
+                    next,
+                ))
+            }
             T_ARRAY => {
                 let (body_end, next) = take_span(bytes, at, end, "array")?;
                 let count = take_u32(bytes, at + 4, body_end)? as usize;
@@ -412,6 +449,16 @@ mod tests {
             Xpc::Array(vec![Xpc::Bool(true)]).encode(),
             [0, 0xe0, 0, 0, 0x0c, 0, 0, 0, 1, 0, 0, 0, 0, 0x20, 0, 0, 1, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn a_file_transfer_carries_its_id_and_size_dict() {
+        // Measured on iPhone 13 / iOS 27.0: the symbols service announces
+        // every file this way, the size under `s`.
+        round_trip(Xpc::FileTransfer {
+            id: 7,
+            object: Box::new(Xpc::Dict(vec![("s".into(), Xpc::UInt64(4096))])),
+        });
     }
 
     #[test]
