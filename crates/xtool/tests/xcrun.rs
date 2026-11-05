@@ -121,6 +121,24 @@ fn xcrun_gives_clang_the_apple_defaults() {
         b"\xcf\xfa\xed\xfe",
         "not a Mach-O simulator dylib"
     );
+    // macOS is a platform clang builds too: a script stamping an
+    // xcframework's stub binary compiles it with `--sdk macosx`.
+    let mac = dir.join("Mock-mac");
+    let mac_arg = mac.to_str().unwrap().to_owned();
+    stdout(
+        env!("CARGO_BIN_EXE_xcrun"),
+        &[
+            "--sdk",
+            "macosx",
+            "clang",
+            "-dynamiclib",
+            source.to_str().unwrap(),
+            "-o",
+            &mac_arg,
+        ],
+    );
+    let head = std::fs::read(&mac).unwrap();
+    assert_eq!(&head[0..4], b"\xcf\xfa\xed\xfe", "not a Mach-O macOS dylib");
     // -sdk names the platform the SDK answers for.
     let path = stdout(
         env!("CARGO_BIN_EXE_xcrun"),
