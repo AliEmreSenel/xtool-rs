@@ -17,8 +17,8 @@
 //! an `xcrun` that answers for it — which is what lets a project's own scripts
 //! run unmodified.
 //!
-//! The build's tools are the frontends xtool answers at each tool's own
-//! name: an asset catalog is compiled by spawning `actool`, a Metal source
+//! The build's tools are the names xtool answers for itself: an asset
+//! catalog is compiled by spawning `actool`, a Metal source
 //! by spawning `metal`, the modules `metallib` links into the bundle's
 //! `.metallib`, an interface file by spawning `ibtool`, which compiles a
 //! storyboard to a `.storyboardc` and a xib to a `.nib` ([`crate::ibtool`]).
@@ -472,7 +472,7 @@ pub struct Request<'a> {
     pub sdk: &'a SdkPaths,
     pub out_dir: &'a Path,
     pub tools: &'a Tools,
-    /// The program the build's tool frontends spawn as: `xtool actool`,
+    /// The program the build's tools spawn as: `xtool actool`,
     /// `xtool metal`, `xtool metallib`, `xtool ibtool`. Absent runs the
     /// same tool code in process, which is what a library user does.
     pub tool_program: Option<PathBuf>,
@@ -1099,7 +1099,7 @@ struct Context<'a> {
     /// tool's partial Info.plist. An iOS interface adds none; a tool that
     /// names bundle keys has them merged before the plist is completed.
     interface_keys: Dictionary,
-    /// The program the build spawns its tool frontends as - the xtool
+    /// The program the build spawns its tools as - the xtool
     /// binary. A library user with no program runs the same tool code in
     /// process.
     tool_program: Option<PathBuf>,
@@ -3346,7 +3346,7 @@ impl<'a> Context<'a> {
         let dir = work.join("Scripts");
         std::fs::create_dir_all(&dir)?;
         let file = dir.join(format!("{}-{}.sh", self.scripts, module_name(name)));
-        std::fs::write(&file, script)
+        std::fs::write(&file, host_tool_paths(script, &self.bin))
             .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
         // The script runs in the project's own source root, so its file
         // is named by an absolute path: the shell resolves it from that
@@ -3550,16 +3550,23 @@ impl<'a> Context<'a> {
             write_script(&self.bin.join("mig"), &script)?;
             // The build's own tools stand on a script phase's PATH as
             // well: a script that runs actool, metal, metallib,
-            // xcstringstool or xcodebuild by name runs this build's
-            // frontends.
+            // xcstringstool or xcodebuild by name runs this build's tools.
             for tool in resourcetools::TOOLS
                 .iter()
                 .chain(std::iter::once(&"xcodebuild"))
-                .chain(["xcode-select", "sw_vers"].iter())
+                .chain(["xcode-select", "sw_vers", "plistbuddy"].iter())
             {
                 let script = format!("#!/bin/sh\nexec {exe} {tool} \"$@\"\n", exe = exe);
                 write_script(&self.bin.join(tool), &script)?;
             }
+            // The tool's own name is the spelling a script carries: the
+            // build-number phase writes `/usr/libexec/PlistBuddy`, and the
+            // rewrite of that path below finds this name in the shim
+            // directory.
+            write_script(
+                &self.bin.join("PlistBuddy"),
+                &format!("#!/bin/sh\nexec {exe} plistbuddy \"$@\"\n", exe = exe),
+            )?;
         }
         // CocoaPods' script phases copy a pod's generated compatibility
         // header, its module map and its umbrella header with `ditto`, and the
@@ -4014,10 +4021,9 @@ impl Job<'_> {
         for dir in &self.pkgs.framework_dirs {
             cmd.arg("-F").arg(dir);
         }
-        // A framework this build produced answers `#include <Name/Name.h>`
-        // from the products directory, the same path its `-framework` link
-        // reads.
-        cmd.arg("-F").arg(self.products);
+        for dir in self.framework_paths() {
+            cmd.arg("-F").arg(dir);
+        }
         for map in &self.pkgs.module_maps {
             // clang's driver takes the path joined to the flag: passed as a
             // separate argument, `-fmodule-map-file` is an unknown argument,
@@ -4296,31 +4302,10 @@ impl Job<'_> {
             cmd.arg("-Xcc")
                 .arg(format!("-fmodule-map-file={}", map.display()));
         }
-        for path in self.search(self.settings.framework_search_paths()) {
-            cmd.arg("-F").arg(&path);
-            clang_flag(&mut cmd, "-F", &path);
+        for dir in self.framework_paths() {
+            cmd.arg("-F").arg(&dir);
+            clang_flag(&mut cmd, "-F", &dir);
         }
-        // The frameworks this target links are read with the search paths
-        // their own producers name: an extension's `import ServiceKit`
-        // reads the modules ServiceKit imports itself, and the
-        // extension's settings inherit no directory holding their bundles.
-        for dir in &self.dep_framework_paths {
-            cmd.arg("-F").arg(dir);
-            clang_flag(&mut cmd, "-F", dir);
-        }
-        // Xcode hands the compiler the target's own build directory: a
-        // CocoaPods framework's sources read the clang submodules of their
-        // own module - MediaRTC's RTCCore, declared by the map its
-        // Headers phase wrote - from the bundle that directory carries.
-        if let Some(dir) = self.settings.built_products() {
-            cmd.arg("-F").arg(dir);
-            clang_flag(&mut cmd, "-F", dir);
-        }
-        // A framework this build produced answers `import Name`,
-        // `-framework Name` and `#include <Name/Name.h>` from the products
-        // directory, where its build wrote the bundle.
-        cmd.arg("-F").arg(self.products);
-        clang_flag(&mut cmd, "-F", self.products);
         for path in self.search(self.settings.library_search_paths()) {
             cmd.arg("-L").arg(path);
         }
@@ -4736,9 +4721,13 @@ impl Job<'_> {
         cmd.arg("-target").arg(&self.triple);
         cmd.arg("-isysroot").arg(&self.sdk.sdk);
         // A framework's binary is a dynamic library, named by the install
-        // name the programs that link it carry.
+        // name the programs that link it carry. `-dynamic` is the driver's
+        // word for a dynamic *executable*, which the linker enters at `_main`
+        // and so refuses for a framework whose objects name no main at all;
+        // `-dynamiclib` is the dylib the product type asks for, the way
+        // swiftc's link of the same product passes `-emit-library`.
         if let Some(name) = install_name {
-            cmd.arg("-dynamic");
+            cmd.arg("-dynamiclib");
             cmd.arg("-Xlinker")
                 .arg("-install_name")
                 .arg("-Xlinker")
@@ -4758,17 +4747,8 @@ impl Job<'_> {
         if compat.is_dir() {
             cmd.arg("-L").arg(compat);
         }
-        // A framework this build produced answers `-framework Name` from the
-        // products directory, the way swiftc's link reads it: one app's
-        // extension imports UIUtilities, a framework target of its app.
-        cmd.arg("-F").arg(self.products);
-        // The target's own framework search paths answer its `-framework`
-        // flags, the way Xcode hands FRAMEWORK_SEARCH_PATHS to the linker:
-        // CocoaPods names the directory of a built pod framework and the
-        // directory an xcframework's slice was copied to, and neither is
-        // the products directory.
-        for path in self.search(self.settings.framework_search_paths()) {
-            cmd.arg("-F").arg(path);
+        for dir in self.framework_paths() {
+            cmd.arg("-F").arg(dir);
         }
         cmd.args(objects);
         // The package's objects come after the target's own: they carry the
@@ -4927,6 +4907,21 @@ impl Job<'_> {
             .collect()
     }
 
+    /// The framework directories a compile or link searches, in the order it
+    /// searches them: the target's `FRAMEWORK_SEARCH_PATHS`, the directories
+    /// the frameworks it links name through their own producers, the target's
+    /// own build directory - where the bundle its Headers phase wrote answers
+    /// `#include <Name/Header.h>`, the layout CocoaPods gives each pod, whose
+    /// sources read their own module that way - and the build's products
+    /// directory, where every framework this build produced rests.
+    fn framework_paths(&self) -> Vec<PathBuf> {
+        let mut out = self.search(self.settings.framework_search_paths());
+        out.extend(self.dep_framework_paths.iter().cloned());
+        out.extend(self.settings.built_products().map(PathBuf::from));
+        out.push(self.products.to_path_buf());
+        out
+    }
+
     /// A search-path setting made absolute: Xcode reads a relative entry
     /// against `SRCROOT`.
     fn search(&self, words: Vec<String>) -> Vec<PathBuf> {
@@ -5053,6 +5048,33 @@ exec "$tool" "$@"
         bin = quote(toolchain),
         shims = quote(shims)
     )
+}
+
+/// A script's absolute macOS tool paths rewritten for this host: Xcode
+/// carries its tools under `/usr/bin` and `/usr/libexec`, and a project's
+/// script phase names them there — the build-number phase reads and writes
+/// its Info.plist through `/usr/libexec/PlistBuddy`. Linux has no file at
+/// those paths; the build's shim directory carries its own of each name, and
+/// answers the script's.
+fn host_tool_paths(script: &str, bin: &Path) -> String {
+    let mut text = script.to_owned();
+    let mut names: Vec<String> = std::fs::read_dir(bin)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The longest name first: `/usr/bin/clang++` before `/usr/bin/clang`.
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    for name in names {
+        let quoted = format!("'{}'", bin.join(&name).display());
+        for dir in ["/usr/bin/", "/usr/libexec/"] {
+            text = text.replace(&format!("{dir}{name}"), &quoted);
+        }
+    }
+    text
 }
 
 /// The host linker cannot link Mach-O, so name the SDK linker on link jobs.
@@ -5799,6 +5821,36 @@ mod tests {
         assert!(a.ends_with(".o"));
         assert_ne!(a, b);
         assert_eq!(a, object_name(Path::new("/app/a/util.c")));
+    }
+
+    /// The build-number phase: it runs `/usr/libexec/PlistBuddy`, a file no
+    /// Linux carries, and the build's shim directory answers the name.
+    #[test]
+    fn a_scripts_macos_tool_paths_answer_this_builds() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["clang", "clang++", "PlistBuddy"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        }
+        let text = host_tool_paths(
+            "v=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Info.plist)\n\
+             /usr/bin/clang++ -v\n\
+             /usr/bin/clang -v\n\
+             /usr/bin/python3 -c 'pass'\n",
+            &bin,
+        );
+        let shim = |name: &str| format!("'{}'", bin.join(name).display());
+        assert!(
+            text.contains(&format!("$({} -c", shim("PlistBuddy"))),
+            "{text}"
+        );
+        // The longer name is replaced first, so `clang++` keeps its `++`.
+        assert!(text.contains(&shim("clang++")), "{text}");
+        assert!(text.contains(&(shim("clang") + " -v")), "{text}");
+        // A tool the build does not carry keeps its path: the script runs the
+        // host's, and its absence is the script's own failure.
+        assert!(text.contains("/usr/bin/python3"), "{text}");
     }
 
     #[test]

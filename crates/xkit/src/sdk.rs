@@ -4,8 +4,9 @@
 //! `swift-sdk.json` maps target triples to SDK roots inside a copy of Xcode's
 //! `Contents/Developer`, and `toolset.json` names the LLVM linker and librarian
 //! that stand in for Apple's. [`Builder`] assembles one from an `Xcode.app`
-//! (plus the published toolset and macro server), and [`DarwinSDK`] locates and
-//! installs the bundle in the directory SwiftPM scans.
+//! and the machine's own tools - the Swift toolchain's binaries, a Mach-O
+//! linker found by probe - and [`DarwinSDK`] locates and installs the bundle
+//! in the directory SwiftPM scans. The builder downloads nothing.
 //!
 //! The installer can be an `Xcode.app` or a `.xip`, which [`crate::xip`]
 //! unpacks as it streams.
@@ -24,43 +25,12 @@ use crate::{Error, Result};
 
 /// Bumped whenever the builder's layout changes, so an installed SDK knows it
 /// has to be rebuilt.
-pub const SDK_EPOCH: u32 = 18;
-/// Tag of <https://github.com/xtool-org/darwin-tools-linux-llvm>.
-pub const DARWIN_TOOLS_VERSION: &str = "1.1.0";
-/// Tag of <https://github.com/xtool-org/OpenAppleMacros>.
-pub const OAM_VERSION: &str = "1.4.1";
+pub const SDK_EPOCH: u32 = 20;
 
 /// The version string written to `darwin-sdk-version.txt`, and the version an
 /// installed SDK is compared against.
 pub fn current_sdk_version() -> String {
-    format!("epoch={SDK_EPOCH},darwinTools={DARWIN_TOOLS_VERSION},oam={OAM_VERSION}")
-}
-
-/// The Linux host architecture the toolset is downloaded for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arch {
-    X86_64,
-    Aarch64,
-}
-
-impl Arch {
-    /// The architecture name used in the download URLs.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::X86_64 => "x86_64",
-            Self::Aarch64 => "aarch64",
-        }
-    }
-
-    pub fn from_host() -> Result<Arch> {
-        match std::env::consts::ARCH {
-            "x86_64" => Ok(Self::X86_64),
-            "aarch64" => Ok(Self::Aarch64),
-            _ => Err(Error::msg(
-                "Could not auto-detect target architecture. Please specify one with '--arch'.",
-            )),
-        }
-    }
+    format!("epoch={SDK_EPOCH}")
 }
 
 /// What the SDK is built from.
@@ -1303,19 +1273,22 @@ fi
 exec "$bin_dir/orig/ld64.lld" "$@"
 "#;
 
-/// `bin/llvm-lib`.
+/// `bin/llvm-lib`, the librarian.
 ///
-/// Xcode's Libtool job names a target's objects with `-filelist`, and a target
-/// that compiles no sources - the wrapper product of a binary target - names
-/// none. Real libtool answers an empty list with an empty archive: the product
-/// has no objects of its own, and the code it stands for reaches the link that
-/// imports it from the archives its own flags name. This librarian writes the
-/// same empty archive, and merges nothing: a member borrowed from a library
-/// the job did not name would put code into a product its build never
-/// compiled.
-const LIBTOOL_TRAMPOLINE: &str = r#"#!/bin/sh
+/// Xcode's Libtool job names a target's objects with `-filelist`, xtool's own
+/// archive step names them on the command line, and SwiftPM's driver names
+/// them with `-out:` and its own list: the file accepts all of them and
+/// writes the archive with the toolchain's `llvm-ar`. A target that compiles
+/// no sources - the wrapper product of a binary target - names none. Real
+/// libtool answers an empty list with an empty archive: the product has no
+/// objects of its own, and the code it stands for reaches the link that
+/// imports it from the archives its own flags name. This file writes the same
+/// empty archive, and merges nothing: a member borrowed from a library the
+/// job did not name would put code into a product its build never compiled.
+const LLVM_LIB_SHIM: &str = r#"#!/bin/sh
+# llvm-lib: the librarian.
 
-set -eu
+set -uef
 
 case "$0" in
     */*) script_path="$0" ;;
@@ -1328,28 +1301,59 @@ case "$script_path" in
 esac
 bin_dir="$(CDPATH= cd -P "$script_dir" && pwd -P)"
 
-filelist=
 output=
+filelist=
 dependency_info=
+inputs=
 expecting=
+skip=0
+add_input() {
+    inputs="$inputs$1
+"
+}
 for argument do
     if [ -n "$expecting" ]; then
         case "$expecting" in
-            filelist) filelist="$argument" ;;
-            output) output="$argument" ;;
-            dependency_info) dependency_info="$argument" ;;
+            output) output=$argument ;;
+            filelist) filelist=$argument ;;
+            dependency_info) dependency_info=$argument ;;
         esac
         expecting=
         continue
     fi
+    if [ "$skip" -gt 0 ]; then
+        skip=$((skip - 1))
+        continue
+    fi
     case "$argument" in
-        -filelist) expecting=filelist ;;
         -o) expecting=output ;;
+        -filelist) expecting=filelist ;;
         -dependency_info) expecting=dependency_info ;;
+        -out:?*|/OUT:?*|/out:?*) output=${argument#*:} ;;
+        -platform_version) skip=3 ;;
+        -arch|-arch_only|-syslibroot|-isysroot|-L|-l|-F|-framework|-iframework|-rpath)
+            skip=1 ;;
+        -install_name|-object_path_lto|-e|-m|-Xlinker|-compatibility_version)
+            skip=1 ;;
+        -current_version|-sdk_version|-machine|-def|-subsystem|-ignore) skip=1 ;;
+        -*) ;;
+        *) add_input "$argument" ;;
     esac
 done
 
-if [ -n "$filelist" ] && [ ! -s "$filelist" ] && [ -n "$output" ]; then
+if [ -z "$output" ]; then
+    echo "llvm-lib: no output archive named." >&2
+    exit 2
+fi
+
+# The objects the job names: the file list first, then the command line.
+if [ -n "$filelist" ] && [ -s "$filelist" ]; then
+    while IFS= read -r line; do
+        [ -n "$line" ] && add_input "$line"
+    done < "$filelist"
+fi
+
+if [ -z "$inputs" ]; then
     # The job names no objects, and real libtool answers with an empty
     # archive. Nothing is merged in from a library the job did not name.
     printf '!<arch>\n' > "$output"
@@ -1357,11 +1361,31 @@ if [ -n "$filelist" ] && [ ! -s "$filelist" ] && [ -n "$output" ]; then
     # opens each, a NUL ends its name. The file opens with a version
     # record, opcode 0x00, and this archive carries no input to name. A
     # file that opens any other way the driver calls corrupt.
-    [ -n "$dependency_info" ] && printf '\000libtool\000' > "$dependency_info"
+    if [ -n "$dependency_info" ]; then
+        printf '\000libtool\000' > "$dependency_info"
+    fi
     exit 0
 fi
 
-exec "$bin_dir/orig/llvm-lib" "$@"
+# The archive: the objects, in the order named, with the symbol table.
+set --
+old_ifs=$IFS
+IFS='
+'
+for input in $inputs; do
+    set -- "$@" "$input"
+done
+IFS=$old_ifs
+"$bin_dir/llvm-ar" crs "$output" "$@"
+
+# The dependency file, for a job that asks: the version record, then one
+# input record per object - opcode, flags, name, NUL.
+if [ -n "$dependency_info" ]; then
+    printf '\000libtool\000' > "$dependency_info"
+    for input in "$@"; do
+        printf '\001\001%s\000' "$input" >> "$dependency_info"
+    done
+fi
 "#;
 
 /// `bin/swift-autolink-extract`.
@@ -1787,34 +1811,33 @@ fn rename_sdk_platform_plist(dict: &mut plist::Dictionary, triple: &str) {
     dict.insert("DefaultTargetName".into(), plist::Value::from(triple));
 }
 
-/// Local stand-ins for the two downloads, so a build can run offline or be
-/// served from a mirror. A directory is copied, a file is unpacked with `tar`.
+/// What the builder is fed from, so it can be aimed at chosen tools and needs
+/// nothing from the network.
 #[derive(Debug, Default, Clone)]
 pub struct Overrides {
-    pub toolset: Option<PathBuf>,
-    pub macros: Option<PathBuf>,
+    /// The Mach-O linker, in place of the one the machine's tools offer.
+    pub lld: Option<PathBuf>,
     /// The toolchain's clang builtin headers. A test injects a stand-in, so a
     /// build needs no Swift toolchain.
     pub clang_headers: Option<PathBuf>,
 }
 
 impl Overrides {
-    /// `XTL_TOOLSET_TARBALL`, `XTL_OAM_TARBALL` and `XTL_CLANG_HEADERS_DIR`.
+    /// `XTOOL_LLD_MACHO` and `XTL_CLANG_HEADERS_DIR`.
     pub fn from_env() -> Overrides {
         Overrides {
-            toolset: std::env::var_os("XTL_TOOLSET_TARBALL").map(PathBuf::from),
-            macros: std::env::var_os("XTL_OAM_TARBALL").map(PathBuf::from),
+            lld: std::env::var_os("XTOOL_LLD_MACHO").map(PathBuf::from),
             clang_headers: std::env::var_os("XTL_CLANG_HEADERS_DIR").map(PathBuf::from),
         }
     }
 }
 
-/// Assembles a Darwin SDK bundle: the macro server, the LLVM toolset, a filtered
-/// copy of Xcode's developer directory, and the metadata that ties them together.
+/// Assembles a Darwin SDK bundle: the LLVM toolset, assembled from the
+/// machine's own tools, a filtered copy of Xcode's developer directory, and
+/// the metadata that ties them together.
 pub struct Builder {
     pub input: Input,
     pub output: PathBuf,
-    pub arch: Arch,
     pub mode: Mode,
     /// Injected, not read from the environment inside the builder: a build is
     /// then reproducible, and tests do not share one process environment.
@@ -1828,7 +1851,6 @@ impl Builder {
         let _ = std::fs::remove_dir_all(&self.output);
         std::fs::create_dir_all(&self.output)?;
 
-        self.install_macros(&self.output).await?;
         self.install_toolset(&self.output).await?;
         let dev = self.install_developer(&self.output)?;
         // The installer dropped the toolchain's clang builtin headers; the
@@ -1900,80 +1922,48 @@ impl Builder {
         Ok(())
     }
 
-    /// Unpack a `.tar.gz` into `dir`, which must not exist yet.
+    /// The toolset: the machine's own tools, arranged the way Swift's build
+    /// systems expect them. Nothing is downloaded.
     ///
-    /// `source` is a local stand-in for `url`, from [`Overrides`]: a directory
-    /// is copied, a file is unpacked.
-    async fn fetch_tarball(
-        &self,
-        url: &str,
-        dir: &Path,
-        display: &str,
-        source: Option<&Path>,
-    ) -> Result<()> {
-        std::fs::create_dir(dir)?;
-
-        if let Some(source) = source {
-            if source.is_dir() {
-                println!("[Copying {display}] {}", source.display());
-                copy_item(source, dir)?;
-                // Later steps write into the copy, and a mirror may be read-only.
-                make_writable(dir)?;
-                return Ok(());
-            }
-
-            println!("[Extracting {display}] {}", source.display());
-            spawn_tar(source, dir)?;
-            return Ok(());
-        }
-
-        println!("[Downloading {display}] {url}");
-        let response = reqwest::get(url).await?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(Error::msg(format!("Could not fetch tarball at {url}")));
-        }
-        let bytes = response.bytes().await?;
-        let archive = dir.join("download.tar.gz");
-        std::fs::write(&archive, &bytes)?;
-        let result = spawn_tar(&archive, dir);
-        let _ = std::fs::remove_file(&archive);
-        result
-    }
-
+    /// A compiler driver runs the tools beside itself, so the toolset's `bin`
+    /// carries the Swift toolchain's binaries as links: a driver run as this
+    /// `swiftc` finds its `swift-frontend`. Three files of xtool's own stand
+    /// in that bin - the linker trampoline, the librarian, and the Mach-O
+    /// reader `swift-autolink-extract` - and the link loop keeps out of their
+    /// names.
     async fn install_toolset(&self, output: &Path) -> Result<()> {
         let toolset = output.join("toolset");
-        let url = format!(
-            "https://github.com/xtool-org/darwin-tools-linux-llvm/releases/download/v{DARWIN_TOOLS_VERSION}/toolset-{}.tar.gz",
-            self.arch.as_str()
-        );
-        self.fetch_tarball(&url, &toolset, "toolset", self.overrides.toolset.as_deref())
-            .await?;
-
-        let orig = toolset.join("bin/orig");
-        std::fs::create_dir(&orig)?;
+        let bin = toolset.join("bin");
+        std::fs::create_dir_all(bin.join("orig"))?;
 
         // Swift's swift-build backend expects an Apple-flavoured librarian for
         // Apple platforms; it accepts `llvm-lib` when it is named explicitly.
-        // Xcode's Libtool job of a target that compiles no sources names an
-        // empty file list, and real libtool answers it with an empty archive,
-        // so the file is wrapped to write what the empty list names.
-        let llvm_lib = toolset.join("bin/llvm-lib");
-        std::fs::rename(toolset.join("bin/libtool"), &llvm_lib)?;
-        std::fs::rename(&llvm_lib, orig.join("llvm-lib"))?;
-        std::fs::write(&llvm_lib, LIBTOOL_TRAMPOLINE)?;
+        // The toolchain ships neither librarian, so the bin carries one that
+        // writes the archive with the toolchain's `llvm-ar`. `libtool` names
+        // the same file, for a job that runs that one.
+        let llvm_lib = bin.join("llvm-lib");
+        std::fs::write(&llvm_lib, LLVM_LIB_SHIM)?;
         set_mode(&llvm_lib, 0o755)?;
+        std::os::unix::fs::symlink("llvm-lib", bin.join("libtool"))?;
 
-        let ld64 = toolset.join("bin/ld64.lld");
-        std::fs::rename(&ld64, orig.join("ld64.lld"))?;
+        // `lld` has no `-r`, which SwiftBuild uses to merge a module's
+        // per-file objects, and clang's driver passes ld64 flags lld does not
+        // know: the trampoline answers both. It execs the linker behind it
+        // from `bin/orig`, which is the machine's Mach-O-capable `lld` - the
+        // one beside a Swift toolchain is built for ELF and refuses an Apple
+        // link.
+        let ld64 = bin.join("ld64.lld");
         std::fs::write(&ld64, LD64_TRAMPOLINE)?;
         set_mode(&ld64, 0o755)?;
+        let linker = macho_linker(&self.overrides, &toolset.join("probe"))?;
+        std::os::unix::fs::symlink(&linker, bin.join("orig/ld64.lld"))?;
 
         // SwiftBuild plans a swift-autolink-extract task for the SDK it
         // synthesises for a `--swift-sdk` build, and the host's tool reads
         // ELF objects only: it stops on a Mach-O one. This file reads the
         // Mach-O autolink section, and the toolset's bin is where the
         // driver looks for it.
-        let autolink = toolset.join("bin/swift-autolink-extract");
+        let autolink = bin.join("swift-autolink-extract");
         std::fs::write(&autolink, SWIFT_AUTOLINK_EXTRACT)?;
         set_mode(&autolink, 0o755)?;
 
@@ -1985,7 +1975,6 @@ impl Builder {
         // and the links keep out of their names.
         let swift = crate::toolchain::swift_binary()?;
         let swiftc = crate::toolchain::driver(&swift, "swiftc")?;
-        let bin = toolset.join("bin");
         for entry in std::fs::read_dir(swiftc.parent().unwrap_or(Path::new("")))?.flatten() {
             link_into(&entry.path(), &bin.join(entry.file_name()))?;
         }
@@ -2008,43 +1997,6 @@ impl Builder {
                 .to_str()
                 .ok_or_else(|| Error::msg("toolchain path is not UTF-8"))?,
         )?;
-        Ok(())
-    }
-
-    async fn install_macros(&self, output: &Path) -> Result<()> {
-        let url = format!(
-            "https://github.com/xtool-org/OpenAppleMacros/releases/download/v{OAM_VERSION}/OpenAppleMacrosServer-{}.tar.gz",
-            self.arch.as_str()
-        );
-        let macros = output.join("OpenAppleMacros");
-        self.fetch_tarball(
-            &url,
-            &macros,
-            "OpenAppleMacros",
-            self.overrides.macros.as_deref(),
-        )
-        .await?;
-
-        #[derive(Deserialize)]
-        struct MacrosInfo {
-            plugins: Vec<String>,
-        }
-        let info: MacrosInfo = serde_json::from_slice(&std::fs::read(macros.join("info.json"))?)?;
-
-        std::fs::rename(
-            macros.join("OpenAppleMacrosServer"),
-            output.join("OpenAppleMacrosServer"),
-        )?;
-        std::fs::remove_dir_all(&macros)?;
-
-        // One empty `lib<plugin>.so` per macro library: the files only have to
-        // exist so that swiftc believes it can load those plugins. The logic
-        // lives in the OpenAppleMacros server.
-        let plugins = output.join("OpenAppleMacrosPlugins");
-        std::fs::create_dir(&plugins)?;
-        for library in info.plugins {
-            std::fs::write(plugins.join(format!("lib{library}.so")), b"")?;
-        }
         Ok(())
     }
 
@@ -2225,19 +2177,24 @@ impl Builder {
                 symlink(&frameworks.join(name), &target)?;
             }
 
-            // Point swiftc's plugin server and plugin directory at OpenAppleMacros.
+            // swiftc's plugin server and its macro plugins: the toolset's,
+            // which is the user's Swift toolchain. Xcode's own copies are
+            // macOS binaries; the macros that load are the ones the user's
+            // compiler carries - Observation and friends. Apple's own plugins
+            // (#Preview and friends) ship with Xcode alone, and are not among
+            // them.
             let bin = platform_dir.join("Developer/usr/bin");
             std::fs::create_dir_all(&bin)?;
             symlink(
                 &bin.join("swift-plugin-server"),
-                "../../../../../../OpenAppleMacrosServer",
+                "../../../../../../toolset/bin/swift-plugin-server",
             )?;
 
             let host = platform_dir.join("Developer/usr/lib/swift/host");
             std::fs::create_dir_all(&host)?;
             symlink(
                 &host.join("plugins"),
-                "../../../../../../../../OpenAppleMacrosPlugins",
+                "../../../../../../../../toolset/lib/swift/host/plugins",
             )?;
         }
 
@@ -2295,32 +2252,74 @@ fn clean_up_xcode(app_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn spawn_tar(archive: &Path, dir: &Path) -> Result<()> {
-    let status = Command::new("tar")
-        .args(["xzf", &archive.to_string_lossy()])
-        .current_dir(dir)
-        .status()?;
-    if !status.success() {
-        return Err(Error::msg(format!(
-            "`tar xzf {}` failed",
-            archive.display()
-        )));
+/// The Mach-O linker the toolset's `ld64.lld` stands on: found on the
+/// machine, never downloaded.
+///
+/// The linker beside a Swift toolchain is not it: that `lld` is built for
+/// ELF, and refuses a Mach-O link with "does not support linking for
+/// platform". The builder probes what the machine offers and keeps the
+/// first that links - the one configured, the toolchain's, then `ld64.lld`
+/// on `PATH`, which a Linux distribution ships with Mach-O enabled.
+/// `probe_dir` is a scratch directory the caller owns.
+pub fn macho_linker(overrides: &Overrides, probe_dir: &Path) -> Result<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = &overrides.lld {
+        candidates.push(path.clone());
     }
-    Ok(())
+    if let Ok(swift) = crate::toolchain::swift_binary() {
+        if let Ok(path) = crate::toolchain::driver(&swift, "ld64.lld") {
+            candidates.push(path);
+        }
+    }
+    if let Some(path) = crate::toolchain::which("ld64.lld") {
+        candidates.push(path);
+    }
+
+    let found = candidates
+        .iter()
+        .find(|candidate| links_macho(candidate, probe_dir))
+        .cloned();
+    let _ = std::fs::remove_dir_all(probe_dir);
+    found.ok_or_else(|| {
+        Error::msg(
+            "No Mach-O linker found.\n  The `ld64.lld` beside a Swift toolchain links ELF \
+             only. Install your distribution's `lld` (Arch, Fedora: `lld`) - its `ld64.lld` \
+             links Mach-O - or point XTOOL_LLD_MACHO at a linker that does.",
+        )
+    })
 }
 
-fn make_writable(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            make_writable(&path)?;
-        }
-        let mode = std::fs::metadata(&path)?.permissions().mode() | 0o200;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+/// Ask a candidate to link a Mach-O object. A linker built for Apple's
+/// platforms answers 0; one built for ELF alone refuses the platform, as the
+/// toolchain's does.
+fn links_macho(linker: &Path, probe_dir: &Path) -> bool {
+    const PROBE_OBJECT: &[u8] = include_bytes!("../assets/ld64-probe-arm64-ios.o");
+
+    let _ = std::fs::create_dir_all(probe_dir);
+    let object = probe_dir.join("probe.o");
+    let image = probe_dir.join("probe.dylib");
+    if std::fs::write(&object, PROBE_OBJECT).is_err() {
+        return false;
     }
-    Ok(())
+    Command::new(linker)
+        .args([
+            "-arch",
+            "arm64",
+            "-dylib",
+            "-platform_version",
+            "ios",
+            "13.0",
+            "18.0",
+            "-o",
+            &image.to_string_lossy(),
+            &object.to_string_lossy(),
+        ])
+        // A candidate built for ELF prints its refusal; discovery, not the
+        // linker, is the thing to narrate.
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
@@ -2666,7 +2665,7 @@ mod path_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{LD64_TRAMPOLINE, LIBTOOL_TRAMPOLINE};
+    use super::{LD64_TRAMPOLINE, LLVM_LIB_SHIM};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -2802,13 +2801,13 @@ mod tests {
         assert_eq!(args, "-arch arm64 -o t.out t.o");
     }
 
-    /// The Libtool trampoline in a bin directory, with binutils' `ar`
-    /// standing in for the `llvm-ar` of the toolset's: it reads the archives
-    /// these tests write, and answers `x` and `rcs` the same way.
+    /// The librarian in a bin directory, with binutils' `ar` standing in for
+    /// the `llvm-ar` of the toolset's: it reads the archives these tests
+    /// write, and answers `crs` the same way.
     fn librarian(bin: &Path) -> PathBuf {
         std::fs::create_dir_all(bin).unwrap();
         let llvm_lib = bin.join("llvm-lib");
-        std::fs::write(&llvm_lib, LIBTOOL_TRAMPOLINE).unwrap();
+        std::fs::write(&llvm_lib, LLVM_LIB_SHIM).unwrap();
         std::fs::set_permissions(&llvm_lib, std::fs::Permissions::from_mode(0o755)).unwrap();
         let ar = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
             .map(|dir| dir.join("ar"))
@@ -2922,6 +2921,73 @@ mod tests {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(std::fs::read(&output).unwrap(), b"!<arch>\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_librarian_archives_the_objects_a_job_names() {
+        // The job of a target that compiles sources. xtool's archive step
+        // names its objects on the command line; they reach the archive, and
+        // the dependency file records each.
+        let dir = fixture_dir("librarian");
+        let llvm_lib = librarian(&dir.join("bin"));
+        let objects = dir.join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        let first = objects.join("first.o");
+        let second = objects.join("second.o");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let output = dir.join("out.a");
+        let dependency_info = dir.join("dep");
+        let run = spawn_fresh(
+            &llvm_lib,
+            &[
+                "-static",
+                "-o",
+                &output.to_string_lossy(),
+                &first.to_string_lossy(),
+                &second.to_string_lossy(),
+                "-dependency_info",
+                &dependency_info.to_string_lossy(),
+            ],
+        );
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        // binutils' `ar`, the fixture's stand-in for llvm-ar, lists them.
+        let listed = std::process::Command::new("ar")
+            .arg("t")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        let members = String::from_utf8_lossy(&listed.stdout);
+        let names: Vec<String> = members
+            .lines()
+            .map(|line| {
+                Path::new(line)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["first.o", "second.o"]);
+
+        // The dependency file: the version record, then one input record per
+        // object - opcode, flags, name, NUL.
+        let bytes = std::fs::read(&dependency_info).unwrap();
+        assert_eq!(bytes.first(), Some(&0), "{bytes:?}");
+        for object in [&first, &second] {
+            let record = format!("\u{1}\u{1}{}\0", object.display());
+            assert!(
+                bytes.windows(record.len()).any(|w| w == record.as_bytes()),
+                "{object:?} is not recorded in {bytes:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

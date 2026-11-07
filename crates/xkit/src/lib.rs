@@ -4,7 +4,7 @@
 //! - [`model`]: certificates, keypairs, provisioning profiles, entitlements
 //! - [`pack`]: `xtool.yml` schema, Info.plist generation, `.app` assembly, `.ipa` writing
 //! - [`toolchain`]: locating the Swift toolchain and driving cross-compiled builds
-//! - [`sdk`]: building the Darwin Swift SDK (toolset, macros, Xcode layout) from Xcode
+//! - [`sdk`]: building the Darwin Swift SDK (toolset, Xcode layout) from Xcode
 //! - [`xip`]: unpacking Apple's `.xip` installer archives
 //! - [`car`]: the asset catalog's BOM store, read and written as Apple's actool writes it
 //! - [`macho`]: Mach-O parsing and Apple code signatures
@@ -47,6 +47,7 @@ pub mod openstep;
 pub mod pack;
 pub mod paths;
 pub mod pbxproj;
+pub mod plistbuddy;
 pub mod plistx;
 pub mod provision;
 pub mod resourcetools;

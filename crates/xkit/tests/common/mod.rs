@@ -104,7 +104,7 @@ pub fn fake_xcode(root: &Path) -> PathBuf {
         );
         touch(&dir.join("Developer/usr/lib/libx.a"), "lib");
         // Xcode 27 ships a real plugin server binary and a real `plugins`
-        // directory; finalize replaces both with links to OpenAppleMacros.
+        // directory; finalize replaces both with links into the toolset.
         // The directory is the hard case: a directory refuses `unlink`.
         touch(&dir.join("Developer/usr/bin/swift-plugin-server"), "server");
         touch(
@@ -115,12 +115,29 @@ pub fn fake_xcode(root: &Path) -> PathBuf {
     app
 }
 
-/// The downloads and the clang builtin headers, served from local directories.
-pub fn overrides(toolset: &Path, macros: &Path, clang_headers: &Path) -> xkit::sdk::Overrides {
+/// The clang builtin headers, served from a local directory.
+pub fn overrides(clang_headers: &Path) -> xkit::sdk::Overrides {
     xkit::sdk::Overrides {
-        toolset: Some(toolset.to_path_buf()),
-        macros: Some(macros.to_path_buf()),
+        lld: None,
         clang_headers: Some(clang_headers.to_path_buf()),
+    }
+}
+
+/// The builder assembles its toolset from the machine's own tools, so a build
+/// needs the Swift toolchain and a Mach-O-capable `lld`. A machine without
+/// them skips the tests that build a whole SDK, and gets the linker one found
+/// so a build's link can be checked against it.
+pub fn machine_can_build(root: &Path) -> Option<PathBuf> {
+    if xkit::toolchain::swift_binary().is_err() {
+        eprintln!("skipping: no Swift toolchain on PATH");
+        return None;
+    }
+    match xkit::sdk::macho_linker(&xkit::sdk::Overrides::default(), &root.join("ld64-probe")) {
+        Ok(lld) => Some(lld),
+        Err(error) => {
+            eprintln!("skipping: {error}");
+            None
+        }
     }
 }
 
@@ -128,25 +145,6 @@ pub fn overrides(toolset: &Path, macros: &Path, clang_headers: &Path) -> xkit::s
 pub fn fake_clang_headers(root: &Path) -> PathBuf {
     let dir = root.join("clang-headers");
     touch(&dir.join("stdarg.h"), "builtin stdarg");
-    dir
-}
-
-/// A toolset directory as the release archive unpacks it.
-pub fn fake_toolset(root: &Path) -> PathBuf {
-    let dir = root.join("toolset");
-    touch(&dir.join("bin/libtool"), "llvm-lib\n");
-    touch(&dir.join("bin/ld64.lld"), "the real lld\n");
-    dir
-}
-
-/// A macro-server directory as the release archive unpacks it.
-pub fn fake_macros(root: &Path) -> PathBuf {
-    let dir = root.join("macros");
-    touch(
-        &dir.join("info.json"),
-        r#"{"plugins":["SwiftMacros","Observation"]}"#,
-    );
-    touch(&dir.join("OpenAppleMacrosServer"), "#!/bin/sh\n");
     dir
 }
 

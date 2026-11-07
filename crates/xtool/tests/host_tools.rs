@@ -35,22 +35,31 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
     let (app, sdk) = developer(temp.path(), "First Xcode.app", "18.0");
     let dev = app.join("Contents/Developer");
     let (other, other_sdk) = developer(temp.path(), "Other Xcode.app", "27.1");
-    let select = env!("CARGO_BIN_EXE_xcode-select");
-    let xcrun = env!("CARGO_BIN_EXE_xcrun");
+    let select = env!("CARGO_BIN_EXE_xtool");
+    let xcrun = select;
     success(
         command(select, &home)
+            .arg("xcode-select")
             .arg("--switch")
             .arg(&app)
             .output()
             .unwrap(),
     );
     assert_eq!(
-        success(command(select, &home).arg("-p").output().unwrap()).trim(),
+        success(
+            command(select, &home)
+                .arg("xcode-select")
+                .arg("-p")
+                .output()
+                .unwrap()
+        )
+        .trim(),
         dev.to_str().unwrap()
     );
     assert_eq!(
         success(
             command(xcrun, &home)
+                .arg("xcrun")
                 .args(["--sdk", "iphoneos", "--show-sdk-path"])
                 .output()
                 .unwrap()
@@ -61,6 +70,7 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
     assert_eq!(
         success(
             command(xcrun, &home)
+                .arg("xcrun")
                 .args(["--show-sdk-version"])
                 .output()
                 .unwrap()
@@ -70,6 +80,7 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
     assert_eq!(
         success(
             command(select, &home)
+                .arg("xcode-select")
                 .env("DEVELOPER_DIR", &other)
                 .arg("-p")
                 .output()
@@ -81,6 +92,7 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
     assert_eq!(
         success(
             command(xcrun, &home)
+                .arg("xcrun")
                 .env("DEVELOPER_DIR", &other)
                 .args(["--show-sdk-path"])
                 .output()
@@ -91,6 +103,7 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
     );
     // Failed changes leave the old selection standing.
     assert!(!command(select, &home)
+        .arg("xcode-select")
         .arg("--switch")
         .arg(temp.path().join("missing"))
         .output()
@@ -98,6 +111,7 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
         .status
         .success());
     assert!(!command(select, &home)
+        .arg("xcode-select")
         .args(["--reset", "--switch"])
         .arg(&other)
         .output()
@@ -107,6 +121,7 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
     assert_eq!(
         success(
             command(xcrun, &home)
+                .arg("xcrun")
                 .args(["xcode-select", "-p"])
                 .output()
                 .unwrap()
@@ -115,39 +130,59 @@ fn selection_persists_overrides_sdk_queries_and_resets_without_system_changes() 
         dev.to_str().unwrap()
     );
     assert!(!command(select, &home)
+        .arg("xcode-select")
         .env("DEVELOPER_DIR", temp.path().join("missing"))
         .arg("-p")
         .output()
         .unwrap()
         .status
         .success());
-    success(command(select, &home).arg("--reset").output().unwrap());
+    success(
+        command(select, &home)
+            .arg("xcode-select")
+            .arg("--reset")
+            .output()
+            .unwrap(),
+    );
     assert!(!home.join("developer-directory.json").exists());
-    success(command(select, &home).arg("-r").output().unwrap());
+    success(
+        command(select, &home)
+            .arg("xcode-select")
+            .arg("-r")
+            .output()
+            .unwrap(),
+    );
 }
 
 #[test]
 fn selection_help_and_install_guidance_need_no_sdk() {
     let temp = tempfile::tempdir().unwrap();
-    let select = env!("CARGO_BIN_EXE_xcode-select");
-    assert!(
-        success(command(select, temp.path()).arg("--help").output().unwrap())
-            .contains("DEVELOPER_DIR")
-    );
+    let select = env!("CARGO_BIN_EXE_xtool");
     assert!(success(
         command(select, temp.path())
+            .arg("xcode-select")
+            .arg("--help")
+            .output()
+            .unwrap()
+    )
+    .contains("DEVELOPER_DIR"));
+    assert!(success(
+        command(select, temp.path())
+            .arg("xcode-select")
             .arg("--version")
             .output()
             .unwrap()
     )
     .starts_with("xcode-select version xtool-"));
     let output = command(select, temp.path())
+        .arg("xcode-select")
         .arg("--install")
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("xtool sdk install"));
     assert!(!command(select, temp.path())
+        .arg("xcode-select")
         .arg("--switch")
         .output()
         .unwrap()
@@ -169,7 +204,7 @@ fn sw_vers_reports_explicit_metadata_and_rejects_bad_requests() {
     </dict></plist>"#,
     )
     .unwrap();
-    let sw = env!("CARGO_BIN_EXE_sw_vers");
+    let sw = env!("CARGO_BIN_EXE_xtool");
     for (args, expected) in [
         (
             vec![],
@@ -183,6 +218,7 @@ fn sw_vers_reports_explicit_metadata_and_rejects_bad_requests() {
         assert_eq!(
             success(
                 command(sw, temp.path())
+                    .arg("sw_vers")
                     .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
                     .args(args)
                     .output()
@@ -203,7 +239,8 @@ fn sw_vers_reports_explicit_metadata_and_rejects_bad_requests() {
     );
     assert_eq!(
         success(
-            command(env!("CARGO_BIN_EXE_xcrun"), temp.path())
+            command(env!("CARGO_BIN_EXE_xtool"), temp.path())
+                .arg("xcrun")
                 .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
                 .args(["sw_vers", "-buildVersion"])
                 .output()
@@ -212,12 +249,14 @@ fn sw_vers_reports_explicit_metadata_and_rejects_bad_requests() {
         "24E214\n"
     );
     assert!(!command(sw, temp.path())
+        .arg("sw_vers")
         .args(["-productVersion", "-buildVersion"])
         .output()
         .unwrap()
         .status
         .success());
     assert!(!command(sw, temp.path())
+        .arg("sw_vers")
         .arg("--unknown")
         .output()
         .unwrap()
@@ -229,6 +268,7 @@ fn sw_vers_reports_explicit_metadata_and_rejects_bad_requests() {
     )
     .unwrap();
     let output = command(sw, temp.path())
+        .arg("sw_vers")
         .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
         .output()
         .unwrap();
@@ -236,6 +276,7 @@ fn sw_vers_reports_explicit_metadata_and_rejects_bad_requests() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("ProductVersion"));
     assert!(success(
         command(sw, temp.path())
+            .arg("sw_vers")
             .env("XTOOL_SYSTEM_VERSION_PLIST", "missing")
             .arg("--help")
             .output()
@@ -276,7 +317,8 @@ fn standalone_xcodebuild_exposes_both_host_commands_to_build_scripts() {
     std::fs::remove_dir(&selected_sdk).unwrap();
     std::os::unix::fs::symlink(actual.sdk, &selected_sdk).unwrap();
     success(
-        command(env!("CARGO_BIN_EXE_xcodebuild"), &root.join("config"))
+        command(env!("CARGO_BIN_EXE_xtool"), &root.join("config"))
+            .arg("xcodebuild")
             .args(["-project"])
             .arg(&project)
             .args(["-configuration", "Debug", "-derivedDataPath"])

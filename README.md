@@ -27,7 +27,7 @@ which is written in Swift.
 | Mach-O code signing: SuperBlob, code directory, CMS, nested code | works |
 | Provisioning on sign: device, certificate, App ID, profile, `XTL-` ids | works |
 | App extensions: built, packed into `PlugIns/`, signed under their own ids | works |
-| Darwin SDK builder: toolset, macros, filtered Xcode tree, artifact bundle | works |
+| Darwin SDK builder: toolset from the machine's tools, filtered Xcode tree, artifact bundle | works |
 | Unpacking Apple's `.xip` installers (`xar` → `pbzx` → LZMA → cpio) | works |
 
 ## Requirements
@@ -37,9 +37,11 @@ which is written in Swift.
 - A Swift toolchain with Swift SDK support (`swift --version`, `swift sdk list`)
   to compile iOS binaries. `xkit` shells out to `swift`; it does not embed a
   compiler.
-- `tar`, used to unpack the toolset and macro-server archives that
-  `xtool sdk build` downloads (override the downloads with
-  `XTL_TOOLSET_TARBALL` / `XTL_OAM_TARBALL`).
+- `lld` that links Mach-O, found as `ld64.lld` on `PATH`, for the SDK's
+  links. The `ld64.lld` beside a Swift toolchain is built for ELF and refuses
+  an Apple link; your distribution's is not (Arch, Fedora: `lld`).
+  `XTOOL_LLD_MACHO` names a linker directly. `xtool sdk build` assembles its
+  toolset from these tools and downloads nothing.
 - `usbmuxd` running, listening on `/var/run/usbmuxd`, and your user in the
   group that may open the socket (usually `usbmux`).
 - Network access to `gsa.apple.com`, for sign-in and for the built-in anisette
@@ -97,6 +99,7 @@ target/release/xtool launch com.example.Hello
 
 ```
 xtool setup                       check toolchain, SDK, usbmuxd, credentials
+xtool install-links [--remove]    put the Xcode tool names on PATH beside xtool
 xtool auth login|logout|status    Apple ID, or an App Store Connect API key
 xtool sdk install|update|remove|build|status|list
                                   build and manage the Darwin Swift SDK
@@ -124,13 +127,16 @@ xtool unpair [--udid <udid>]      forget this computer's pairing record
 Like upstream, `xtool auth`, `xtool sdk` and `xtool dev` run `login`, `install`
 and `run` when the subcommand is left off.
 
-`cargo install` puts the Xcode tools xtool implements on `PATH` as binaries of
-their own — `xcodebuild`, `actool`, `metal`, `metallib`, `ibtool`, `mig`,
-`xcstringstool`, `xcrun`, `xcode-select`, `sw_vers` — each answering the way `xtool <tool>` does, so a
-build script that runs `xcodebuild -project App.xcodeproj` runs xtool's build.
+`cargo install` installs the single `xtool` binary, and `xtool install-links`
+puts the Xcode tools xtool implements on `PATH` as links beside it —
+`xcodebuild`, `actool`, `metal`, `metallib`, `ibtool`, `mig`, `xcstringstool`,
+`xcrun`, `xcode-select`, `sw_vers`, `plistbuddy` — each answering the way
+`xtool <tool>` does, so a build script that runs
+`xcodebuild -project App.xcodeproj` runs xtool's build.
 `xcrun` carries `-sdk`, `--find`, the SDK answers and the tool run: `xcrun
--sdk iphoneos actool …` compiles, `xcrun --find xcodebuild` answers the binary
-installed beside it, and a tool xtool does not implement — `clang`, `swiftc`,
+-sdk iphoneos actool …` compiles, `xcrun --find xcodebuild` answers the link
+beside it — a path a script can run — and a tool xtool does not implement —
+`clang`, `swiftc`,
 `libtool` — is resolved beside the Swift driver and run there, so a script that
 builds with `xcrun clang` and `$(xcrun --show-sdk-path --sdk iphoneos)` builds
 here too. clang runs carry the toolchain's defaults: the `-sdk` named becomes
@@ -243,8 +249,7 @@ touched, and `skipLSP: true` in `xtool.yml` turns this off.
 | `XTOOL_ANISETTE_LIBS` | cached from Apple | directory already holding both attestation natives |
 | `XTOOL_CLIENT_INFO` / `XTOOL_USER_AGENT` / `XTOOL_DEVICE_ID` | the built-in machine identity | `X-MMe-Client-Info` / `User-Agent` / `X-Mme-Device-Id` |
 | `XTOOL_SWIFT` | `swift` on `PATH` | the Swift driver to run |
-| `XTL_TOOLSET_TARBALL` | unset | local toolset archive or directory, used instead of the download |
-| `XTL_OAM_TARBALL` | unset | local OpenAppleMacros archive or directory, used instead of the download |
+| `XTOOL_LLD_MACHO` | `ld64.lld` on `PATH`, probed | the Mach-O linker the SDK's toolset links with |
 | `RUST_LOG` | `warn,xtool=info` | log filter |
 
 Pairing records are written in the format usbmuxd and libimobiledevice use, so
@@ -299,7 +304,7 @@ crates/xkit/   the library
   openstep.rs    the plain-text plist format pbxproj files are written in
   pbxproj.rs     reading a real .xcodeproj: targets, phases, files, settings
   toolchain.rs Swift toolchain discovery and cross-compilation
-  sdk.rs       the Darwin Swift SDK: toolset, macros, Xcode layout, artifact bundle
+  sdk.rs       the Darwin Swift SDK: toolset, Xcode layout, artifact bundle
   macho.rs     Mach-O images: load commands, code signatures
 
   lsp.rs       the build-server config editors read
@@ -327,8 +332,8 @@ signing and verification, the lockdownd plist framing, the pairing certificate
 chain, `.app`/`.ipa` assembly, Mach-O signature detection, provisioning
 serial-number matching, the project layout the build depends on — which
 product is the app, its deployment target, the generated builder package and the
-editor's build-server config — and a whole SDK build over a fake Xcode tree with
-the toolset and macro server served from local directories. The anisette
+editor's build-server config — and a whole SDK build over a fake Xcode tree,
+its toolset assembled from the machine's own tools. The anisette
 provider has `#[ignore]`d tests that go further: they load Apple's real
 attestation library, recognise a provisioning record the reference tool made,
 and — against Apple — provision a machine and mint rotating passwords.

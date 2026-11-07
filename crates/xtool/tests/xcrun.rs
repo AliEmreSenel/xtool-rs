@@ -1,26 +1,37 @@
-//! The tool binaries `cargo install` puts on `PATH`, and the `xcrun` that
-//! answers them: every Xcode tool xtool implements lives at its own name,
-//! and xcrun finds and runs the tool it names beside itself.
+//! The tool-name links `xtool install-links` puts on `PATH`, and the `xcrun`
+//! that answers them: one binary carries every Xcode tool xtool implements,
+//! a link answers under the name it was invoked as, and xcrun finds the link
+//! beside itself.
 
+use std::path::Path;
 use std::process::Command;
 
-fn stdout(program: &str, args: &[&str]) -> String {
-    let out = Command::new(program)
+const XTOOL: &str = env!("CARGO_BIN_EXE_xtool");
+
+fn stdout(args: &[&str]) -> String {
+    let out = Command::new(XTOOL)
         .args(args)
         .output()
         .expect("the binary runs");
     assert!(
         out.status.success(),
-        "{program} {args:?}: {}",
+        "xtool {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// The links `--find` answers stand beside this binary; `install-links`
+/// makes them, it is idempotent, and no test here removes them for good.
+fn tool_links() {
+    stdout(&["install-links"]);
+}
+
 #[test]
-fn xcrun_finds_every_tool_binary_beside_it() {
+fn xcrun_finds_every_tool_link_beside_it() {
+    tool_links();
     for tool in xtool::TOOLS {
-        let path = stdout(env!("CARGO_BIN_EXE_xcrun"), &["--find", tool]);
+        let path = stdout(&["xcrun", "--find", tool]);
         assert!(
             path.trim_end().ends_with(&format!("/{tool}")),
             "{tool} found at {path}"
@@ -30,38 +41,123 @@ fn xcrun_finds_every_tool_binary_beside_it() {
 
 #[test]
 fn xcrun_runs_the_tool_it_names() {
+    tool_links();
     // The SDK flag names xtool's one installed SDK.
-    let out = stdout(
-        env!("CARGO_BIN_EXE_xcrun"),
-        &["-sdk", "iphoneos", "xcstringstool", "--version"],
-    );
+    let out = stdout(&["xcrun", "-sdk", "iphoneos", "xcstringstool", "--version"]);
     assert!(out.starts_with("xcstringstool version xtool-"), "{out}");
     // Apple's xcrun spells --find -find too, and one pod's install script
     // uses that spelling to bake a compiler into its $CC.
-    let found = stdout(env!("CARGO_BIN_EXE_xcrun"), &["-find", "xcodebuild"]);
+    let found = stdout(&["xcrun", "-find", "xcodebuild"]);
     assert!(found.trim_end().ends_with("/xcodebuild"), "{found}");
 }
 
 #[test]
-fn the_tool_binaries_answer_at_their_own_names() {
-    for (program, version) in [
-        (env!("CARGO_BIN_EXE_actool"), "actool version"),
-        (env!("CARGO_BIN_EXE_ibtool"), "ibtool version"),
-        (env!("CARGO_BIN_EXE_cc"), "clang version"),
-        (
-            env!("CARGO_BIN_EXE_xcstringstool"),
-            "xcstringstool version xtool-",
-        ),
+fn the_tools_answer_under_their_own_names() {
+    for (name, version) in [
+        ("actool", "actool version"),
+        ("ibtool", "ibtool version"),
+        ("cc", "clang version"),
+        ("xcstringstool", "xcstringstool version xtool-"),
     ] {
-        let out = stdout(program, &["--version"]);
+        let out = stdout(&[name, "--version"]);
         assert!(out.starts_with(version), "{out}");
     }
 }
 
 #[test]
+fn a_link_answers_the_tool_it_is_named_for() {
+    tool_links();
+    let link = Path::new(XTOOL)
+        .parent()
+        .unwrap()
+        .join("xcode-select")
+        .to_path_buf();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new(XTOOL).canonicalize().unwrap()
+    );
+    // Invoked under the link's name, the binary answers xcode-select —
+    // the very path `xcrun --find` names above runs as that tool.
+    let out = Command::new(&link)
+        .args(["-p"])
+        .output()
+        .expect("the link runs");
+    assert!(
+        out.status.success(),
+        "xcode-select link: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn install_links_makes_the_links_and_removes_them_again() {
+    // The links answer beside the binary that installs them, so the install
+    // and the removal run against a copy in a directory of its own: removing
+    // links beside the real binary would take away the links the tests
+    // running next to this one are reading.
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("xtool");
+    std::fs::copy(XTOOL, &exe).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(&exe)
+            .args(args)
+            .output()
+            .expect("the copy runs");
+        assert!(
+            out.status.success(),
+            "copy {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["install-links"]);
+    let link = dir.path().join("sw_vers");
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        exe.canonicalize().unwrap()
+    );
+    let plist = dir.path().join("SystemVersion.plist");
+    std::fs::write(
+        &plist,
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\"><dict>",
+            "<key>ProductName</key><string>TestOS</string>",
+            "<key>ProductVersion</key><string>1.2.3</string>",
+            "<key>ProductBuildVersion</key><string>9A100</string>",
+            "</dict></plist>\n"
+        ),
+    )
+    .unwrap();
+    let answer = Command::new(&link)
+        .arg("-productName")
+        .env("XTOOL_SYSTEM_VERSION_PLIST", &plist)
+        .env("XTOOL_HOME", dir.path())
+        .output()
+        .expect("the link runs");
+    assert!(
+        answer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&answer.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&answer.stdout).trim(),
+        "TestOS",
+        "the link answers sw_vers, reading the plist its environment names"
+    );
+    run(&["install-links", "--remove"]);
+    assert!(
+        !link.try_exists().unwrap(),
+        "the link is gone: {}",
+        link.display()
+    );
+}
+
+#[test]
 fn xcrun_fails_a_tool_xtool_does_not_carry() {
-    let out = Command::new(env!("CARGO_BIN_EXE_xcrun"))
-        .args(["--find", "definitely-not-a-tool"])
+    let out = Command::new(XTOOL)
+        .args(["xcrun", "--find", "definitely-not-a-tool"])
         .output()
         .expect("xcrun runs");
     assert!(!out.status.success(), "a tool nobody carries is not found");
@@ -75,9 +171,9 @@ fn xcrun_runs_the_toolchain_tools_it_does_not_implement() {
     }
     // clang is the toolchain's: --find names it beside the swift driver,
     // and a run is the compiler's own answer.
-    let path = stdout(env!("CARGO_BIN_EXE_xcrun"), &["--find", "clang"]);
+    let path = stdout(&["xcrun", "--find", "clang"]);
     assert!(path.trim_end().ends_with("/clang"), "{path}");
-    let out = stdout(env!("CARGO_BIN_EXE_xcrun"), &["clang", "--version"]);
+    let out = stdout(&["xcrun", "clang", "--version"]);
     assert!(out.contains("clang version"), "{out}");
 }
 
@@ -98,34 +194,30 @@ fn xcrun_gives_clang_the_apple_defaults() {
     // dies on the host's crt and a missing main.
     let out = dir.join("Mock");
     let out_arg = out.to_str().unwrap().to_owned();
-    stdout(
-        env!("CARGO_BIN_EXE_xcrun"),
-        &[
-            "clang",
-            "-dynamiclib",
-            source.to_str().unwrap(),
-            "-o",
-            &out_arg,
-        ],
-    );
+    stdout(&[
+        "xcrun",
+        "clang",
+        "-dynamiclib",
+        source.to_str().unwrap(),
+        "-o",
+        &out_arg,
+    ]);
     let head = std::fs::read(&out).unwrap();
     assert_eq!(&head[0..4], b"\xcf\xfa\xed\xfe", "not a Mach-O dylib");
     // The same through the simulator: ld64.lld gets its platform from
     // xcrun, and the slice comes out Mach-O too.
     let sim = dir.join("Mock-sim");
     let sim_arg = sim.to_str().unwrap().to_owned();
-    stdout(
-        env!("CARGO_BIN_EXE_xcrun"),
-        &[
-            "-sdk",
-            "iphonesimulator",
-            "clang",
-            "-dynamiclib",
-            source.to_str().unwrap(),
-            "-o",
-            &sim_arg,
-        ],
-    );
+    stdout(&[
+        "xcrun",
+        "-sdk",
+        "iphonesimulator",
+        "clang",
+        "-dynamiclib",
+        source.to_str().unwrap(),
+        "-o",
+        &sim_arg,
+    ]);
     let head = std::fs::read(&sim).unwrap();
     assert_eq!(
         &head[0..4],
@@ -136,40 +228,33 @@ fn xcrun_gives_clang_the_apple_defaults() {
     // xcframework's stub binary compiles it with `--sdk macosx`.
     let mac = dir.join("Mock-mac");
     let mac_arg = mac.to_str().unwrap().to_owned();
-    stdout(
-        env!("CARGO_BIN_EXE_xcrun"),
-        &[
-            "--sdk",
-            "macosx",
-            "clang",
-            "-dynamiclib",
-            source.to_str().unwrap(),
-            "-o",
-            &mac_arg,
-        ],
-    );
+    stdout(&[
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "clang",
+        "-dynamiclib",
+        source.to_str().unwrap(),
+        "-o",
+        &mac_arg,
+    ]);
     let head = std::fs::read(&mac).unwrap();
     assert_eq!(&head[0..4], b"\xcf\xfa\xed\xfe", "not a Mach-O macOS dylib");
     // A script's $CC carries the SDK path, not an -sdk flag: the compiler
     // named by the path builds that platform.
-    let sim_sdk = stdout(
-        env!("CARGO_BIN_EXE_xcrun"),
-        &["--show-sdk-path", "--sdk", "iphonesimulator"],
-    );
+    let sim_sdk = stdout(&["xcrun", "--show-sdk-path", "--sdk", "iphonesimulator"]);
     let cc_out = dir.join("Mock-cc");
     let cc_arg = cc_out.to_str().unwrap().to_owned();
-    stdout(
-        env!("CARGO_BIN_EXE_xcrun"),
-        &[
-            "cc",
-            "-isysroot",
-            sim_sdk.trim(),
-            "-dynamiclib",
-            source.to_str().unwrap(),
-            "-o",
-            &cc_arg,
-        ],
-    );
+    stdout(&[
+        "xcrun",
+        "cc",
+        "-isysroot",
+        sim_sdk.trim(),
+        "-dynamiclib",
+        source.to_str().unwrap(),
+        "-o",
+        &cc_arg,
+    ]);
     let head = std::fs::read(&cc_out).unwrap();
     assert_eq!(
         &head[0..4],
@@ -177,9 +262,6 @@ fn xcrun_gives_clang_the_apple_defaults() {
         "not a Mach-O simulator dylib from $CC-style call"
     );
     // -sdk names the platform the SDK answers for.
-    let path = stdout(
-        env!("CARGO_BIN_EXE_xcrun"),
-        &["--show-sdk-path", "--sdk", "iphonesimulator"],
-    );
+    let path = stdout(&["xcrun", "--show-sdk-path", "--sdk", "iphonesimulator"]);
     assert!(path.contains("iPhoneSimulator"), "{path}");
 }

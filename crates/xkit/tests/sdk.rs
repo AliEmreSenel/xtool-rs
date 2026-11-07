@@ -1,7 +1,8 @@
 //! The Darwin SDK builder, exercised over a fake Xcode tree.
 //!
-//! The toolset and macro-server downloads are pointed at local directories with
-//! `XTL_TOOLSET_TARBALL` / `XTL_OAM_TARBALL`, so a build runs offline.
+//! The builder assembles its toolset from the machine's own tools, so the
+//! tests that build a whole SDK run on a machine with a Swift toolchain and a
+//! Mach-O-capable `lld`, and skip with a note where it has neither.
 
 mod common;
 
@@ -13,11 +14,8 @@ use common::*;
 use xkit::sdk;
 
 #[test]
-fn the_version_string_names_the_epoch_and_pinned_releases() {
-    assert_eq!(
-        sdk::current_sdk_version(),
-        "epoch=18,darwinTools=1.1.0,oam=1.4.1"
-    );
+fn the_version_string_names_the_epoch() {
+    assert_eq!(sdk::current_sdk_version(), "epoch=20");
 }
 
 #[test]
@@ -178,8 +176,11 @@ fn an_xip_is_recognised_and_an_xcode_directory_is_validated() {
 #[tokio::test]
 async fn a_slim_sdk_is_built_from_an_xcode_tree() {
     let dir = tempfile::tempdir().unwrap();
-    let toolset = fake_toolset(dir.path());
-    let macros = fake_macros(dir.path());
+    // The toolset is assembled from the machine's own tools, so the build
+    // needs the Swift toolchain and a Mach-O-capable lld.
+    let Some(lld) = machine_can_build(dir.path()) else {
+        return;
+    };
     let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
@@ -187,24 +188,25 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
     let builder = sdk::Builder {
         input: sdk::Input::App(app),
         output: output.clone(),
-        arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildSlim,
-        overrides: overrides(&toolset, &macros, &clang),
+        overrides: overrides(&clang),
     };
     builder.build().await.unwrap();
 
-    // The toolset: `llvm-lib` is what swift-build looks for. The Libtool job
-    // of a target that compiles no sources names an empty file list, and the
-    // LLVM librarian stops there, so `llvm-lib` is the wrapper that writes
-    // the archive the job's -l flags name; the real librarian it moved aside
-    // stands under `orig`. `ld64.lld` is the trampoline over the real linker.
+    // The toolset, assembled from the machine's tools and nothing fetched.
+    // `llvm-lib` is the librarian swift-build's backend runs: a job names its
+    // objects with `-filelist` or on the command line, and the file writes
+    // the archive with the toolchain's `llvm-ar`. `ld64.lld` is the
+    // trampoline over the real linker, and the linker behind it is the
+    // machine's Mach-O-capable lld, found by probe and linked in.
     let bin = output.join("toolset/bin");
-    assert!(!bin.join("libtool").exists());
-    assert_eq!(read(&bin.join("orig/llvm-lib")), "llvm-lib\n");
     let librarian = read(&bin.join("llvm-lib"));
     assert!(librarian.starts_with("#!/bin/sh"), "{librarian}");
-    assert!(librarian.contains("exec \"$bin_dir/orig/llvm-lib\" \"$@\""));
-    assert_eq!(read(&bin.join("orig/ld64.lld")), "the real lld\n");
+    assert!(
+        librarian.contains("\"$bin_dir/llvm-ar\" crs"),
+        "{librarian}"
+    );
+    assert!(is_symlink_to(&bin.join("libtool"), "llvm-lib"));
     let trampoline = read(&bin.join("ld64.lld"));
     assert!(trampoline.starts_with("#!/bin/sh"), "{trampoline}");
     assert!(trampoline.contains("exec \"$bin_dir/orig/ld64.lld\" \"$@\""));
@@ -219,15 +221,20 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
             & 0o777,
         0o755
     );
+    assert_eq!(
+        std::fs::canonicalize(bin.join("orig/ld64.lld")).unwrap(),
+        std::fs::canonicalize(&lld).unwrap(),
+        "the linker the builder found is the linker the bundle runs"
+    );
 
-    // The macro server at the bundle root, plus one stub per plugin.
-    assert!(output.join("OpenAppleMacrosServer").is_file());
-    assert!(!output.join("OpenAppleMacros").exists());
-    for plugin in ["SwiftMacros", "Observation"] {
-        let stub = output.join(format!("OpenAppleMacrosPlugins/lib{plugin}.so"));
-        assert!(stub.is_file(), "{}", stub.display());
-        assert_eq!(std::fs::metadata(stub).unwrap().len(), 0);
-    }
+    // The toolchain's binaries answer the names a driver resolves beside the
+    // toolset's `swiftc`.
+    assert!(std::fs::canonicalize(bin.join("swiftc")).unwrap().is_file());
+    assert!(std::fs::canonicalize(bin.join("clang")).unwrap().is_file());
+
+    // The bundle carries no downloaded macro server.
+    assert!(!output.join("OpenAppleMacrosServer").exists());
+    assert!(!output.join("OpenAppleMacrosPlugins").exists());
 
     // Metadata.
     assert_eq!(json(&output.join("info.json"))["schemaVersion"], "1.0");
@@ -393,8 +400,8 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
         assert_eq!(defaults.str("ALTERNATE_LINKER"), Some("lld"));
         assert_eq!(defaults.str("CODESIGN"), Some("true"));
 
-        // XCTest is linked into the SDK, and the macro server replaces
-        // swift-plugin-server.
+        // XCTest is linked into the SDK, and the toolset's plugin server -
+        // the user's toolchain's - replaces Xcode's macOS binary.
         let fwks = platform_dir.join(format!(
             "Developer/SDKs/{platform}.sdk/System/Library/Frameworks"
         ));
@@ -408,11 +415,11 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
         ));
         assert!(is_symlink_to(
             &platform_dir.join("Developer/usr/bin/swift-plugin-server"),
-            "../../../../../../OpenAppleMacrosServer"
+            "../../../../../../toolset/bin/swift-plugin-server"
         ));
         assert!(is_symlink_to(
             &platform_dir.join("Developer/usr/lib/swift/host/plugins"),
-            "../../../../../../../../OpenAppleMacrosPlugins"
+            "../../../../../../../../toolset/lib/swift/host/plugins"
         ));
     }
 
@@ -460,8 +467,9 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
 #[tokio::test]
 async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
     let dir = tempfile::tempdir().unwrap();
-    let toolset = fake_toolset(dir.path());
-    let macros = fake_macros(dir.path());
+    if machine_can_build(dir.path()).is_none() {
+        return;
+    }
     let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
@@ -469,9 +477,8 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
     let builder = sdk::Builder {
         input: sdk::Input::App(app),
         output: output.clone(),
-        arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildNormal,
-        overrides: overrides(&toolset, &macros, &clang),
+        overrides: overrides(&clang),
     };
     builder.build().await.unwrap();
 
@@ -506,16 +513,17 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
         "the link itself is hard-linked into Xcode.app"
     );
 
-    // The macro server replaces Xcode's real `swift-plugin-server` binary, and
-    // the `plugins` link takes the place of a real directory.
+    // The toolchain's plugin server replaces Xcode's real
+    // `swift-plugin-server` binary, and the `plugins` link takes the place
+    // of a real directory.
     let platform_dir = output.join("Developer/Platforms/iPhoneOS.platform");
     assert!(is_symlink_to(
         &platform_dir.join("Developer/usr/bin/swift-plugin-server"),
-        "../../../../../../OpenAppleMacrosServer"
+        "../../../../../../toolset/bin/swift-plugin-server"
     ));
     assert!(is_symlink_to(
         &platform_dir.join("Developer/usr/lib/swift/host/plugins"),
-        "../../../../../../../../OpenAppleMacrosPlugins"
+        "../../../../../../../../toolset/lib/swift/host/plugins"
     ));
 
     // The copy is untouched: only the SDK's manifest is patched.

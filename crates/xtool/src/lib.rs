@@ -4,11 +4,11 @@
 //! every device command runs inside `tokio::task::spawn_blocking` and the
 //! library never has to know about the async runtime.
 //!
-//! The crate is library-first so `cargo install` can ship every Xcode tool
-//! xtool implements as a binary of its own — `xcodebuild`, `actool`,
-//! `xcrun` and the rest land on `PATH` beside `xtool` (see `src/bin`) and
-//! answer under their own name through [`run_as`], the way `xtool <tool>`
-//! does.
+//! The crate is library-first so one binary carries every command: main.rs
+//! dispatches on the name it was invoked as, and `xtool install-links` puts
+//! the Xcode tool names — `xcodebuild`, `actool`, `xcrun` and the rest — on
+//! `PATH` as links beside `xtool`, each answering through [`run_as`] the way
+//! `xtool <tool>` does.
 
 use std::path::{Path, PathBuf};
 
@@ -22,24 +22,78 @@ use xkit::{
 
 mod console;
 
-/// The Xcode tools xtool implements, each shipped as a binary of its own
-/// (see `src/bin`), answered as `xtool <name>`, and run by `xtool xcrun <name>`.
+/// The Xcode tools xtool implements, answered as `xtool <name>`, run by
+/// `xtool xcrun <name>`, and put on `PATH` as links by `xtool install-links`.
 /// `cc` is one of them because a build script bakes `$(xcrun --find cc)` into
 /// its `$CC`, and that name must answer a compiler that builds for the SDK,
 /// not for the host.
-pub const TOOLS: [&str; 11] = [
+pub const TOOLS: [&str; 12] = [
     "actool",
     "cc",
     "ibtool",
     "metal",
     "metallib",
     "mig",
+    "plistbuddy",
     "xcodebuild",
     "xcstringstool",
     "xcrun",
     "xcode-select",
     "sw_vers",
 ];
+
+/// The tool-name links: `xcodebuild`, `actool` and the rest, symlinked to
+/// this binary beside it. One binary carries every tool, and a link answers
+/// the command of the name it was invoked as — the code [`run_as`] reaches
+/// for `xtool <name>`. `--remove` takes the links, and only the links, away.
+fn install_links(remove: bool) -> Result<()> {
+    /// Take a link away, shrugging when a parallel installer already did:
+    /// test binaries run `install-links` concurrently beside this binary.
+    fn unlink(link: &Path) -> Result<bool> {
+        match std::fs::remove_file(link) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("remove link {}", link.display())),
+        }
+    }
+    let exe = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .context("locate this xtool binary")?;
+    let dir = exe
+        .parent()
+        .context("this xtool binary has no directory")?
+        .to_path_buf();
+    for name in TOOLS {
+        let link = dir.join(name);
+        let meta = std::fs::symlink_metadata(&link);
+        let is_link = meta
+            .as_ref()
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        if remove {
+            if is_link && std::fs::read_link(&link).is_ok_and(|target| target == exe) {
+                if unlink(&link)? {
+                    println!("removed {}", link.display());
+                }
+            }
+            continue;
+        }
+        if is_link {
+            // Relink in place, so a rebuilt or moved binary re-aims its links.
+            unlink(&link)?;
+        } else if meta.is_ok() {
+            println!("kept {} (not an xtool link)", link.display());
+            continue;
+        }
+        match std::os::unix::fs::symlink(&exe, &link) {
+            Ok(()) => println!("linked {} -> {}", link.display(), exe.display()),
+            // A parallel installer made the same link first; it aims at this
+            // same binary, so the link is the intended one either way.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("link {}", link.display())),
+        }
+    }
+    Ok(())
+}
 
 /// Answer one tool's command line the way `xtool <name> <args>` does: the
 /// tool's own arguments, without the name in front of them.
@@ -58,14 +112,12 @@ pub async fn run_as(name: &str, args: &[String]) -> Result<()> {
             print!("{}", xkit::system_version::run(args)?);
             Ok(())
         }
+        "plistbuddy" => {
+            print!("{}", xkit::plistbuddy::run(args)?);
+            Ok(())
+        }
         other => Err(anyhow::anyhow!("xtool has no subcommand `{other}`")),
     }
-}
-
-/// Answer one tool's own command line: its arguments are this process's.
-pub async fn run_named(name: &str) -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    run_as(name, &args).await
 }
 
 #[derive(Parser)]
@@ -85,6 +137,14 @@ struct Cli {
 enum Command {
     /// Check the toolchain, the SDK, usbmuxd and your sign-in
     Setup,
+    /// Put the Xcode tool names xtool answers on `PATH`, as links beside this
+    /// binary: invoked as `xcodebuild`, `actool` and the rest, xtool runs the
+    /// command of the name it was called by
+    InstallLinks {
+        /// Take those links away
+        #[arg(long)]
+        remove: bool,
+    },
     /// (internal) the anisette sandbox worker; run by the sandbox, not by you
     #[command(hide = true)]
     AnisetteWorker {
@@ -160,6 +220,13 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Compile for the SDK, as the compiler `xcrun --find cc` names
+    #[command(name = "cc", disable_help_flag = true)]
+    Cc {
+        /// the compiler's own arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Build an Xcode project, as xcodebuild does
     #[command(name = "xcodebuild", disable_help_flag = true)]
     Xcodebuild {
@@ -184,6 +251,13 @@ enum Command {
     /// Query host OS version metadata in sw_vers format
     #[command(name = "sw_vers", disable_help_flag = true)]
     SwVers {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Edit a property list, as PlistBuddy does
+    #[command(name = "plistbuddy", disable_help_flag = true)]
+    PlistBuddy {
+        /// PlistBuddy's own arguments: -c commands, then the plist
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -372,23 +446,11 @@ enum SdkCmd {
         path: PathBuf,
         /// Output directory
         output_dir: PathBuf,
-        /// The architecture of the Linux host the SDK is being built for
-        #[arg(long, value_enum, default_value = "auto")]
-        arch: SdkArch,
     },
     /// Get the status of the Darwin Swift SDK
     Status,
     /// List SDKs registered with SwiftPM
     List,
-}
-
-#[derive(clap::ValueEnum, Clone, Copy)]
-enum SdkArch {
-    Auto,
-    #[value(name = "x86_64")]
-    X86_64,
-    #[value(name = "arm64")]
-    Arm64,
 }
 
 #[derive(Subcommand)]
@@ -624,6 +686,7 @@ pub async fn run() -> Result<()> {
 
     match Cli::parse().command {
         Command::Setup => setup().await,
+        Command::InstallLinks { remove } => install_links(remove),
         Command::AnisetteWorker { listen } => {
             gs::anisette::helper::worker(&listen).await?;
             Ok(())
@@ -662,10 +725,12 @@ pub async fn run() -> Result<()> {
         Command::Metallib { args } => run_as("metallib", &args).await,
         Command::Xcstringstool { args } => run_as("xcstringstool", &args).await,
         Command::Ibtool { args } => run_as("ibtool", &args).await,
+        Command::Cc { args } => run_as("cc", &args).await,
         Command::Xcodebuild { args } => run_as("xcodebuild", &args).await,
         Command::Xcrun { args } => run_as("xcrun", &args).await,
         Command::XcodeSelect { args } => run_as("xcode-select", &args).await,
         Command::SwVers { args } => run_as("sw_vers", &args).await,
+        Command::PlistBuddy { args } => run_as("plistbuddy", &args).await,
         Command::ResourceTool { tool, args } => resource_tool(&tool, &args),
         Command::Genstrings { args } => xkit::genstrings::run(&args).map_err(anyhow::Error::from),
         Command::Ds { cmd } => ds(cmd).await,
@@ -886,12 +951,10 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
                 } else {
                     sdk::Mode::BuildNormal
                 };
-                let arch = sdk::Arch::from_host()?;
                 let overrides = sdk::Overrides::from_env();
                 sdk::Builder {
                     input,
                     output: bundle.url.clone(),
-                    arch,
                     mode,
                     overrides,
                 }
@@ -918,12 +981,10 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
             }
             let bundle = sdk::TemporaryBundle::prepare()?;
             let input = sdk::Input::detect(&xcode)?;
-            let arch = sdk::Arch::from_host()?;
             let overrides = sdk::Overrides::from_env();
             sdk::Builder {
                 input,
                 output: bundle.url.clone(),
-                arch,
                 mode: sdk::Mode::Update,
                 overrides,
             }
@@ -981,23 +1042,13 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
             installed.remove()?;
             println!("Uninstalled SDK");
         }
-        SdkCmd::Build {
-            path,
-            output_dir,
-            arch,
-        } => {
-            let arch = match arch {
-                SdkArch::Auto => sdk::Arch::from_host()?,
-                SdkArch::X86_64 => sdk::Arch::X86_64,
-                SdkArch::Arm64 => sdk::Arch::Aarch64,
-            };
+        SdkCmd::Build { path, output_dir } => {
             let input = sdk::Input::detect(&path)?;
             let output = output_dir.join("darwin.xtoolsdk");
             let overrides = sdk::Overrides::from_env();
             sdk::Builder {
                 input,
                 output: output.clone(),
-                arch,
                 mode: sdk::Mode::BuildSlim,
                 overrides,
             }

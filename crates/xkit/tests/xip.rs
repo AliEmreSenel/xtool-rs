@@ -390,8 +390,9 @@ fn a_file_that_is_not_an_installer_is_refused() {
 #[tokio::test]
 async fn a_slim_sdk_is_built_from_an_installer() {
     let dir = tempfile::tempdir().unwrap();
-    let toolset = fake_toolset(dir.path());
-    let macros = fake_macros(dir.path());
+    if machine_can_build(dir.path()).is_none() {
+        return;
+    }
     let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
@@ -406,9 +407,8 @@ async fn a_slim_sdk_is_built_from_an_installer() {
     let builder = sdk::Builder {
         input: sdk::Input::detect(&xip_path).unwrap(),
         output: output.clone(),
-        arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildSlim,
-        overrides: overrides(&toolset, &macros, &clang),
+        overrides: overrides(&clang),
     };
     builder.build().await.unwrap();
 
@@ -452,8 +452,9 @@ async fn a_slim_sdk_is_built_from_an_installer() {
 #[tokio::test]
 async fn an_installer_cannot_update_an_installed_sdk() {
     let dir = tempfile::tempdir().unwrap();
-    let toolset = fake_toolset(dir.path());
-    let macros = fake_macros(dir.path());
+    if machine_can_build(dir.path()).is_none() {
+        return;
+    }
     let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
@@ -463,9 +464,8 @@ async fn an_installer_cannot_update_an_installed_sdk() {
     let builder = sdk::Builder {
         input: sdk::Input::detect(&xip_path).unwrap(),
         output: dir.path().join("out"),
-        arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::Update,
-        overrides: overrides(&toolset, &macros, &clang),
+        overrides: overrides(&clang),
     };
     let error = builder.build().await.unwrap_err().to_string();
     assert_eq!(error, "Can't update with xip input");
@@ -475,8 +475,9 @@ async fn an_installer_cannot_update_an_installed_sdk() {
 #[tokio::test]
 async fn a_normal_sdk_from_an_installer_keeps_the_app_it_unpacked() {
     let dir = tempfile::tempdir().unwrap();
-    let toolset = fake_toolset(dir.path());
-    let macros = fake_macros(dir.path());
+    if machine_can_build(dir.path()).is_none() {
+        return;
+    }
     let clang = fake_clang_headers(dir.path());
 
     let app = fake_xcode(dir.path());
@@ -487,9 +488,8 @@ async fn a_normal_sdk_from_an_installer_keeps_the_app_it_unpacked() {
     let builder = sdk::Builder {
         input: sdk::Input::detect(&xip_path).unwrap(),
         output: output.clone(),
-        arch: sdk::Arch::from_host().unwrap(),
         mode: sdk::Mode::BuildNormal,
-        overrides: overrides(&toolset, &macros, &clang),
+        overrides: overrides(&clang),
     };
     builder.build().await.unwrap();
 

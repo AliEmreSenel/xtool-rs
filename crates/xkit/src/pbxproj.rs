@@ -169,6 +169,21 @@ impl Project {
         &self.project_dir
     }
 
+    /// Xcode's `PROJECT_DIR`: the directory *containing* the project file. A
+    /// `.xcodeproj` is a bundle the project sits beside, so a phase reading
+    /// `${PROJECT_DIR}/${INFOPLIST_FILE}` reads the source tree, not a path
+    /// inside the bundle. A bare `.pbxproj` is its own directory's file.
+    pub fn project_parent(&self) -> &Path {
+        match self
+            .project_dir
+            .extension()
+            .is_some_and(|x| x == "xcodeproj")
+        {
+            true => self.project_dir.parent().unwrap_or(&self.project_dir),
+            false => &self.project_dir,
+        }
+    }
+
     /// `SRCROOT`.
     pub fn src_root(&self) -> &Path {
         &self.src_root
@@ -1330,7 +1345,7 @@ fn words(value: &Value) -> Vec<String> {
 
 /// Split on whitespace, honouring `"…"` and `'…'`, the way a build setting
 /// list spells a path with a space in it.
-fn shell_words(text: &str) -> Vec<String> {
+pub(crate) fn shell_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut quote = None::<char>;
@@ -1377,7 +1392,10 @@ fn builtin_vars(
     let project = target.project;
     let mut vars = BTreeMap::new();
     vars.insert("PROJECT_NAME".to_owned(), project.name.clone());
-    vars.insert("PROJECT_DIR".to_owned(), path_string(&project.project_dir));
+    vars.insert(
+        "PROJECT_DIR".to_owned(),
+        path_string(project.project_parent()),
+    );
     vars.insert("SRCROOT".to_owned(), path_string(&project.src_root));
     vars.insert("SOURCE_ROOT".to_owned(), path_string(&project.src_root));
     vars.insert("TARGET_NAME".to_owned(), target.name().to_owned());
