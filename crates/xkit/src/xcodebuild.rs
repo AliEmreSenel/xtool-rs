@@ -6614,12 +6614,12 @@ mod tests {
         // The build's own SDKROOT, and the macOS name under the build's
         // toolchain file, keep the target and sysroot baked in.
         let target = run([("SDKROOT", "iphoneos"), ("CMAKE_TOOLCHAIN_FILE", "")]);
-        assert!(target.contains("-isysroot '/iPhone.sdk'"), "{target}");
+        assert!(target.contains("-isysroot\n/iPhone.sdk\n"), "{target}");
         let cross = run([
             ("SDKROOT", "/bundle/MacOSX.sdk"),
             ("CMAKE_TOOLCHAIN_FILE", "/bin/ios.toolchain.cmake"),
         ]);
-        assert!(cross.contains("-target arm64-apple-ios17.0"), "{cross}");
+        assert!(cross.contains("-target\narm64-apple-ios17.0\n"), "{cross}");
     }
 
     #[test]
