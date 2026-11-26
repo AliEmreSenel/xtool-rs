@@ -327,9 +327,11 @@ fn module_maps(scratch: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    // The native build system writes one map per C target, and one for a
-    // Swift target's Objective-C interface, into the target's build
-    // directory under the triple's configuration.
+    // The native build system writes one map per C target into the target's
+    // build directory under the triple's configuration, and one for a Swift
+    // target's Objective-C interface into its `include`, beside the
+    // `<Module>-Swift.h` it names: the map an app's own generated header
+    // reaches through `@import MarqueeLabel;`.
     for config in std::fs::read_dir(scratch.join(toolchain::IOS_TRIPLE))
         .into_iter()
         .flatten()
@@ -340,9 +342,13 @@ fn module_maps(scratch: &Path) -> Vec<PathBuf> {
             .flatten()
             .flatten()
         {
-            let map = target.path().join("module.modulemap");
-            if map.is_file() {
-                maps.push(map);
+            for map in [
+                target.path().join("module.modulemap"),
+                target.path().join("include/module.modulemap"),
+            ] {
+                if map.is_file() {
+                    maps.push(map);
+                }
             }
         }
     }
@@ -6668,6 +6674,22 @@ mod tests {
         // The tree carrying the umbrella answers the module.
         std::fs::write(root.path().join("MediaKit.h"), "").unwrap();
         assert!(!declares_missing_umbrella(&map));
+    }
+
+    /// The native build's maps: a C target's beside its objects, a Swift
+    /// target's Objective-C interface in its `include`.
+    #[test]
+    fn a_native_build_answers_its_c_and_swift_module_maps() {
+        let root = tempfile::tempdir().unwrap();
+        let debug = root.path().join(toolchain::IOS_TRIPLE).join("debug");
+        let c = debug.join("GRKArrayDiff.build/module.modulemap");
+        let swift = debug.join("MarqueeLabel.build/include/module.modulemap");
+        for map in [&c, &swift] {
+            std::fs::create_dir_all(map.parent().unwrap()).unwrap();
+            std::fs::write(map, "module M {}\n").unwrap();
+        }
+        std::fs::create_dir_all(debug.join("Modules")).unwrap();
+        assert_eq!(module_maps(root.path()), [c, swift]);
     }
 
     #[test]
