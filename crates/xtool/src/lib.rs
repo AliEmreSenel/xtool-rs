@@ -602,13 +602,17 @@ enum DdiCmd {
         #[command(flatten)]
         conn: Connection,
     },
-    /// Upload and mount a developer disk image
+    /// Upload and mount a developer disk image: the one named, or for a
+    /// device before iOS 17, the imported image of its iOS release
     Mount {
-        image: PathBuf,
+        image: Option<PathBuf>,
         /// The image's signature file; defaults to <image>.signature
         #[arg(long)]
         signature: Option<PathBuf>,
     },
+    /// Copy an Xcode's classic developer disk images (iOS up to 16) out of
+    /// its .dmg, .xip or .app, for `xtool ddi mount`
+    Import { path: PathBuf },
     /// Unmount a developer disk image
     Unmount {
         #[arg(default_value = "/System/Library/Developer/CoreSimulator/Volumes/iOS_Developer")]
@@ -2430,10 +2434,9 @@ async fn devices(conn: Connection, wait: bool) -> Result<()> {
     Ok(())
 }
 
-/// Connect, upload and install over the tunnel, printing the device's
-/// progress. iOS 17+ moved both services behind it (measured on iOS 27.0:
-/// lockdown's AFC hands out a port and answers nothing; the manifest's afc
-/// and installation_proxy shims carry the staged install).
+/// Connect, upload and install, printing the device's progress, through
+/// lockdownd's AFC and installation_proxy (the tunnel's shims of the same
+/// services when `XTOOL_DEVICE_SERVICES=tunnel` asks for them).
 async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
     on_device(move || {
         let data = std::fs::read(&path)
@@ -2443,13 +2446,13 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
             mobdev::services::STAGING_DIR,
             uuid::Uuid::new_v4()
         );
-        with_tunnel(udid.as_deref(), &mut |net, services| {
+        with_services(udid.as_deref(), Reach::Files, &mut |services| {
             // Stage first: installation_proxy reads the package from AFC's
             // root. The tunnel carries one connection at a time (a `Conn`
             // borrows the whole stack), so the services take it in turn.
             println!("Uploading {}", path.display());
             let upload = (|| {
-                let mut afc = mobdev::afc::Afc::new(open_service(net, services, SVC_AFC)?);
+                let mut afc = mobdev::afc::Afc::new(services.open(mobdev::SVC_AFC, None)?);
                 if !afc.exists(mobdev::services::STAGING_DIR)? {
                     afc.make_dir(mobdev::services::STAGING_DIR)?;
                 }
@@ -2465,8 +2468,10 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
             })();
             let result = upload.and_then(|()| {
                 println!("Installing on device");
-                let mut stream = open_service(net, services, SVC_INSTALLATION)?;
-                stream.set_read_timeout(std::time::Duration::from_secs(120));
+                let stream = services.open(
+                    mobdev::SVC_INSTALLATION,
+                    Some(std::time::Duration::from_secs(120)),
+                )?;
                 let mut inst = mobdev::services::InstallationProxy::over(stream);
                 inst.install(&staging, |status| {
                     if let Some(percent) = status.get("PercentComplete").and_then(|v| {
@@ -2481,7 +2486,7 @@ async fn install_ipa(path: PathBuf, udid: Option<String>) -> Result<()> {
             });
             // Clean up the staged copy, through a fresh file connection.
             // Best effort: the install's own answer is the one that matters.
-            if let Ok(stream) = open_service(net, services, SVC_AFC) {
+            if let Ok(stream) = services.open(mobdev::SVC_AFC, None) {
                 let _ = mobdev::afc::Afc::new(stream).remove_all(&staging);
             }
             result
@@ -2510,8 +2515,8 @@ async fn install(path: PathBuf, conn: Connection) -> Result<()> {
 async fn uninstall(bundle_id: String, conn: Connection) -> Result<()> {
     let udid = conn.target()?;
     on_device(move || {
-        with_tunnel(udid.as_deref(), &mut |net, rsd| {
-            let stream = open_service(net, rsd, SVC_INSTALLATION)?;
+        with_services(udid.as_deref(), Reach::Files, &mut |services| {
+            let stream = services.open(mobdev::SVC_INSTALLATION, None)?;
             mobdev::services::InstallationProxy::over(stream).uninstall(&bundle_id)
         })?;
         println!("uninstalled {bundle_id}");
@@ -2533,12 +2538,13 @@ async fn launch(
         } else {
             None
         };
-        with_tunnel(udid.as_deref(), &mut |net, rsd| {
-            if rsd
-                .services
-                .iter()
-                .any(|s| s.name == "com.apple.coredevice.appservice")
-            {
+        with_services(udid.as_deref(), Reach::Developer, &mut |services| {
+            if let Services::Tunnel { net, rsd } = services {
+                if rsd
+                    .services
+                    .iter()
+                    .any(|s| s.name == "com.apple.coredevice.appservice")
+                {
                 let mut stream = open_service(net, rsd, "com.apple.coredevice.appservice")?;
                 let pid = mobdev::coredevice::launch_with_stdio(
                     &mut stream,
@@ -2549,17 +2555,21 @@ async fn launch(
                 )?;
                 eprintln!("launched {bundle_id} (pid {pid})");
                 return Ok(());
+                }
             }
+            // Before iOS 17, or a tunnel without the app service: debugserver
+            // launches the app from the path installation_proxy names. It
+            // needs the developer image.
             if capture {
                 return Err(Error::msg(
-                    "console launch requires the CoreDevice app service",
+                    "console capture before iOS 17 is not carried; `xtool logs` shows the app's output",
                 ));
             }
             let executable = {
-                let stream = open_service(net, rsd, SVC_INSTALLATION)?;
+                let stream = services.open(mobdev::SVC_INSTALLATION, None)?;
                 mobdev::services::InstallationProxy::over(stream).app_executable(&bundle_id)?
             };
-            let mut server = mobdev::services::DebugServer::new(open_debug_service(net, rsd)?);
+            let mut server = mobdev::services::DebugServer::new(services.debugserver()?);
             server.set_max_packet_size()?;
             let mut argv = vec![executable];
             argv.extend(args.iter().cloned());
@@ -2579,8 +2589,8 @@ async fn launch(
 async fn apps(conn: Connection) -> Result<()> {
     let udid = conn.target()?;
     on_device(move || {
-        with_tunnel(udid.as_deref(), &mut |net, rsd| {
-            let stream = open_service(net, rsd, SVC_INSTALLATION)?;
+        with_services(udid.as_deref(), Reach::Files, &mut |services| {
+            let stream = services.open(mobdev::SVC_INSTALLATION, None)?;
             let apps = mobdev::services::InstallationProxy::over(stream).browse()?;
             for app in &apps {
                 let text = |key| app.get(key).and_then(|v| v.as_string()).unwrap_or("-");
@@ -2710,9 +2720,6 @@ enum SymbolsCmd {
 /// The manifest's services, on their exact iOS 17+ names (measured on
 /// iPhone 13 / iOS 27.0). The crash reports, the staged files and the
 /// install channel all live behind them.
-const SVC_CRASH_COPY: &str = "com.apple.crashreportcopymobile.shim.remote";
-const SVC_AFC: &str = "com.apple.afc.shim.remote";
-const SVC_INSTALLATION: &str = "com.apple.mobile.installation_proxy.shim.remote";
 /// The debugger, in the manifest (measured iPhone 13 / iOS 27.0 at :64401).
 const SVC_DEBUGPROXY: &str = "com.apple.internal.dt.remote.debugproxy";
 /// The system symbols service, on its manifest port (measured iOS 27.0 at
@@ -3210,9 +3217,8 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
         DebugCmd::Attach { pid, conn } => {
             let udid = conn.target()?;
             on_device(move || {
-                with_tunnel(udid.as_deref(), &mut |net, rsd| {
-                    let conn = open_debug_service(net, rsd)?;
-                    let mut server = mobdev::services::DebugServer::new(conn);
+                with_services(udid.as_deref(), Reach::Developer, &mut |services| {
+                    let mut server = mobdev::services::DebugServer::new(services.debugserver()?);
                     server.set_max_packet_size()?;
                     server.attach_pid(pid)?;
                     println!("attached to {pid}");
@@ -3455,6 +3461,13 @@ fn with_tunnel(
     task: &mut dyn FnMut(&mut mobdev::tunnel::Net, &Rsd) -> XResult<()>,
 ) -> XResult<()> {
     let mut client = mobdev::Lockdown::connect(udid)?;
+    if client.os_version().0 < 17 {
+        return Err(Error::msg(format!(
+            "this needs the developer tunnel of iOS 17 and later, and {} runs iOS {}",
+            client.device_name(),
+            client.product_version()
+        )));
+    }
     let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
     let params = proxy.handshake()?;
     let mut net = mobdev::tunnel::Net::open(&params, proxy.into_stream())?;
@@ -3463,6 +3476,99 @@ fn with_tunnel(
     ];
     let services = mobdev::rsd::manifest(&mut net, params.server_rsd_port, peer_uuid)?;
     task(&mut net, &Rsd { services })
+}
+
+/// Where `xtool ddi import` keeps classic developer images, per iOS release.
+fn classic_ddi_dir() -> XResult<PathBuf> {
+    Ok(paths::cache()?.join("ddi/classic"))
+}
+
+/// The crash-report copy service, by lockdownd's name.
+const SVC_CRASH_COPY_LOCKDOWN: &str = "com.apple.crashreportcopymobile";
+
+/// A device's developer services: behind the tunnel on iOS 17 and later,
+/// straight from lockdownd before. Both answer the same protocols.
+enum Services<'a> {
+    Tunnel {
+        net: &'a mut mobdev::tunnel::Net,
+        rsd: &'a Rsd,
+    },
+    Lockdown(&'a mut mobdev::Lockdown),
+}
+
+impl Services<'_> {
+    /// Open a service by lockdownd's name. The tunnel serves the same one
+    /// under its `.shim.remote` name, past the RSD check-in.
+    fn open(
+        &mut self,
+        name: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> XResult<Box<dyn mobdev::afc::Duplex + '_>> {
+        match self {
+            Services::Tunnel { net, rsd } => {
+                let mut stream = open_service(net, rsd, &format!("{name}.shim.remote"))?;
+                if let Some(timeout) = timeout {
+                    stream.set_read_timeout(timeout);
+                }
+                Ok(Box::new(stream))
+            }
+            Services::Lockdown(client) => {
+                let mut stream = client.start_service(name, false)?;
+                stream.set_read_timeout(Some(
+                    timeout.unwrap_or(std::time::Duration::from_secs(30)),
+                ))?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
+
+    /// The debugserver: the tunnel's debug proxy, or lockdownd's own, which
+    /// answers once the developer image is mounted.
+    fn debugserver(&mut self) -> XResult<Box<dyn mobdev::afc::Duplex + '_>> {
+        match self {
+            Services::Tunnel { net, rsd } => Ok(Box::new(open_debug_service(net, rsd)?)),
+            Services::Lockdown(client) => Ok(Box::new(client.start_debugserver()?)),
+        }
+    }
+}
+
+/// What a command needs from the device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// AFC, installation_proxy and the crash copy: lockdownd serves them on
+    /// every release (measured on iOS 27.2.1, and faster than the tunnel,
+    /// which takes seconds to open).
+    Files,
+    /// debugserver and CoreDevice: behind the tunnel from iOS 17 on.
+    Developer,
+}
+
+/// Whether a command's services sit behind the tunnel: the developer ones on
+/// iOS 17 and later. `XTOOL_DEVICE_SERVICES=lockdown` or `=tunnel` decides
+/// instead.
+fn uses_tunnel(client: &mobdev::Lockdown, reach: Reach) -> bool {
+    match std::env::var("XTOOL_DEVICE_SERVICES").as_deref() {
+        Ok("lockdown") => false,
+        Ok("tunnel") => true,
+        _ => reach == Reach::Developer && client.os_version().0 >= 17,
+    }
+}
+
+/// Run `task` on a device's services, whichever way they are reached.
+fn with_services(
+    udid: Option<&str>,
+    reach: Reach,
+    task: &mut dyn FnMut(&mut Services<'_>) -> XResult<()>,
+) -> XResult<()> {
+    let mut client = mobdev::Lockdown::connect(udid)?;
+    if uses_tunnel(&client, reach) {
+        let udid = client.udid().to_owned();
+        drop(client);
+        return with_tunnel(Some(&udid), &mut |net, rsd| {
+            task(&mut Services::Tunnel { net, rsd })
+        });
+    }
+    task(&mut Services::Lockdown(&mut client))
 }
 
 fn open_debug_service<'a>(
@@ -3496,11 +3602,13 @@ fn open_service<'a>(
 /// The tunnel, the manifest, the crash-copy socket past its check-in gate,
 /// and one AFC task on it.
 fn with_crash_service(
-    task: &mut dyn FnMut(&mut mobdev::afc::Afc<'_>) -> XResult<()>,
+    task: &mut dyn FnMut(&mut mobdev::afc::Afc<&mut dyn mobdev::afc::Duplex>) -> XResult<()>,
 ) -> XResult<()> {
-    with_tunnel(None, &mut |net, rsd| {
-        let stream = open_service(net, rsd, SVC_CRASH_COPY)?;
-        task(&mut mobdev::afc::Afc::new(stream))
+    with_services(None, Reach::Files, &mut |services| {
+        let mut stream = services.open(SVC_CRASH_COPY_LOCKDOWN, None)?;
+        task(&mut mobdev::afc::Afc::new(
+            &mut *stream as &mut dyn mobdev::afc::Duplex,
+        ))
     })
 }
 
@@ -3565,8 +3673,35 @@ async fn ddi(cmd: DdiCmd) -> Result<()> {
             })
             .await
         }
+        DdiCmd::Import { path } => {
+            let input = sdk::Input::detect(&path)?;
+            let out = classic_ddi_dir()?;
+            let versions = sdk::import_device_support(&input, &out)?;
+            println!(
+                "developer images for iOS {} in {}",
+                versions.join(", "),
+                out.display()
+            );
+            Ok(())
+        }
         DdiCmd::Mount { image, signature } => {
             on_device(move || {
+                let image = match image {
+                    Some(image) => image,
+                    None => {
+                        let client = mobdev::Lockdown::connect(None)?;
+                        let version = client.product_version().to_owned();
+                        let dir = classic_ddi_dir()?;
+                        sdk::device_support_for(&dir, &version).ok_or_else(|| {
+                            Error::msg(format!(
+                                "no developer image for iOS {version} in {}; import an Xcode's \
+                                 with `xtool ddi import <Xcode .dmg/.xip/.app>`, or name one",
+                                dir.display()
+                            ))
+                        })?
+                    }
+                };
+                println!("mounting {}", image.display());
                 let bytes = std::fs::read(&image)
                     .map_err(|e| Error::msg(format!("cannot read {}: {e}", image.display())))?;
                 let signature_path = signature.unwrap_or_else(|| {

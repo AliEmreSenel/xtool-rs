@@ -1019,6 +1019,26 @@ impl<S: Read + Write> DebugServer<S> {
 
     /// ARM64 GPRs after a stop: 31 x registers, sp and pc, each 8 bytes.
     pub fn registers(&mut self) -> Result<Registers> {
+        // An armv7 device, iOS 10 at the latest, keeps 32-bit registers.
+        // debugserver names its CPU in qHostInfo: `cputype:12` is ARM.
+        let host = self.command("qHostInfo").unwrap_or_default();
+        if host.split(';').any(|field| field == "cputype:12") {
+            let bulk = self.command("g")?;
+            if !bulk.is_empty() {
+                return parse_arm32_registers(&bulk);
+            }
+            let mut reply = String::new();
+            for register in 0..16 {
+                let value = self.command(&format!("p{register:x}"))?;
+                if value.len() != 8 {
+                    return Err(Error::msg(format!(
+                        "debugserver refused ARM register {register}: {value}"
+                    )));
+                }
+                reply.push_str(&value);
+            }
+            return parse_arm32_registers(&reply);
+        }
         let bulk = self.command("g")?;
         if !bulk.is_empty() {
             return parse_registers(&bulk);
@@ -1036,6 +1056,30 @@ impl<S: Read + Write> DebugServer<S> {
         }
         parse_registers(&reply)
     }
+}
+
+/// ARM's r0-r15 are 32-bit little-endian values, cpsr and the VFP registers
+/// after them. They go where an ARM64 reader looks: r0-r12 in `x`, the link
+/// register r14 in `x[30]`, sp (r13) and pc (r15) in their own fields.
+fn parse_arm32_registers(reply: &str) -> Result<Registers> {
+    let bytes = hex::decode(reply)
+        .map_err(|_| Error::msg("debugserver returned a non-hex register file"))?;
+    if bytes.len() < 16 * 4 {
+        return Err(Error::msg(
+            "debugserver returned a truncated ARM register file",
+        ));
+    }
+    let r = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as u64;
+    let mut x = [0u64; 31];
+    for (i, slot) in x.iter_mut().enumerate().take(13) {
+        *slot = r(i);
+    }
+    x[30] = r(14);
+    Ok(Registers {
+        x,
+        sp: r(13),
+        pc: r(15),
+    })
 }
 
 /// ARM64 GPRs are 64-bit little-endian values; SIMD registers follow them.
@@ -1229,6 +1273,22 @@ impl<S: Write> Write for DebugServer<S> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_arm_register_file_reads_as_32_bit_words() {
+        let words: Vec<u32> = (0..17).map(|i| 0x1000 + i).collect();
+        let hex: String = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let regs = super::parse_arm32_registers(&hex).unwrap();
+        assert_eq!(regs.x[0], 0x1000);
+        assert_eq!(regs.x[12], 0x100c);
+        assert_eq!(regs.sp, 0x100d, "r13");
+        assert_eq!(regs.x[30], 0x100e, "lr, r14");
+        assert_eq!(regs.pc, 0x100f, "r15");
+    }
+
     use super::*;
 
     #[test]

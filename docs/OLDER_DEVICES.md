@@ -88,6 +88,40 @@ iOS 5 reads, beside the newer `files2` and `rules2`. Tests check the layout and
 the CMS. An ld64-linked armv7 binary signed here has every page hash checked by
 a separate verifier. The signature has not yet been run on an iOS 5 device.
 
+## Devices before iOS 17
+
+iOS 17 moved the developer services behind a tunnel. Older releases serve
+them straight from lockdownd, and xtool picks the path by the device's iOS
+version. Install, uninstall, `apps` and crash reports use lockdownd's own
+services on every release, since iOS 27 still answers them and they skip the
+tunnel's seconds of setup. Launching and attaching use the tunnel's
+debugger on iOS 17 and later, and lockdownd's debugserver before.
+
+The debugserver of an older device answers once the developer image of its
+release is mounted. Xcode carries those images for iOS up to 16:
+
+```sh
+xtool ddi import /path/to/Xcode_4.6.3.dmg
+# developer images for iOS 4.2, 4.3, 5.0, 5.1, 6.0, 6.1 (10B141) in ~/.cache/xtool/ddi/classic
+xtool ddi mount             # picks the image of the connected device's release
+xtool launch <installed-bundle-id>
+xtool debug attach <pid>    # armv7 registers are read as r0-r15
+```
+
+| Command | Before iOS 17 |
+| --- | --- |
+| `install`, `uninstall`, `apps`, `crash`, `logs` | lockdownd |
+| `launch`, `debug attach` | lockdownd's debugserver, with the image mounted |
+| `launch --console`, `debug server`, `debug lldb`, `symbols pull` | not carried; they need the tunnel |
+
+`XTOOL_DEVICE_SERVICES=lockdown` makes a current device take the older path.
+That is how it was checked on the iPhone 13 (iOS 27.2.1): app listing, crash
+listing and download, and a 40 MiB staged upload that read back byte for byte.
+iOS 27 serves no debugserver through lockdownd, so the lockdownd launch and
+attach have not run, and nothing on this page has yet run on a device older
+than iOS 17. Pairing an iOS 5 device also depends on its TLS 1.0, which the
+lockdown connection still allows.
+
 ## Limits
 
 - **No Swift.** The Swift runtime needs iOS 12 on arm64, which no armv7 device

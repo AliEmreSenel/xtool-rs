@@ -17,8 +17,12 @@
 
 use std::io::{Read, Write};
 
-use super::tunnel::Conn;
 use crate::{Error, Result};
+
+/// A stream AFC can run on, as a trait object: the tunnel's connection on
+/// iOS 17 and later, lockdownd's service socket before.
+pub trait Duplex: Read + Write {}
+impl<T: Read + Write> Duplex for T {}
 
 /// The header magic every packet starts with.
 const MAGIC: &[u8; 8] = b"CFA6LPAA";
@@ -103,15 +107,16 @@ fn path_and_nul(path: &str) -> Vec<u8> {
     request
 }
 
-/// An AFC conversation over one service connection.
-pub struct Afc<'a> {
-    stream: Conn<'a>,
+/// An AFC conversation over one service connection: the tunnel's, or
+/// lockdownd's on a device older than iOS 17. The packets are the same.
+pub struct Afc<S> {
+    stream: S,
     sequence: u64,
 }
 
-impl Afc<'_> {
+impl<S: Read + Write> Afc<S> {
     /// Take over a connected service stream.
-    pub fn new(stream: Conn<'_>) -> Afc<'_> {
+    pub fn new(stream: S) -> Afc<S> {
         Afc {
             stream,
             sequence: 0,

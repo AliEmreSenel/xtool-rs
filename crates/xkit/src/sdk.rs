@@ -652,6 +652,109 @@ impl Importer<'_> {
     }
 }
 
+/// Where an Xcode keeps the classic developer disk images, per iOS version:
+/// `DeviceSupport/<version>/DeveloperDiskImage.dmg` and its `.signature`.
+/// Xcodes up to 14 carry them, for iOS up to 16; the personalized images of
+/// iOS 17 and later are mounted with `xtool ddi mount-personalized`.
+const DEVICE_SUPPORT: &str = "Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/";
+
+/// The version directory and file name of a classic image's member, when
+/// `name` (as an archive spells it) is one.
+fn device_support_member(name: &str) -> Option<(&str, &str)> {
+    let rest = inside_developer(name).strip_prefix(DEVICE_SUPPORT)?;
+    let (version, file) = rest.split_once('/')?;
+    matches!(
+        file,
+        "DeveloperDiskImage.dmg" | "DeveloperDiskImage.dmg.signature"
+    )
+    .then_some((version, file))
+}
+
+/// Copy an Xcode's classic developer disk images into `out`, one directory
+/// per iOS version as Xcode names them (`5.1`, `6.1 (10B141)`), and return
+/// those names. Only the images and their signatures are read out of an
+/// archive.
+pub fn import_device_support(input: &Input, out: &Path) -> Result<Vec<String>> {
+    let wanted = |name: &str| device_support_member(name).is_some();
+    let stage = paths::cache()?.join("ddi-import-stage");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)?;
+    let names: Vec<String> = match input {
+        Input::Xip(path) => crate::xip::extract_matching(path, &stage, &wanted, |_, _| {})?,
+        Input::Dmg(path) => crate::dmg::extract_matching(path, &stage, &wanted, |_, _| {})?,
+        Input::App(app) => {
+            let dir = app.join(DEVICE_SUPPORT);
+            let mut names = Vec::new();
+            for version in std::fs::read_dir(&dir)
+                .map_err(|e| Error::msg(format!("cannot read {}: {e}", dir.display())))?
+                .flatten()
+            {
+                for file in ["DeveloperDiskImage.dmg", "DeveloperDiskImage.dmg.signature"] {
+                    let from = version.path().join(file);
+                    if from.is_file() {
+                        let name = format!(
+                            "Xcode.app/{DEVICE_SUPPORT}{}/{file}",
+                            version.file_name().to_string_lossy()
+                        );
+                        let to = stage.join(&name);
+                        std::fs::create_dir_all(to.parent().unwrap())?;
+                        std::fs::copy(&from, &to)?;
+                        names.push(name);
+                    }
+                }
+            }
+            names
+        }
+    };
+    let mut versions = Vec::new();
+    for name in &names {
+        let Some((version, file)) = device_support_member(name) else {
+            continue;
+        };
+        let dest = out.join(version);
+        std::fs::create_dir_all(&dest)?;
+        std::fs::copy(stage.join(name), dest.join(file))?;
+        if !versions.iter().any(|v| v == version) {
+            versions.push(version.to_owned());
+        }
+    }
+    std::fs::remove_dir_all(&stage)?;
+    versions.sort_by_key(|v| version_key(v.split(' ').next().unwrap_or(v)));
+    if versions.is_empty() {
+        return Err(Error::msg(
+            "this Xcode carries no classic developer disk images (Xcode 15 and later have none)",
+        ));
+    }
+    Ok(versions)
+}
+
+/// The classic image in `dir` for a device running `version` (`5.1.1`):
+/// Xcode's directory for its major and minor release, `5.1` or a build-named
+/// `6.1 (10B141)`.
+pub fn device_support_for(dir: &Path, version: &str) -> Option<PathBuf> {
+    let mut parts = version.split('.');
+    let release = format!(
+        "{}.{}",
+        parts.next().unwrap_or("0"),
+        parts.next().unwrap_or("0")
+    );
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            name.as_deref().is_some_and(|name| {
+                name == version || name == release || name.starts_with(&format!("{release} ("))
+            })
+        })
+        .map(|path| path.join("DeveloperDiskImage.dmg"))
+        .filter(|image| image.is_file())
+        .collect();
+    found.sort();
+    found.pop()
+}
+
 /// The path inside the app bundle, with the archive's `Xcode.app/` prefix gone
 /// — the name [`is_wanted`] reads.
 fn inside_developer(name: &str) -> &str {
@@ -1014,6 +1117,33 @@ pub fn sdk_for_listing(bundle: &Path, version: &str) -> Option<String> {
 #[cfg(test)]
 mod arch_tests {
     use super::*;
+
+    #[test]
+    fn classic_images_are_named_by_their_release() {
+        assert_eq!(
+            device_support_member(
+                "Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/6.1 (10B141)/DeveloperDiskImage.dmg"
+            ),
+            Some(("6.1 (10B141)", "DeveloperDiskImage.dmg"))
+        );
+        assert!(device_support_member(
+            "Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/5.1/Symbols/x"
+        )
+        .is_none());
+        let dir = tempfile::tempdir().unwrap();
+        for release in ["5.0", "5.1", "6.1 (10B141)"] {
+            std::fs::create_dir_all(dir.path().join(release)).unwrap();
+            std::fs::write(dir.path().join(release).join("DeveloperDiskImage.dmg"), b"").unwrap();
+        }
+        let found = |v| device_support_for(dir.path(), v).map(|p| p.parent().unwrap().to_owned());
+        assert_eq!(
+            found("5.1.1"),
+            Some(dir.path().join("5.1")),
+            "an iPad 1's 5.1.1"
+        );
+        assert_eq!(found("6.1.3"), Some(dir.path().join("6.1 (10B141)")));
+        assert_eq!(found("7.0"), None);
+    }
 
     #[test]
     fn tbd_stubs_name_their_architectures_either_way() {

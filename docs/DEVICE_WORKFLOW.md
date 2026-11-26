@@ -48,6 +48,12 @@ Installation requests use the developer package type, allowing an update to
 replace a running development app immediately instead of waiting in iOS's
 background update queue.
 
+Install, uninstall, app listing and crash reports go through lockdownd's own
+AFC and installation_proxy, which every iOS release serves. On iOS 27.2.1 a
+40 MiB staged upload and its readback take 2.3 s end to end this way. Through
+the tunnel's shims of the same services, the same steps take 7.5 s, most of it
+opening the tunnel. `XTOOL_DEVICE_SERVICES=tunnel` takes that path.
+
 Files cross the userspace tunnel at about 30 MB/s in each direction. Each
 AFC request waits for its answer, so the request size sets how many round
 trips a file costs. Each connection's TCP buffer is the window that keeps a
@@ -76,6 +82,10 @@ not treated as an identity signature for installation.
 xtool ddi status
 xtool ddi mount-personalized /path/to/Restore
 ```
+
+A device before iOS 17 mounts the classic image of its release instead:
+`xtool ddi import` copies them out of an Xcode, and `xtool ddi mount` picks
+the device's. See [building for older devices](OLDER_DEVICES.md#devices-before-ios-17).
 
 The directory must contain Apple's `BuildManifest.plist` and the image and
 trust-cache files named by its matching board/chip identity. xtool checks
