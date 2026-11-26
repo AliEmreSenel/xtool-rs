@@ -3755,7 +3755,14 @@ impl<'a> Context<'a> {
         let dir = work.join("Scripts");
         std::fs::create_dir_all(&dir)?;
         let file = dir.join(format!("{}-{}.sh", self.scripts, module_name(name)));
-        std::fs::write(&file, host_tool_paths(script, &self.bin))
+        let mut env = self.script_env(settings, layout, work, true);
+        env.extend(extra.iter().cloned());
+        let text = case_paths(
+            &host_tool_paths(script, &self.bin),
+            settings.src_root(),
+            &env,
+        );
+        std::fs::write(&file, text)
             .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
         // The script runs in the project's own source root, so its file
         // is named by an absolute path: the shell resolves it from that
@@ -3765,8 +3772,6 @@ impl<'a> Context<'a> {
         // Xcode creates the script's `DERIVED_FILE_DIR` before it runs, and
         // CocoaPods' Check prebuild copies its checksum there.
         std::fs::create_dir_all(work.join("Generated"))?;
-        let mut env = self.script_env(settings, layout, work, true);
-        env.extend(extra.iter().cloned());
         let mut cmd = Command::new("/bin/sh");
         cmd.arg(&file).current_dir(settings.src_root()).envs(env);
         tracing::info!("running script phase `{name}`");
@@ -5545,6 +5550,100 @@ fn host_tool_paths(script: &str, bin: &Path) -> String {
     text
 }
 
+/// A script's paths spelled the way the filesystem carries them. Xcode runs
+/// scripts on macOS, whose filesystem is case-insensitive: VLC's strings
+/// phase runs `python3 Buildsystem/tools/update_strings.py` years after the
+/// tree renamed the folder `Tools`, and macOS answers it. Linux answers "no
+/// such file". Each word of the script that names a path - from the script's
+/// directory, from `/`, or from a `$VAR`/`${VAR}` the script's environment
+/// answers - is walked one component at a time, and a component the
+/// filesystem carries only in another case takes the filesystem's spelling.
+/// A component no spelling answers - a file the script is to create - ends
+/// the walk, and the rest of the word stands as written.
+fn case_paths(script: &str, root: &Path, env: &BTreeMap<String, String>) -> String {
+    let is_break = |c: char| c.is_whitespace() || "\"'`;|&<>()=".contains(c);
+    let mut out = String::with_capacity(script.len());
+    let mut rest = script;
+    while let Some(start) = rest.find(|c: char| !is_break(c)) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(is_break).unwrap_or(rest.len());
+        let word = &rest[..end];
+        out.push_str(&case_path_word(word, root, env).unwrap_or_else(|| word.to_owned()));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One word of a script with its path's components in the filesystem's
+/// case, or `None` when the word names no path or names it as it stands.
+fn case_path_word(word: &str, root: &Path, env: &BTreeMap<String, String>) -> Option<String> {
+    let (prefix, base, literal) = if let Some(var) = word.strip_prefix('$') {
+        let (name, after) = match var.strip_prefix('{') {
+            Some(braced) => {
+                let close = braced.find('}')?;
+                (&braced[..close], &braced[close + 1..])
+            }
+            None => {
+                let len = var
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(var.len());
+                (&var[..len], &var[len..])
+            }
+        };
+        let literal = after.strip_prefix('/')?;
+        let base = PathBuf::from(env.get(name)?);
+        (&word[..word.len() - literal.len()], base, literal)
+    } else if let Some(literal) = word.strip_prefix('/') {
+        ("/", PathBuf::from("/"), literal)
+    } else if word.contains('/') && !word.starts_with('~') && !word.contains("://") {
+        ("", root.to_path_buf(), word)
+    } else {
+        return None;
+    };
+    // The part of the word the filesystem can answer: up to a variable, a
+    // glob or an escape the shell expands.
+    let cut = literal
+        .find(|c: char| "$*?[\\".contains(c))
+        .unwrap_or(literal.len());
+    let (literal, tail) = literal.split_at(cut);
+    let mut dir = base;
+    let mut changed = false;
+    let mut parts: Vec<String> = Vec::new();
+    let mut components = literal.split('/');
+    for part in components.by_ref() {
+        if part.is_empty() || part == "." || part == ".." {
+            dir.push(part);
+            parts.push(part.to_owned());
+            continue;
+        }
+        if dir.join(part).symlink_metadata().is_ok() {
+            dir.push(part);
+            parts.push(part.to_owned());
+            continue;
+        }
+        let wanted = part.to_lowercase();
+        let mut found: Vec<String> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.to_lowercase() == wanted)
+            .collect();
+        found.sort();
+        let Some(name) = found.into_iter().next() else {
+            parts.push(part.to_owned());
+            break;
+        };
+        dir.push(&name);
+        parts.push(name);
+        changed = true;
+    }
+    parts.extend(components.map(str::to_owned));
+    changed.then(|| format!("{prefix}{}{tail}", parts.join("/")))
+}
+
 /// The host linker cannot link Mach-O, so name the SDK linker on link jobs.
 /// Compile-only probes must not receive -fuse-ld under -Werror.
 fn clang_shim(
@@ -6475,6 +6574,31 @@ mod tests {
         // A tool the build does not carry keeps its path: the script runs the
         // host's, and its absence is the script's own failure.
         assert!(text.contains("/usr/bin/python3"), "{text}");
+    }
+
+    /// VLC's strings phase names `Buildsystem/tools` for the folder its tree
+    /// carries as `Buildsystem/Tools`; macOS answers either spelling.
+    #[test]
+    fn a_scripts_paths_take_the_filesystems_case() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path();
+        std::fs::create_dir_all(src.join("Buildsystem/Tools")).unwrap();
+        std::fs::write(src.join("Buildsystem/Tools/update_strings.py"), "").unwrap();
+        std::fs::create_dir_all(src.join("Resources/en.lproj")).unwrap();
+        let env = BTreeMap::from([("SRCROOT".to_owned(), src.display().to_string())]);
+        let text = case_paths(
+            "python3 Buildsystem/tools/update_strings.py Resources/en.lproj/Localizable.strings\n\
+             \"${SRCROOT}/buildsystem/tools/update_strings.py\" $SRCROOT/BuildSystem/Out/new.txt\n\
+             curl https://example.com/buildsystem/tools ./resources/*.strings\n",
+            src,
+            &env,
+        );
+        assert_eq!(
+            text,
+            "python3 Buildsystem/Tools/update_strings.py Resources/en.lproj/Localizable.strings\n\
+             \"${SRCROOT}/Buildsystem/Tools/update_strings.py\" $SRCROOT/Buildsystem/Out/new.txt\n\
+             curl https://example.com/buildsystem/tools ./Resources/*.strings\n"
+        );
     }
 
     #[test]
