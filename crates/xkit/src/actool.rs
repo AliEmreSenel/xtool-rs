@@ -686,7 +686,11 @@ pub fn run(args: &[String]) -> Result<()> {
         } else {
             "main"
         };
-        write_asset_symbols(Path::new(path), &inputs, bundle, &file)?;
+        let backwards = args
+            .iter()
+            .any(|arg| arg == "--generate-asset-symbol-backwards-deployment-support")
+            || needs_backwards_symbols(min_os);
+        write_asset_symbols(Path::new(path), &inputs, bundle, &file, backwards)?;
     }
     Ok(())
 }
@@ -799,8 +803,9 @@ pub fn write_asset_symbols(
     catalogs: &[impl AsRef<Path>],
     bundle: &str,
     store: &Path,
+    backwards: bool,
 ) -> Result<()> {
-    let text = swift_asset_symbols(catalogs, bundle);
+    let text = swift_asset_symbols(catalogs, bundle, backwards);
     let write = |path: &Path| -> Result<()> {
         std::fs::create_dir_all(
             path.parent()
@@ -860,11 +865,62 @@ pub fn write_asset_symbols(
     Ok(())
 }
 
+/// Whether a target that deploys to `version` needs the asset symbols'
+/// backwards deployment support: `ImageResource` and the initializers that
+/// take one arrived in iOS 17.
+pub fn needs_backwards_symbols(version: &str) -> bool {
+    version
+        .split('.')
+        .next()
+        .and_then(|major| major.trim().parse::<u32>().ok())
+        .is_some_and(|major| major < 17)
+}
+
+/// Xcode's "Backwards Deployment Support" for asset symbols: an
+/// `ImageResource` of the module's own, which the generated members are
+/// of, and the `UIImage` and SwiftUI `Image` initializers that take it.
+/// A target that deploys before iOS 17 reads `UIImage(resource: .name)`
+/// and `Image(.name)` through these: the SDK's own arrive in iOS 17.
+const BACKWARDS_SUPPORT: &str = r#"
+// MARK: - Backwards Deployment Support -
+
+/// An asset catalog image resource, for a deployment before the SDK's.
+struct ImageResource: Swift.Hashable, Swift.Sendable {
+    /// The asset catalog image's name.
+    fileprivate let name: Swift.String
+
+    /// The bundle whose asset catalog holds the image.
+    fileprivate let bundle: Foundation.Bundle
+
+    init(name: Swift.String, bundle: Foundation.Bundle) {
+        self.name = name
+        self.bundle = bundle
+    }
+}
+
+extension UIKit.UIImage {
+    /// Initialize a `UIImage` with an image resource.
+    convenience init(resource: ImageResource) {
+        self.init(named: resource.name, in: resource.bundle, compatibleWith: nil)!
+    }
+}
+
+@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
+extension SwiftUI.Image {
+    /// Initialize an `Image` with an image resource.
+    init(_ resource: ImageResource) {
+        self.init(resource.name, bundle: resource.bundle)
+    }
+}
+"#;
+
 /// The Swift of the generated asset symbols: the UIImage members Xcode
 /// writes ungated and the SwiftUI ones gated to where `ImageResource`
 /// exists, the image lookup riding the accessors' bundle - `.main` for a
-/// target built into an app, `.module` for a package's resources.
-pub fn swift_asset_symbols(catalogs: &[impl AsRef<Path>], bundle: &str) -> String {
+/// target built into an app, `.module` for a package's resources. With
+/// `backwards`, the members are of the module's own `ImageResource`,
+/// which [`BACKWARDS_SUPPORT`] declares, and are not gated.
+pub fn swift_asset_symbols(catalogs: &[impl AsRef<Path>], bundle: &str, backwards: bool) -> String {
     let mut images: BTreeMap<(String, String), String> = BTreeMap::new();
     for catalog in catalogs {
         // A namespace folder's type nesting the member, and its name in
@@ -907,7 +963,7 @@ pub fn swift_asset_symbols(catalogs: &[impl AsRef<Path>], bundle: &str) -> Strin
             }
         }
     }
-    let mut out = String::from("import SwiftUI\nimport UIKit\n\n");
+    let mut out = String::from("import Foundation\nimport SwiftUI\nimport UIKit\n\n");
     emit_symbols(
         &mut out,
         "UIImage",
@@ -921,7 +977,11 @@ pub fn swift_asset_symbols(catalogs: &[impl AsRef<Path>], bundle: &str) -> Strin
     emit_symbols(
         &mut out,
         "ImageResource",
-        "@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, visionOS 1.0, *)\n",
+        if backwards {
+            ""
+        } else {
+            "@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, visionOS 1.0, *)\n"
+        },
         &|id, runtime| {
             format!(
                 "    static var {id}: ImageResource {{ \
@@ -930,6 +990,9 @@ pub fn swift_asset_symbols(catalogs: &[impl AsRef<Path>], bundle: &str) -> Strin
         },
         &images,
     );
+    if backwards {
+        out.push_str(BACKWARDS_SUPPORT);
+    }
     out
 }
 
@@ -1813,6 +1876,30 @@ mod tests {
             text.contains("bundle: .module"),
             "a package's resources ride no .module: {text}"
         );
+    }
+
+    /// Signal deploys to iOS 15 and reads `UIImage(resource: .visible)`:
+    /// the members are of the module's own `ImageResource` there, ungated,
+    /// and the file declares the initializers that take one.
+    #[test]
+    fn a_target_before_ios_17_takes_the_backwards_deployment_support() {
+        assert!(needs_backwards_symbols("15.0"));
+        assert!(needs_backwards_symbols("16"));
+        assert!(!needs_backwards_symbols("17.0"));
+        assert!(!needs_backwards_symbols("27.1"));
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("Assets.xcassets");
+        std::fs::create_dir_all(catalog.join("visible.imageset")).unwrap();
+        let backwards = swift_asset_symbols(std::slice::from_ref(&catalog), "main", true);
+        assert!(backwards.contains("struct ImageResource: Swift.Hashable, Swift.Sendable {"));
+        assert!(backwards.contains("convenience init(resource: ImageResource) {"));
+        assert!(!backwards.contains("@available(iOS 17.0"), "{backwards}");
+        assert!(backwards.contains(
+            "static var visible: ImageResource { ImageResource(name: \"visible\", bundle: .main) }"
+        ));
+        let current = swift_asset_symbols(&[catalog], "main", false);
+        assert!(!current.contains("struct ImageResource"));
+        assert!(current.contains("@available(iOS 17.0"));
     }
 
     #[test]

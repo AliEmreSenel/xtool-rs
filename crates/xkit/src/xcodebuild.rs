@@ -3687,7 +3687,17 @@ impl<'a> Context<'a> {
         if catalogs.is_empty() {
             return Ok(None);
         }
-        let text = crate::actool::swift_asset_symbols(&catalogs, "main");
+        // A target that deploys before iOS 17 takes Xcode's backwards
+        // deployment support, unless its settings turn it off.
+        let backwards = match settings
+            .get("ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOL_BACKWARDS_DEPLOYMENT_SUPPORT")
+            .as_deref()
+        {
+            Some("YES") => true,
+            Some("NO") => false,
+            _ => crate::actool::needs_backwards_symbols(&settings.deployment_target()),
+        };
+        let text = crate::actool::swift_asset_symbols(&catalogs, "main", backwards);
         let path = work.join("DerivedSources/GeneratedAssetSymbols.swift");
         std::fs::create_dir_all(
             path.parent()
