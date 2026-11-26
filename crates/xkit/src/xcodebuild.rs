@@ -2408,29 +2408,7 @@ impl<'a> Context<'a> {
             Some(name) => module_names.insert(name),
             None => true,
         });
-        // The same object built for two packages enters a link once. Its name
-        // is its source file, and two modules can name a file the same, so
-        // the module's build directory joins the key: a shared dependency
-        // leaves that pair in every scratch that builds it, and the first
-        // path answers. The debug info writes each scratch's paths into the
-        // object, so its bytes, and its size, are not equal across scratches.
-        flags.objects.sort();
-        let mut code: BTreeSet<(String, String)> = BTreeSet::new();
-        flags.objects.retain(|object| {
-            let name = object
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let module = object
-                .ancestors()
-                .find_map(|dir| {
-                    let name = dir.file_name()?.to_string_lossy().into_owned();
-                    name.ends_with("-t.build").then_some(name)
-                })
-                .unwrap_or_default();
-            code.insert((module, name))
-        });
+        dedup_objects(&mut flags.objects);
         Ok(flags)
     }
 
@@ -5893,6 +5871,38 @@ fn collect_module_maps(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Let the same object built for two packages enter a link once. Its name
+/// is its source file, and two modules can name a file the same, so the
+/// module's build directory joins the key: a shared dependency leaves that
+/// pair in every scratch that builds it, and the first path answers. The
+/// debug info writes each scratch's paths into the object, so its bytes, and
+/// its size, are not equal across scratches.
+///
+/// The module's directory is the nearest that ends in `.build`: SwiftBuild's
+/// `<Target>-t.build` and the native build system's `<Target>.build` both.
+/// Keyed by the file name alone, LibSignalClient's `Utils.swift.o` answered
+/// for every package's `Utils.swift.o`, and its code left the link.
+fn dedup_objects(objects: &mut Vec<PathBuf>) {
+    objects.sort();
+    let mut code: BTreeSet<(String, String)> = BTreeSet::new();
+    objects.retain(|object| {
+        let name = object
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let module = object
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| {
+                let name = dir.file_name()?.to_string_lossy().into_owned();
+                name.ends_with(".build").then_some(name)
+            })
+            .unwrap_or_default();
+        code.insert((module, name))
+    });
+}
+
 /// The objects under one directory, keyed by the `.build` directory that
 /// names the target they were compiled for: the code a package's build made,
 /// module by module.
@@ -6706,6 +6716,38 @@ mod tests {
         // The tree carrying the umbrella answers the module.
         std::fs::write(root.path().join("MediaKit.h"), "").unwrap();
         assert!(!declares_missing_umbrella(&map));
+    }
+
+    /// One module's object enters a link once, however many scratches built
+    /// it; two modules' objects of one name both do, in either layout.
+    #[test]
+    fn package_objects_are_one_per_module_and_file() {
+        let objects =
+            |paths: &[&str]| -> Vec<PathBuf> { paths.iter().map(PathBuf::from).collect() };
+        let mut native = objects(&[
+            "/b/ringrtc/arm64-apple-ios/debug/SignalRingRTC.build/Logging.swift.o",
+            "/b/cocoalumberjack/arm64-apple-ios/debug/Logging.build/Logging.swift.o",
+            "/b/libsignal/arm64-apple-ios/debug/LibSignalClient.build/Utils.swift.o",
+            "/b/grdb/arm64-apple-ios/debug/GRDB.build/Utils.swift.o",
+            "/b/other/arm64-apple-ios/debug/Logging.build/Logging.swift.o",
+        ]);
+        dedup_objects(&mut native);
+        assert_eq!(
+            native,
+            objects(&[
+                "/b/cocoalumberjack/arm64-apple-ios/debug/Logging.build/Logging.swift.o",
+                "/b/grdb/arm64-apple-ios/debug/GRDB.build/Utils.swift.o",
+                "/b/libsignal/arm64-apple-ios/debug/LibSignalClient.build/Utils.swift.o",
+                "/b/ringrtc/arm64-apple-ios/debug/SignalRingRTC.build/Logging.swift.o",
+            ])
+        );
+        let mut swiftbuild = objects(&[
+            "/b/x/out/Intermediates.noindex/X.build/Debug-iphoneos/A-t.build/Objects-normal/arm64/U.o",
+            "/b/y/out/Intermediates.noindex/Y.build/Debug-iphoneos/A-t.build/Objects-normal/arm64/U.o",
+            "/b/y/out/Intermediates.noindex/Y.build/Debug-iphoneos/B-t.build/Objects-normal/arm64/U.o",
+        ]);
+        dedup_objects(&mut swiftbuild);
+        assert_eq!(swiftbuild.len(), 2);
     }
 
     /// The native build's maps: a C target's beside its objects, a Swift
