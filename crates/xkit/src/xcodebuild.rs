@@ -4428,6 +4428,9 @@ impl Job<'_> {
             cmd.arg("-include").arg(header);
         }
         cmd.arg("-c").arg(&source.path).arg("-o").arg(&object);
+        if self.extension_api_only() {
+            cmd.arg("-fapplication-extension");
+        }
         // The C dialect is a C setting; ARC is only read by Objective-C, and
         // clang warns about it elsewhere.
         if matches!(source.kind, FileType::C | FileType::ObjC) {
@@ -4709,6 +4712,13 @@ impl Job<'_> {
         }
         if let Some(header) = self.settings.bridging_header() {
             cmd.arg("-import-objc-header").arg(header);
+        }
+        // Code built for an extension's process checks its availability as
+        // an extension: Signal's SignalServiceKit guards an iOS 16 property
+        // with `#available(iOSApplicationExtension 16.0, *)`, which the
+        // compiler answers only in this mode, and a 15.0 target fails it.
+        if self.extension_api_only() {
+            cmd.arg("-application-extension");
         }
         // Xcode hands the embedded clang importer the target's prefix
         // header, so the macros it declares answer the C headers the module
@@ -5321,10 +5331,23 @@ impl Job<'_> {
             cmd.arg("-Xlinker")
                 .arg("-e")
                 .arg("-Xlinker")
-                .arg("_NSExtensionMain")
-                .arg("-Xlinker")
-                .arg("-application_extension");
+                .arg("_NSExtensionMain");
         }
+        if self.extension_api_only() {
+            cmd.arg("-Xlinker").arg("-application_extension");
+        }
+    }
+
+    /// Whether the target is built to load in an app extension's process:
+    /// `APPLICATION_EXTENSION_API_ONLY`, which Xcode's app-extension product
+    /// type turns on and a framework an extension links - SignalServiceKit -
+    /// sets itself. Its compiles and its link then hold it to the API an
+    /// extension may use, the way Xcode's do.
+    fn extension_api_only(&self) -> bool {
+        self.settings.flag(
+            "APPLICATION_EXTENSION_API_ONLY",
+            self.kind == TargetKind::AppExtension,
+        )
     }
 
     /// What the frameworks phase links, as linker arguments.
