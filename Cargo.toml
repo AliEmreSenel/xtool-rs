@@ -70,16 +70,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.dev]
-# The 13 binaries share one library, so full per-binary debuginfo would cost
-# ~180 MB each in the target directory. Line tables keep backtraces and
-# stepping for the dev loop; the release build carries the full symbols.
+# Line tables keep backtraces and stepping usable in the dev loop without the
+# hundreds of megabytes full debug info costs for this much code.
 debug = "line-tables-only"
 
 [profile.release]
-# The tool binaries are thin wrappers that each link the whole program, so
-# build time is spent once to keep all 13 small: fat LTO drops what a given
-# entry point never reaches, one codegen unit maximises that dedup, and
-# abort unwinding removes the landing pads no CLI path catches.
+# One small binary: fat LTO and a single codegen unit drop the code no command
+# reaches, abort unwinding removes the landing pads no CLI path catches, and
+# the symbols are stripped.
 lto = "fat"
 codegen-units = 1
 opt-level = "s"

@@ -1,6 +1,8 @@
 # Build output
 /target
 **/target
+/.target/
+target-release/
 Package.swift.build/
 .build/
 
@@ -10,8 +12,11 @@ Package.swift.build/
 *.ipa
 *.app
 
-# SwiftPM
+# SwiftPM and Swift build side products
 .swiftpm/
+*.swiftsourceinfo
+*.swiftmodule
+*.swiftdoc
 
 # Editors
 .idea/
@@ -38,10 +43,3 @@ identities/
 /anisette-macos/
 /lockdown/
 
-*.swiftsourceinfo
-*.swiftmodule
-*.swiftdoc
-target-release/
-
-# The gate runs target dir
-/.target/
