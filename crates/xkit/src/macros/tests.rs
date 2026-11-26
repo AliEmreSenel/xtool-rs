@@ -540,3 +540,121 @@ fn a_computed_entity_property_stands_beside_its_property() {
         .as_str()
         .is_some());
 }
+
+#[test]
+fn a_tip_parameter_keeps_its_value_in_tipkits_store() {
+    let decl = "@Parameter(.transient)\n    static var count: Int = 0";
+    let attribute = "@Parameter(.transient)\n    ";
+    assert_eq!(
+        expand("TipKitMacros", "ParameterMacro", "peer", attribute, decl),
+        "static let $count: TipKit.Tips.Parameter<Int> = TipKit.Tips.Parameter(Self.self, \"count\", 0, .transient)"
+    );
+    assert_eq!(
+        expand("TipKitMacros", "ParameterMacro", "accessor", attribute, decl),
+        "{\n    get {\n        $count.wrappedValue\n    }\n    set {\n        var parameter = $count\n        parameter.wrappedValue = newValue\n    }\n}"
+    );
+}
+
+/// The compiler's request to expand a freestanding expression macro.
+fn freestanding(module: &str, ty: &str, source: &str) -> Value {
+    json!({"expandFreestandingMacro": {
+        "macro": {"moduleName": module, "typeName": ty, "name": "x"},
+        "macroRole": "expression",
+        "discriminator": "$s1v3fooyyF4RulefMf_",
+        "syntax": {"kind": "expression", "source": source, "location": location()},
+        "lexicalContext": [],
+    }})
+}
+
+/// Whether the toolchain's Foundation macros are here to build predicates:
+/// a machine without a Swift toolchain skips the tests that need them.
+fn foundation_macros() -> bool {
+    let found = xkit_toolchain_has_foundation_macros();
+    if !found {
+        eprintln!("skipping: no Swift toolchain with Foundation macros");
+    }
+    found
+}
+
+fn xkit_toolchain_has_foundation_macros() -> bool {
+    crate::toolchain::swift_binary()
+        .and_then(|swift| crate::toolchain::driver(&swift, "swiftc"))
+        .ok()
+        .and_then(|swiftc| swiftc.parent()?.parent().map(|p| p.to_path_buf()))
+        .is_some_and(|prefix| {
+            prefix
+                .join("lib/swift/host/plugins/libFoundationMacros.so")
+                .is_file()
+        })
+}
+
+#[test]
+fn foundations_macros_name_the_sdks_module() {
+    if !foundation_macros() {
+        return;
+    }
+    let reply = exchange(&[freestanding(
+        "FoundationMacros",
+        "PredicateMacro",
+        "#Predicate<Item> { $0.name.localizedStandardContains(text) && $0.count > 3 }",
+    )]);
+    let source = expanded(&reply[0]);
+    assert!(!source.contains("FoundationEssentials"), "{source}");
+    assert!(
+        source.starts_with("Foundation.Predicate<Item>("),
+        "{source}"
+    );
+    assert!(
+        source.contains("PredicateExpressions.build_localizedStandardContains(PredicateExpressions.Foundation::build_KeyPath("),
+        "{source}"
+    );
+    assert!(!source.contains("__xtoolPredicate"), "{source}");
+}
+
+#[test]
+fn a_tip_rule_is_the_predicate_its_body_builds() {
+    if !foundation_macros() {
+        return;
+    }
+    let reply = exchange(&[freestanding(
+        "TipKitMacros",
+        "RuleMacro",
+        "#Rule(Self.didView) { $0.donations.donatedWithin(.week).count >= 3 }",
+    )]);
+    let source = expanded(&reply[0]);
+    assert!(
+        source.starts_with("TipKit.Tips.Rule(Self.didView, {"),
+        "{source}"
+    );
+    assert!(
+        source.contains("PredicateExpressions.build_donatedWithin(PredicateExpressions.Foundation::build_KeyPath(root: PredicateExpressions.Foundation::build_Arg($0), keyPath: \\.donations), .week)")
+            || source.contains("build_donatedWithin("),
+        "{source}"
+    );
+    assert!(!source.contains("__xtoolPredicate"), "{source}");
+    // Two inputs are two rules.
+    let reply = exchange(&[freestanding(
+        "TipKitMacros",
+        "RuleMacro",
+        "#Rule(Self.$a, Self.$b) { $0 && $1 }",
+    )]);
+    assert!(reply[0]["expandMacroResult"]["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("one parameter or event"));
+}
+
+#[test]
+fn the_server_script_names_the_toolchain() {
+    assert_eq!(
+        super::server_script(
+            std::path::Path::new("/opt/xtool/bin/xtool"),
+            Some(std::path::Path::new("/usr/bin/swift"))
+        ),
+        "#!/bin/sh\nXTOOL_SWIFT='/usr/bin/swift'\nexport XTOOL_SWIFT\nexec '/opt/xtool/bin/xtool' __swift-plugin-server \"$@\"\n"
+    );
+    assert_eq!(
+        super::server_script(std::path::Path::new("/home/me/it's/xtool"), None),
+        "#!/bin/sh\nexec '/home/me/it'\\''s/xtool' __swift-plugin-server \"$@\"\n"
+    );
+}

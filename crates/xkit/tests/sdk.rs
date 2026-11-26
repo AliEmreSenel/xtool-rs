@@ -576,7 +576,10 @@ fn assert_macro_server(platform_dir: &Path) {
     let server = platform_dir.join("Developer/usr/bin/swift-plugin-server");
     assert_eq!(
         std::fs::read_to_string(&server).unwrap(),
-        xkit::macros::server_script(&std::env::current_exe().unwrap())
+        xkit::macros::server_script(
+            &std::env::current_exe().unwrap(),
+            xkit::toolchain::swift_binary().ok().as_deref()
+        )
     );
     assert_eq!(
         std::fs::metadata(&server).unwrap().permissions().mode() & 0o111,

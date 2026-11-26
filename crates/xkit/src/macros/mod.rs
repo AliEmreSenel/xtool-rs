@@ -17,9 +17,12 @@
 
 mod animatable;
 mod appintents;
+mod foundation;
+mod predicate;
 mod swiftdata;
 mod swiftui;
 pub mod syntax;
+mod tipkit;
 
 use std::io::{Read, Write};
 
@@ -28,18 +31,29 @@ use serde_json::{json, Value};
 /// The hidden `xtool` command that serves the compiler.
 pub const SERVER_COMMAND: &str = "__swift-plugin-server";
 
-/// The `swift-plugin-server` script that runs `exe`'s server.
-pub fn server_script(exe: &std::path::Path) -> String {
-    let exe = exe.to_string_lossy().replace('\'', "'\\''");
-    format!("#!/bin/sh\nexec '{exe}' {SERVER_COMMAND} \"$@\"\n")
+/// The `swift-plugin-server` script that runs `exe`'s server. The
+/// compiler starts the server with an empty environment, so the script
+/// names the Swift toolchain, whose own plugin server answers Foundation's
+/// macros.
+pub fn server_script(exe: &std::path::Path, swift: Option<&std::path::Path>) -> String {
+    let quote = |path: &std::path::Path| path.to_string_lossy().replace('\'', "'\\''");
+    let toolchain = swift
+        .map(|swift| format!("XTOOL_SWIFT='{}'\nexport XTOOL_SWIFT\n", quote(swift)))
+        .unwrap_or_default();
+    format!(
+        "#!/bin/sh\n{toolchain}exec '{}' {SERVER_COMMAND} \"$@\"\n",
+        quote(exe)
+    )
 }
 
 /// The macro modules this server answers.
-pub const MODULES: [&str; 4] = [
+pub const MODULES: [&str; 6] = [
     "AppIntentsMacros",
+    "FoundationMacros",
     "PreviewsMacros",
     "SwiftDataMacros",
     "SwiftUIMacros",
+    "TipKitMacros",
 ];
 
 /// The plugin protocol version this server speaks: swift-syntax's current,
@@ -156,12 +170,23 @@ fn handle(message: &Value) -> Value {
                 }})
             }
         }
-        "expandFreestandingMacro" => expand(request(body, &body["syntax"], None)),
-        "expandAttachedMacro" => expand(request(
-            body,
-            &body["attributeSyntax"],
-            Some(&body["declSyntax"]),
-        )),
+        "expandFreestandingMacro" | "expandAttachedMacro" => {
+            let req = match kind.as_str() {
+                "expandFreestandingMacro" => request(body, &body["syntax"], None),
+                _ => request(body, &body["attributeSyntax"], Some(&body["declSyntax"])),
+            };
+            match (req.module.as_str(), req.type_name.as_str()) {
+                ("FoundationMacros", _) => foundation::forward(message, &req.file, req.offset),
+                ("TipKitMacros", "RuleMacro") => match tipkit::rule(&req) {
+                    Ok(rule) => json!({"expandMacroResult": {
+                        "expandedSource": rule,
+                        "diagnostics": [],
+                    }}),
+                    Err(reply) => reply,
+                },
+                _ => expand(req),
+            }
+        }
         other => failure("", 0, &format!("unknown plugin message '{other}'")),
     }
 }
@@ -206,6 +231,7 @@ fn expand(req: Request) -> Value {
         "SwiftUIMacros" => swiftui::expand(&req),
         "AppIntentsMacros" => appintents::expand(&req),
         "SwiftDataMacros" => swiftdata::expand(&req),
+        "TipKitMacros" => tipkit::expand(&req),
         // Previews show in Xcode's canvas alone: `#Preview` and
         // `@Previewable` contribute nothing to a build, and their
         // arguments are type-checked all the same.

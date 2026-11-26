@@ -2671,7 +2671,8 @@ pub fn arm_macro_server(platform: &Path, exe: &Path) -> Result<()> {
     }
     let bin = usr.join("bin");
     let server = bin.join("swift-plugin-server");
-    let script = crate::macros::server_script(exe);
+    let swift = crate::toolchain::swift_binary().ok();
+    let script = crate::macros::server_script(exe, swift.as_deref());
     if std::fs::read(&server).ok().as_deref() != Some(script.as_bytes()) {
         std::fs::create_dir_all(&bin)?;
         // Written beside and renamed over, so a compile that starts the
@@ -3568,16 +3569,20 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        // The script names the toolchain this build found, for the
+        // compiler starts the server with an empty environment.
+        let swift = crate::toolchain::swift_binary().ok();
+        let script = std::fs::read_to_string(&server).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&server).unwrap(),
-            "#!/bin/sh\nexec '/opt/xtool/bin/xtool' __swift-plugin-server \"$@\"\n"
+            script,
+            crate::macros::server_script(Path::new("/opt/xtool/bin/xtool"), swift.as_deref())
         );
+        assert!(script.ends_with("exec '/opt/xtool/bin/xtool' __swift-plugin-server \"$@\"\n"));
 
         super::arm_macro_server(&platform, Path::new("/home/me/it's/xtool")).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&server).unwrap(),
-            "#!/bin/sh\nexec '/home/me/it'\\''s/xtool' __swift-plugin-server \"$@\"\n"
-        );
+        assert!(std::fs::read_to_string(&server)
+            .unwrap()
+            .ends_with("exec '/home/me/it'\\''s/xtool' __swift-plugin-server \"$@\"\n"));
         assert_eq!(std::fs::read_dir(usr.join("bin")).unwrap().count(), 1);
     }
 }
