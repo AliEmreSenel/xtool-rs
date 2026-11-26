@@ -1,9 +1,10 @@
 [package]
 name = "xtool"
-description = "Cross-platform Xcode replacement (Rust, Linux-first)"
+description = "Build, sign, install and debug iOS apps from Linux, with Xcode-compatible command-line tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 
 [[bin]]
