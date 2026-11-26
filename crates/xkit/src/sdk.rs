@@ -2505,25 +2505,15 @@ impl Builder {
                 symlink(&frameworks.join(name), &target)?;
             }
 
-            // swiftc's plugin server and its macro plugins: the toolset's,
-            // which is the user's Swift toolchain. Xcode's own copies are
-            // macOS binaries; the macros that load are the ones the user's
-            // compiler carries - Observation and friends. Apple's own plugins
-            // (#Preview and friends) ship with Xcode alone, and are not among
-            // them.
-            let bin = platform_dir.join("Developer/usr/bin");
-            std::fs::create_dir_all(&bin)?;
-            symlink(
-                &bin.join("swift-plugin-server"),
-                "../../../../../../toolset/bin/swift-plugin-server",
-            )?;
-
-            let host = platform_dir.join("Developer/usr/lib/swift/host");
-            std::fs::create_dir_all(&host)?;
-            symlink(
-                &host.join("plugins"),
-                "../../../../../../../../toolset/lib/swift/host/plugins",
-            )?;
+            // swiftc's plugin server and its macro plugins: xtool's own.
+            // Xcode's copies are macOS binaries, so the copied directory goes
+            // whole; the macros the user's compiler carries - Observation
+            // and friends - load from the toolchain's plugin directory.
+            let plugins = platform_dir.join("Developer/usr/lib/swift/host/plugins");
+            if std::fs::symlink_metadata(&plugins).is_ok_and(|m| m.is_dir()) {
+                std::fs::remove_dir_all(&plugins)?;
+            }
+            arm_macro_server(&platform_dir, &std::env::current_exe()?)?;
         }
 
         // The intrinsics in here depend on the host's LLVM version, so the
@@ -2656,11 +2646,49 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Wire one platform's macro plugins to xtool's own server: an empty
+/// `lib<Module>.so` for each module [`crate::macros::MODULES`] names, which
+/// registers the module with swiftc, and a `swift-plugin-server` script that
+/// runs `exe`'s server. Apple's macros for those modules ship with Xcode
+/// alone, as macOS binaries.
+///
+/// A build arms the platform again, so a rebuilt or moved xtool re-aims the
+/// script, and an SDK from before the server - whose `plugins` was a link to
+/// the toolchain's - takes the layout in place.
+pub fn arm_macro_server(platform: &Path, exe: &Path) -> Result<()> {
+    let usr = platform.join("Developer/usr");
+    let plugins = usr.join("lib/swift/host/plugins");
+    match std::fs::symlink_metadata(&plugins) {
+        Ok(meta) if !meta.is_dir() => std::fs::remove_file(&plugins)?,
+        _ => {}
+    }
+    std::fs::create_dir_all(&plugins)?;
+    for module in crate::macros::MODULES {
+        let marker = plugins.join(format!("lib{module}.so"));
+        if !marker.is_file() {
+            std::fs::write(&marker, "")?;
+        }
+    }
+    let bin = usr.join("bin");
+    let server = bin.join("swift-plugin-server");
+    let script = crate::macros::server_script(exe);
+    if std::fs::read(&server).ok().as_deref() != Some(script.as_bytes()) {
+        std::fs::create_dir_all(&bin)?;
+        // Written beside and renamed over, so a compile that starts the
+        // server meanwhile runs the old script or the new one, whole.
+        let staged = bin.join(".swift-plugin-server.new");
+        std::fs::write(&staged, &script)?;
+        set_mode(&staged, 0o755)?;
+        std::fs::rename(&staged, &server)?;
+    }
+    Ok(())
+}
+
 /// Create `link` pointing at `target`, replacing anything already there.
 ///
-/// A real Xcode keeps a `plugins` directory under `usr/lib/swift/host`, and
-/// the builder copies it, so clearing the name must take down a directory
-/// whole; unlinking suits files and links, and a directory refuses `unlink`.
+/// The builder copies Xcode's tree, where the name can be a real directory,
+/// so clearing it must take down a directory whole; unlinking suits files
+/// and links, and a directory refuses `unlink`.
 fn symlink(link: &Path, target: &str) -> Result<()> {
     if let Some(parent) = link.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2778,6 +2806,20 @@ impl DarwinSDK {
 
     pub fn is_up_to_date(&self) -> bool {
         self.version == current_sdk_version()
+    }
+
+    /// Arm each platform the bundle carries for `exe`'s macro server; see
+    /// [`arm_macro_server`].
+    pub fn arm_macro_servers(&self, exe: &Path) -> Result<()> {
+        for platform in ["iPhoneOS", "MacOSX", "iPhoneSimulator"] {
+            let dir = self
+                .bundle
+                .join(format!("Developer/Platforms/{platform}.platform"));
+            if dir.join("Developer/usr").is_dir() {
+                arm_macro_server(&dir, exe)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn remove(&self) -> Result<()> {
@@ -3491,5 +3533,51 @@ mod tests {
             read_selection(&selection_path(&rebuilt)).unwrap()["macosx"],
             "11.4"
         );
+    }
+
+    /// An SDK from before xtool's macro server links `plugins` and the
+    /// server to the toolchain's: a build arms it in place, and arms it
+    /// again for another xtool, with nothing but the script changing.
+    #[test]
+    fn a_build_arms_the_macro_server_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let platform = root.path().join("iPhoneOS.platform");
+        let usr = platform.join("Developer/usr");
+        let toolchain = root.path().join("toolchain/plugins");
+        std::fs::create_dir_all(&toolchain).unwrap();
+        std::fs::write(toolchain.join("libObservationMacros.so"), "real").unwrap();
+        std::fs::create_dir_all(usr.join("lib/swift/host")).unwrap();
+        std::os::unix::fs::symlink(&toolchain, usr.join("lib/swift/host/plugins")).unwrap();
+        std::fs::create_dir_all(usr.join("bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/bin/swift-plugin-server",
+            usr.join("bin/swift-plugin-server"),
+        )
+        .unwrap();
+
+        super::arm_macro_server(&platform, Path::new("/opt/xtool/bin/xtool")).unwrap();
+        let plugins = usr.join("lib/swift/host/plugins");
+        assert!(std::fs::symlink_metadata(&plugins).unwrap().is_dir());
+        for module in crate::macros::MODULES {
+            assert!(plugins.join(format!("lib{module}.so")).is_file());
+        }
+        // The toolchain's own plugins are where they were.
+        assert!(toolchain.join("libObservationMacros.so").is_file());
+        let server = usr.join("bin/swift-plugin-server");
+        assert!(!std::fs::symlink_metadata(&server)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&server).unwrap(),
+            "#!/bin/sh\nexec '/opt/xtool/bin/xtool' __swift-plugin-server \"$@\"\n"
+        );
+
+        super::arm_macro_server(&platform, Path::new("/home/me/it's/xtool")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&server).unwrap(),
+            "#!/bin/sh\nexec '/home/me/it'\\''s/xtool' __swift-plugin-server \"$@\"\n"
+        );
+        assert_eq!(std::fs::read_dir(usr.join("bin")).unwrap().count(), 1);
     }
 }

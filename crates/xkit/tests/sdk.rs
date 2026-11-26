@@ -410,8 +410,8 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
         assert_eq!(defaults.str("ALTERNATE_LINKER"), Some("lld"));
         assert_eq!(defaults.str("CODESIGN"), Some("true"));
 
-        // XCTest is linked into the SDK, and the toolset's plugin server -
-        // the user's toolchain's - replaces Xcode's macOS binary.
+        // XCTest is linked into the SDK, and xtool's macro server replaces
+        // Xcode's macOS binary.
         let fwks = platform_dir.join(format!(
             "Developer/SDKs/{platform}.sdk/System/Library/Frameworks"
         ));
@@ -423,14 +423,7 @@ async fn a_slim_sdk_is_built_from_an_xcode_tree() {
             &fwks.join("XCTestCore.framework"),
             "../../../../../Library/PrivateFrameworks/XCTestCore.framework"
         ));
-        assert!(is_symlink_to(
-            &platform_dir.join("Developer/usr/bin/swift-plugin-server"),
-            "../../../../../../toolset/bin/swift-plugin-server"
-        ));
-        assert!(is_symlink_to(
-            &platform_dir.join("Developer/usr/lib/swift/host/plugins"),
-            "../../../../../../../../toolset/lib/swift/host/plugins"
-        ));
+        assert_macro_server(&platform_dir);
     }
 
     // SwiftBuild's Swift jobs name the toolchain's plugin directory under the
@@ -523,18 +516,10 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
         "the link itself is hard-linked into Xcode.app"
     );
 
-    // The toolchain's plugin server replaces Xcode's real
-    // `swift-plugin-server` binary, and the `plugins` link takes the place
-    // of a real directory.
+    // xtool's macro server replaces Xcode's real `swift-plugin-server`
+    // binary, and its markers take the place of Xcode's plugin directory.
     let platform_dir = output.join("Developer/Platforms/iPhoneOS.platform");
-    assert!(is_symlink_to(
-        &platform_dir.join("Developer/usr/bin/swift-plugin-server"),
-        "../../../../../../toolset/bin/swift-plugin-server"
-    ));
-    assert!(is_symlink_to(
-        &platform_dir.join("Developer/usr/lib/swift/host/plugins"),
-        "../../../../../../../../toolset/lib/swift/host/plugins"
-    ));
+    assert_macro_server(&platform_dir);
 
     // The copy is untouched: only the SDK's manifest is patched.
     let app_manifest =
@@ -565,4 +550,36 @@ async fn a_normal_sdk_keeps_xcode_and_links_its_files_once() {
         "the Xcode.app copy makes it updatable"
     );
     assert!(built.is_up_to_date());
+}
+
+/// The platform's macro plugins are xtool's: a marker per module xtool's
+/// server answers, in a plugin directory of its own, and a server script
+/// that runs this binary's server. Nothing of Xcode's macOS plugins stays.
+fn assert_macro_server(platform_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let plugins = platform_dir.join("Developer/usr/lib/swift/host/plugins");
+    assert!(!std::fs::symlink_metadata(&plugins)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let mut names: Vec<String> = std::fs::read_dir(&plugins)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let mut expected: Vec<String> = xkit::macros::MODULES
+        .iter()
+        .map(|m| format!("lib{m}.so"))
+        .collect();
+    expected.sort();
+    assert_eq!(names, expected);
+    let server = platform_dir.join("Developer/usr/bin/swift-plugin-server");
+    assert_eq!(
+        std::fs::read_to_string(&server).unwrap(),
+        xkit::macros::server_script(&std::env::current_exe().unwrap())
+    );
+    assert_eq!(
+        std::fs::metadata(&server).unwrap().permissions().mode() & 0o111,
+        0o111
+    );
 }

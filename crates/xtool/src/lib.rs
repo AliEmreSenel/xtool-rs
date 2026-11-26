@@ -1421,6 +1421,9 @@ async fn build_app(
 ) -> Result<(pack::AppBundle, Target)> {
     let target = target()?;
     let root = Path::new(".");
+    if let Ok(Some(installed)) = sdk::DarwinSDK::current() {
+        arm_macro_servers(&installed);
+    }
 
     // Editors read the iOS build settings from the build server, so the config
     // that points at it belongs to the build, not to a one-time setup step.
@@ -2119,6 +2122,17 @@ fn find_tool(tool: &str) -> Result<()> {
     Ok(())
 }
 
+/// Aim the SDK's macro plugin servers at this xtool before a build: the
+/// compiler runs them for `@State`, `#Preview` and the other Apple macros
+/// xtool implements, and a rebuilt or moved binary leaves them aimed at the
+/// old one. A bundle xtool cannot write builds on, with a warning.
+fn arm_macro_servers(installed: &sdk::DarwinSDK) {
+    let armed = build_tool_program().and_then(|exe| Ok(installed.arm_macro_servers(&exe)?));
+    if let Err(e) = armed {
+        eprintln!("warning: cannot set up the SDK's macro server: {e:#}");
+    }
+}
+
 /// Companion binaries dispatch one command; spawned build tools need the
 /// complete frontend so a standalone xcodebuild can launch xcode-select, etc.
 fn build_tool_program() -> Result<PathBuf> {
@@ -2256,6 +2270,7 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
             let installed = sdk::DarwinSDK::current()?.ok_or_else(|| {
                 anyhow::anyhow!("no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`")
             })?;
+            arm_macro_servers(&installed);
             let mut paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE)?;
             let mut settings = target.settings(configuration.as_deref(), Some(&paths.sdk))?;
             // The architecture picks the SDK and the linker: a 32-bit one
