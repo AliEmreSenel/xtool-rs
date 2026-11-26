@@ -48,6 +48,21 @@ Installation requests use the developer package type, allowing an update to
 replace a running development app immediately instead of waiting in iOS's
 background update queue.
 
+Files cross the userspace tunnel at about 30 MB/s in each direction. Each
+AFC request waits for its answer, so the request size sets how many round
+trips a file costs. Each connection's TCP buffer is the window that keeps a
+request's bytes moving. Measured on the paired iPhone 13 (iOS 27.2.1) with a
+release build, staging a 40 MiB archive and reading it back:
+
+```text
+AFC requests        TCP buffers   upload   read back
+16 KiB / 32 KiB     64 KiB        27.7 s   14.8 s
+4 MiB               2 MiB          1.4 s    1.3 s
+```
+
+The service answers at most 4 MiB per read, and 4 MiB buffers were no
+faster than 2 MiB.
+
 The signer preserves Mach-O segment/section offsets, signs XML and DER
 entitlements in their correct slots, seals Info.plist and bundle resources,
 and includes the Apple WWDR G3 intermediate in its CMS signature. The

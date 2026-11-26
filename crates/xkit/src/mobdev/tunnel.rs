@@ -32,9 +32,16 @@ use crate::{Error, Result};
 /// An IPv6 header is fixed at 40 bytes; the payload length is bytes 4 and 5.
 const IPV6_HEADER: usize = 40;
 
-/// 0.11 has no ephemeral allocation; every connection takes the next free
+/// smoltcp has no ephemeral allocation; every connection takes the next free
 /// dynamic port, so the device sees a fresh 4-tuple each time.
 const FIRST_LOCAL_PORT: u16 = 49152;
+
+/// Each connection's send and receive buffer. The buffer is the TCP window,
+/// and the window is what a bulk transfer waits on: 64 KiB is four segments
+/// of this link's MTU. smoltcp scales the advertised window to fit. Measured
+/// on iPhone 13 / iOS 27.2.1, see the device workflow guide: 2 MiB moves an
+/// AFC upload at ~30 MB/s, and 4 MiB is no faster.
+const SOCKET_BUFFER: usize = 2 << 20;
 
 /// The tunnel stream as a network device: one IPv6 packet per frame.
 ///
@@ -154,7 +161,9 @@ impl DeviceTrait for Device {
         // Leave room for the timestamp option injected after smoltcp builds
         // each TCP frame, so the result stays within the negotiated MTU.
         caps.max_transmission_unit = self.mtu.saturating_sub(12);
-        caps.max_burst_size = Some(1);
+        // No burst limit. One clamps the advertised window to that many
+        // segments, for NICs with a few fixed receive buffers; this link is a
+        // stream, and `pending` keeps whatever arrives.
         caps
     }
 }
@@ -339,8 +348,8 @@ impl Net {
     /// Connect to a port on the device through the tunnel.
     pub fn connect(&mut self, port: u16) -> Result<Conn<'_>> {
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; 1 << 16]),
-            tcp::SocketBuffer::new(vec![0u8; 1 << 16]),
+            tcp::SocketBuffer::new(vec![0u8; SOCKET_BUFFER]),
+            tcp::SocketBuffer::new(vec![0u8; SOCKET_BUFFER]),
         );
         socket.set_nagle_enabled(false);
         let handle = self.sockets.add(socket);

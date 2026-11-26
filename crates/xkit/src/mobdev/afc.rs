@@ -25,6 +25,12 @@ const MAGIC: &[u8; 8] = b"CFA6LPAA";
 /// The header is the magic plus four u64s.
 const HEAD: usize = 40;
 
+/// The most one read or write request moves. Every request waits for its
+/// answer, so this is what sets a file's round trips. The service answers at
+/// most 4 MiB per read (measured on iPhone 13 / iOS 27.2.1: an 8 MiB request
+/// comes back with 4 MiB), and writes of this size are accepted.
+const CHUNK: usize = 4 << 20;
+
 // The operations, from the device's own naming (`afc.py:86-105`).
 const OP_STATUS: u64 = 1;
 const OP_DATA: u64 = 2;
@@ -148,20 +154,16 @@ impl Afc<'_> {
         let handle = self.open(path, MODE_RDONLY)?;
         let mut bytes = Vec::new();
         loop {
-            let chunk: usize = 32 * 1024;
             // The read request is {handle, size}:
             // the handle keeps the file position, so there is no offset.
             let mut request = handle.to_le_bytes().to_vec();
-            request.extend_from_slice(&(chunk as u64).to_le_bytes());
+            request.extend_from_slice(&(CHUNK as u64).to_le_bytes());
             let reply = self.exchange(OP_READ, &request)?;
             match reply.0 {
-                OP_DATA => {
-                    let read = reply.1.len();
-                    bytes.extend_from_slice(&reply.1);
-                    if read < chunk {
-                        break;
-                    }
-                }
+                // A short read is not the end of the file: the service caps
+                // what one read returns, so only an empty one is.
+                OP_DATA if reply.1.is_empty() => break,
+                OP_DATA => bytes.extend_from_slice(&reply.1),
                 // The service closes a read stream with STATUS and the
                 // end-of-data code; a file read to its end answers this way.
                 OP_STATUS if reply.1.first().is_some_and(|&b| b == 14) => break,
@@ -226,9 +228,6 @@ impl Afc<'_> {
     /// this way: installation_proxy reads it back from AFC's root.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
         let handle = self.open(path, MODE_WRONLY)?;
-        // TCP segments these independently of AFC's message boundaries. Avoid
-        // one remote filesystem round trip per KiB on real application IPAs.
-        const CHUNK: usize = 16 * 1024;
         for (index, chunk) in data.chunks(CHUNK).enumerate() {
             // A refusal is not the end of the conversation: hand the handle
             // back before the error leaves.
