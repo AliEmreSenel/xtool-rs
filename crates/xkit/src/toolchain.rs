@@ -376,6 +376,13 @@ pub fn build_with(
 ) -> Result<PathBuf> {
     let status = Command::new(swift_binary()?)
         .args(build_args(package, sdk, config, extra))
+        // Swift 6.4 builds with SwiftBuild by default, and SwiftBuild on
+        // Linux registers only the platforms of the toolchain's developer
+        // directory, which carries no Darwin one: an iOS build stops at
+        // "unable to find platform for 'iphoneos'". The native engine builds
+        // the Swift SDK's triple and writes the layout binary_path reads, as
+        // the Xcode-project build does for its packages.
+        .args(["--build-system", "native"])
         .current_dir(root)
         .env_remove("SDKROOT")
         .status()?;

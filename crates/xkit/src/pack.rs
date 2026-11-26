@@ -537,16 +537,16 @@ impl Builder {
             ),
         )?;
 
-        // A target needs at least one source file. The launcher carries
-        // `main` so the binary links: the app's code lives in the embedded
-        // libraries, and on iOS the bundle's linker exports nothing from a
-        // dylib ("does not support linking for platform iOS"), so a C entry
-        // in the binary is all the launcher can be.
+        // A target needs at least one source file. The launcher carries a
+        // weak `main` so the binary links when the app declares no entry of
+        // its own. An app's `@main` is a strong `main` in the library the
+        // launcher links statically, and it wins: a strong stub would be a
+        // duplicate symbol, and the binary would never run the app.
         let sources = dir.join("Sources").join(&target);
         std::fs::create_dir_all(&sources)?;
         std::fs::write(
             sources.join("stub.c"),
-            "int main(void) {\n    return 0;\n}\n",
+            "__attribute__((weak)) int main(void) {\n    return 0;\n}\n",
         )?;
 
         Ok(Self { dir, target })

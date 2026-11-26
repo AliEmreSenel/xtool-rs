@@ -691,8 +691,8 @@ fn the_builder_package_gives_the_library_an_executable() {
     assert!(
         std::fs::read_to_string(builder.dir.join("Sources/Hello-App/stub.c"))
             .unwrap()
-            .contains("int main"),
-        "the binary carries main, so the launcher links"
+            .contains("__attribute__((weak)) int main"),
+        "the binary carries a weak main, so the launcher links and an app's own @main wins"
     );
     assert!(
         builder.dir.join("Sources/Hello-App/stub.c").is_file(),
