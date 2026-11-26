@@ -7,7 +7,7 @@
 //! `xtool sdk install` can build an SDK straight from the downloaded `.xip`
 //! instead of asking the user to run `xip --extract` first.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -63,21 +63,145 @@ pub fn extract_matching(
     let file = fs::File::open(xip)?;
     let total = file.metadata()?.len();
     let mut reader = Metered::new(BufReader::new(file), total, progress);
-    let length = locate_content(&mut reader, total)?;
+    let length = locate_member(&mut reader, total, "Content")?;
 
     let mut names = Vec::new();
+    let mut pending = BTreeMap::new();
     read_archive(
         &mut Pbzx::open(reader.take(length))?,
         out_dir,
         wanted,
         &mut names,
+        &mut pending,
     )?;
+    if !pending.is_empty() {
+        // Wanted files whose bytes the archive keeps with a member that was
+        // skipped: a second read, as far as the last of those members.
+        let file = fs::File::open(xip)?;
+        let mut reader = BufReader::new(file);
+        let length = locate_member(&mut reader, total, "Content")?;
+        fill_pending(&mut Pbzx::open(reader.take(length))?, &pending)?;
+    }
     Ok(names)
+}
+
+/// One file a visitor is handed.
+pub enum Member<'a> {
+    /// Its bytes, and how many there are.
+    Data(&'a mut dyn Read, u64),
+    /// The same file as an earlier member the visitor was handed, by name:
+    /// the archive keeps the bytes once.
+    Same(&'a str),
+}
+
+/// Hand every regular file of the `.xip` at `xip` that `wanted` names to
+/// `visit`, as a reader of exactly its bytes, in archive order. Nothing is
+/// written: a caller takes what it needs from the stream, and one pass reads
+/// the archive once.
+pub fn visit_matching(
+    xip: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&str, Member<'_>) -> Result<()>,
+) -> Result<()> {
+    let file = fs::File::open(xip)?;
+    let total = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let length = locate_member(&mut reader, total, "Content")?;
+    visit_cpio(&mut Pbzx::open(reader.take(length))?, wanted, visit)
+}
+
+/// Whether `path` is an installer package: a `xar` with a `Payload`, where an
+/// Xcode archive has a `Content`.
+pub fn is_package(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    locate_member(&mut BufReader::new(file), total, "Payload").is_ok()
+}
+
+/// [`visit_matching`] for an installer package (`.pkg`): the same `xar`, whose
+/// `Payload` file is the same `pbzx` stream of a `cpio` archive. `reader` is
+/// positioned on the package's first byte and holds `total` bytes, so a
+/// package can be read while it streams out of an Xcode archive.
+pub fn visit_package(
+    mut reader: &mut dyn Read,
+    total: u64,
+    wanted: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&str, Member<'_>) -> Result<()>,
+) -> Result<()> {
+    let length = locate_member(&mut reader, total, "Payload")?;
+    visit_cpio(&mut Pbzx::open(reader.take(length))?, wanted, visit)
+}
+
+/// Walk a `cpio` stream and hand the wanted regular files to `visit`. A
+/// member's bytes are consumed whether or not the visitor reads them all.
+fn visit_cpio<R: Read>(
+    stream: &mut R,
+    wanted: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&str, Member<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut header = [0u8; CPIO_HEADER];
+    // The name of the member that carried an inode's bytes, when it was one
+    // the visitor wanted.
+    let mut owners: HashMap<(usize, usize), Option<String>> = HashMap::new();
+    loop {
+        match stream.read_exact(&mut header) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            r => r?,
+        }
+        if &header[..CPIO_MAGIC.len()] != CPIO_MAGIC {
+            return Err(Error::msg(
+                "corrupt archive: expected a cpio (070707) member",
+            ));
+        }
+        let mode = octal(&header[18..24])? as u32;
+        let namesize = octal(&header[59..65])?;
+        let filesize = octal(&header[65..76])? as u64;
+        let mut raw = vec![0u8; namesize];
+        stream
+            .read_exact(&mut raw)
+            .map_err(|_| Error::msg("corrupt archive: a cpio name is truncated"))?;
+        let name = String::from_utf8_lossy(raw.strip_suffix(&[0]).unwrap_or(&raw)).into_owned();
+        let name = name.strip_prefix("./").unwrap_or(&name).to_owned();
+        if name == "TRAILER!!!" {
+            return Ok(());
+        }
+        let mut member = stream.take(filesize);
+        if mode & S_IFMT != S_IFREG {
+            io::copy(&mut member, &mut io::sink())?;
+            continue;
+        }
+        let key = (octal(&header[6..12])?, octal(&header[12..18])?);
+        let head = peek(&mut member, filesize)?;
+        if is_placeholder(&head, filesize) && owners.contains_key(&key) {
+            io::copy(&mut member, &mut io::sink())?;
+            if wanted(&name) {
+                match &owners[&key] {
+                    Some(original) => visit(&name, Member::Same(original))?,
+                    None => {
+                        return Err(Error::msg(format!(
+                            "{name} keeps its bytes with an earlier member this read skipped"
+                        )))
+                    }
+                }
+            }
+            continue;
+        }
+        if wanted(&name) {
+            let mut rest = (&head[..]).chain(&mut member);
+            visit(&name, Member::Data(&mut rest, filesize))?;
+            owners.insert(key, Some(name));
+        } else {
+            owners.insert(key, None);
+        }
+        io::copy(&mut member, &mut io::sink())?;
+    }
 }
 
 /// Reads the `xar` header and table of contents, leaves `reader` positioned on
 /// the `Content` file, and returns how many bytes that file holds.
-fn locate_content<R: Read>(reader: &mut R, total: u64) -> Result<u64> {
+fn locate_member<R: Read>(reader: &mut R, total: u64, member: &str) -> Result<u64> {
     let mut magic = [0u8; 4];
     reader
         .read_exact(&mut magic)
@@ -117,7 +241,7 @@ fn locate_content<R: Read>(reader: &mut R, total: u64) -> Result<u64> {
             ))
         })?;
 
-    let (offset, length) = content_range(&toc)?;
+    let (offset, length) = content_range(&toc, member)?;
     // A file's offset is measured from the start of the data area, which the
     // reader has just finished, so only the offset itself is skipped.
     skip(reader, offset)?;
@@ -126,7 +250,7 @@ fn locate_content<R: Read>(reader: &mut R, total: u64) -> Result<u64> {
 
 /// Where the `Content` file's data lives, as (offset, length) in the archive's
 /// data area, read from `/xar/toc/file` whose `name` is `Content`.
-fn content_range(toc: &str) -> Result<(u64, u64)> {
+fn content_range(toc: &str, member: &str) -> Result<(u64, u64)> {
     let mut reader = Reader::from_str(toc);
     reader.config_mut().trim_text(true);
     // The element path we are inside, e.g. ["xar", "toc", "file", "data"].
@@ -161,12 +285,12 @@ fn content_range(toc: &str) -> Result<(u64, u64)> {
             }
             Event::End(e) => {
                 let tag = e.name().as_ref().to_owned();
-                if tag == "file" && at(&path, &["xar", "toc", "file"]) && name == "Content" {
+                if tag == "file" && at(&path, &["xar", "toc", "file"]) && name == member {
                     return match (offset, length) {
                         (Some(offset), Some(length)) => Ok((offset, length)),
-                        _ => Err(Error::msg(
-                            "corrupt .xip archive: the Content entry has no data range",
-                        )),
+                        _ => Err(Error::msg(format!(
+                            "corrupt xar archive: the {member} entry has no data range"
+                        ))),
                     };
                 }
                 path.pop();
@@ -176,9 +300,9 @@ fn content_range(toc: &str) -> Result<(u64, u64)> {
         }
     }
 
-    Err(Error::msg(
-        "corrupt .xip archive: the table of contents has no Content file",
-    ))
+    Err(Error::msg(format!(
+        "corrupt xar archive: the table of contents has no {member} file"
+    )))
 }
 
 fn xml_error(e: quick_xml::Error) -> Error {
@@ -295,26 +419,32 @@ fn lzma_decompress(segment: &[u8], expected: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Unpack the `cpio` stream the chunks spell into `out_dir`.
-///
-/// The archive stores directories before the files inside them, so members are
-/// written in the order they arrive; a file's contents are streamed to disk
-/// rather than buffered, because Xcode ships multi-gigabyte files.
 /// Write the archive's members under `out_dir`. `wanted` names the regular
 /// files to write; directories and links are always written, so the wanted
 /// files stand in a tree that makes sense. An unwanted member's bytes are
 /// streamed past, never written: importing one platform's SDKs from a 10 GB
 /// Xcode writes its own gigabytes to the disk, not the archive's.
+///
+/// Xcode's archives store a file's bytes once. A member that repeats an
+/// earlier member's inode carries [`LINK_PLACEHOLDER`] and zeros instead
+/// (measured on Xcode 27.1: 26,017 such members, the first of each inode
+/// always the real one), or no bytes at all, and becomes a hard link to it.
+/// A repeat with bytes of its own is a file of its own. When the real member
+/// was one the caller did not want, its bytes went by unwritten: the members
+/// that need them are returned by that member's place in the archive, for
+/// [`fill_pending`] to write from a second read.
 fn read_archive<R: Read>(
     stream: &mut R,
     out_dir: &Path,
     wanted: &dyn Fn(&str) -> bool,
     names: &mut Vec<String>,
+    pending: &mut BTreeMap<usize, Vec<(PathBuf, u32)>>,
 ) -> Result<()> {
-    // The first member to use an inode writes the file; the members that
-    // repeat it link to it, and carry their own copy of its data.
-    let mut inodes: HashMap<(usize, usize), PathBuf> = HashMap::new();
+    // The member that last carried an inode's real bytes, by its place in the
+    // archive, and where it was written when it was.
+    let mut owners: HashMap<(usize, usize), (usize, Option<PathBuf>)> = HashMap::new();
     let mut header = [0u8; CPIO_HEADER];
+    let mut index = 0usize;
 
     loop {
         match stream.read_exact(&mut header) {
@@ -323,6 +453,7 @@ fn read_archive<R: Read>(
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             r => r?,
         }
+        index += 1;
         if &header[..CPIO_MAGIC.len()] != CPIO_MAGIC {
             return Err(Error::msg(
                 "corrupt .xip archive: expected a cpio (070707) member",
@@ -355,74 +486,143 @@ fn read_archive<R: Read>(
         if name == "TRAILER!!!" {
             break;
         }
+        let mut member = stream.take(filesize);
         // The archive's own root entry describes the directory we were given.
         if name == "." {
+            io::copy(&mut member, &mut io::sink())?;
             continue;
         }
-
         let dest = destination(out_dir, &name)?;
         let kind = mode & S_IFMT;
-        // A file the caller does not want is streamed past. Directories and
-        // links answer any caller, so a wanted file stands in a tree that
-        // makes sense; a skipped file's inode goes unregistered, and a later
-        // member wanting that inode writes its own copy of the data.
-        if kind == S_IFREG && !wanted(&name) {
-            io::copy(&mut stream.take(filesize), &mut io::sink())?;
-            continue;
-        }
-        // A hard link shares the data of the member that first used its inode.
-        // Xcode.app links one copy of a framework into several platforms, so
-        // copying these would triple the size of an SDK.
-        if let Some(original) = inodes.get(&(dev, ino)) {
-            // Every member carries its own copy of the data, a repeated inode
-            // included, so its bytes have to be consumed even when the name
-            // only gains a link; skipping them desynchronises every header
-            // that follows.
-            io::copy(&mut stream.take(filesize), &mut io::sink())?;
-            // A path named twice by one inode is already the data this member
-            // describes, so there is nothing left to write.
-            if original != &dest {
-                clear(&dest)?;
-                fs::hard_link(original, &dest)?;
+        let key = (dev, ino);
+        if kind == S_IFREG || kind == S_IFLNK {
+            let head = peek(&mut member, filesize)?;
+            if is_placeholder(&head, filesize) && owners.contains_key(&key) {
+                io::copy(&mut member, &mut io::sink())?;
+                if kind == S_IFLNK || wanted(&name) {
+                    let (owner, written) = owners[&key].clone();
+                    match written {
+                        Some(original) if original != dest => {
+                            create_parents(&dest)?;
+                            clear(&dest)?;
+                            fs::hard_link(&original, &dest)?;
+                        }
+                        Some(_) => {}
+                        None => pending.entry(owner).or_default().push((dest, mode)),
+                    }
+                    names.push(name);
+                }
+                continue;
             }
+            // A file the caller does not want is streamed past; links answer
+            // any caller, so a wanted file stands in a tree that makes sense.
+            if kind == S_IFREG && !wanted(&name) {
+                io::copy(&mut member, &mut io::sink())?;
+                owners.insert(key, (index, None));
+                continue;
+            }
+            create_parents(&dest)?;
+            clear(&dest)?;
+            let mut rest = (&head[..]).chain(member);
+            if kind == S_IFLNK {
+                let mut target = Vec::with_capacity(filesize as usize);
+                rest.read_to_end(&mut target)?;
+                if target.len() as u64 != filesize {
+                    return Err(Error::msg(
+                        "corrupt .xip archive: a link target is truncated",
+                    ));
+                }
+                std::os::unix::fs::symlink(String::from_utf8_lossy(&target).as_ref(), &dest)?;
+            } else {
+                // A path named twice by two members is written twice, and the
+                // first copy's mode (SDK headers are read-only) refuses the
+                // second, so the file is made new.
+                let mut file = fs::File::create(&dest)?;
+                io::copy(&mut rest, &mut file)?;
+                set_mode(&dest, mode);
+            }
+            owners.insert(key, (index, Some(dest)));
             names.push(name);
             continue;
         }
-        if kind != S_IFDIR {
-            inodes.insert((dev, ino), dest.clone());
-        }
-        create_parents(&dest)?;
         match kind {
-            S_IFDIR => fs::create_dir_all(&dest)?,
-            S_IFLNK => {
-                let mut target = vec![0u8; filesize as usize];
-                stream
-                    .read_exact(&mut target)
-                    .map_err(|_| Error::msg("corrupt .xip archive: a link target is truncated"))?;
-                let target = String::from_utf8_lossy(&target).into_owned();
-                clear(&dest)?;
-                std::os::unix::fs::symlink(&target, &dest)?;
+            S_IFDIR => {
+                create_parents(&dest)?;
+                fs::create_dir_all(&dest)?;
+                io::copy(&mut member, &mut io::sink())?;
+                // A directory keeps its owner's write bit for the length of
+                // the read: the tree is built as it streams, and an archive
+                // names a directory read-only long before its members.
+                set_mode(&dest, mode | 0o700);
+                names.push(name);
             }
-            S_IFREG => {
-                // A path named twice by two members is written twice, and the
-                // first copy's mode — SDK headers are read-only — refuses the
-                // second, so the file is made new.
-                clear(&dest)?;
-                let mut file = fs::File::create(&dest)?;
-                io::copy(&mut stream.take(filesize), &mut file)?;
-            }
+            // Devices, sockets and fifos mean nothing on this host, so drop
+            // their bytes and keep reading the archive.
             _ => {
-                // Devices, sockets and fifos mean nothing on this host, so drop
-                // their bytes and keep reading the archive.
-                io::copy(&mut stream.take(filesize), &mut io::sink())?;
-                continue;
+                io::copy(&mut member, &mut io::sink())?;
             }
         }
-        // A directory keeps its owner's write bit for the length of the read:
-        // the tree is built as it streams, and an archive names a directory
-        // read-only long before the members that live inside it.
-        set_mode(&dest, if kind == S_IFDIR { mode | 0o700 } else { mode });
-        names.push(name);
+    }
+    Ok(())
+}
+
+/// What Xcode's archiver writes in place of a file's bytes when an earlier
+/// member already carried them: this, then zeros to the file's length.
+const LINK_PLACEHOLDER: &[u8] = b"NULLcanary";
+
+/// The first bytes of a member, enough to tell a placeholder.
+fn peek<R: Read>(member: &mut R, size: u64) -> Result<Vec<u8>> {
+    let mut head = vec![0u8; (size as usize).min(LINK_PLACEHOLDER.len())];
+    member.read_exact(&mut head)?;
+    Ok(head)
+}
+
+/// Whether a member that repeats an inode carries no bytes of its own: none
+/// at all, the classic cpio form, or the placeholder, cut to the file's
+/// length when the file is shorter than it.
+fn is_placeholder(head: &[u8], size: u64) -> bool {
+    size == 0 || head == &LINK_PLACEHOLDER[..head.len()]
+}
+
+/// Write the members [`read_archive`] could only name: read the archive again
+/// up to the last member that holds bytes they need, write each such
+/// member's bytes once, and link the rest of its names to it.
+fn fill_pending<R: Read>(
+    stream: &mut R,
+    pending: &BTreeMap<usize, Vec<(PathBuf, u32)>>,
+) -> Result<()> {
+    let Some(&last) = pending.keys().next_back() else {
+        return Ok(());
+    };
+    let mut header = [0u8; CPIO_HEADER];
+    let mut index = 0usize;
+    while index < last {
+        stream.read_exact(&mut header).map_err(|_| {
+            Error::msg("corrupt .xip archive: it ended before a file the extraction needed")
+        })?;
+        index += 1;
+        let namesize = octal(&header[59..65])?;
+        let filesize = octal(&header[65..76])? as u64;
+        io::copy(&mut stream.take(namesize as u64), &mut io::sink())?;
+        let mut member = stream.take(filesize);
+        match pending.get(&index) {
+            Some(names) => {
+                let (first, mode) = &names[0];
+                create_parents(first)?;
+                clear(first)?;
+                let mut file = fs::File::create(first)?;
+                io::copy(&mut member, &mut file)?;
+                set_mode(first, *mode);
+                for (other, _) in &names[1..] {
+                    create_parents(other)?;
+                    clear(other)?;
+                    fs::hard_link(first, other)?;
+                }
+            }
+            None => {
+                io::copy(&mut member, &mut io::sink())?;
+            }
+        }
     }
     Ok(())
 }

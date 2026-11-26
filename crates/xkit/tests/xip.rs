@@ -298,10 +298,10 @@ fn a_path_named_twice_is_written_twice() {
     assert_eq!(read(&out.join("Xcode.app/Contents/Info.plist")), "second");
 }
 
-/// Apple's archive stores every member's data, the one that repeats an inode
-/// included, so a reader that links a repeated name has to consume its bytes.
-/// Skipping them leaves the next header mid-file, where the bytes are data and
-/// not a cpio header.
+/// A member that repeats an inode with real bytes of its own is a file of its
+/// own, written again, and its bytes are consumed either way: skipping them
+/// leaves the next header mid-file, where the bytes are data and not a cpio
+/// header.
 #[test]
 fn a_path_named_twice_is_written_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -520,5 +520,101 @@ async fn a_normal_sdk_from_an_installer_keeps_the_app_it_unpacked() {
     assert_eq!(
         sdk::DarwinSDK::new(&output).unwrap().flavor,
         sdk::Flavor::Normal
+    );
+}
+
+/// Xcode's archive keeps a file's bytes with the first member of its inode;
+/// the members that repeat it hold `NULLcanary` and zeros of the same length.
+/// A wanted name whose bytes sit with a skipped member gets them from a
+/// second read, and the names that share them stay one file.
+#[test]
+fn a_placeholder_member_takes_the_bytes_of_the_member_it_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let placeholder = |len: usize| {
+        let mut data = b"NULLcanary".to_vec();
+        data.resize(len, 0);
+        data
+    };
+    let at = |name: &str, ino: u64, data: &[u8]| {
+        let mut m = member(name, 0o100444, data);
+        m.ino = ino;
+        m
+    };
+    let archive = dir.path().join("links.xip");
+    std::fs::write(
+        &archive,
+        xip(&cpio(&[
+            member("AppleTVOS", 0o040755, b""),
+            at("AppleTVOS/types.h", 7, b"typedef int t;\n"),
+            member("iPhoneOS", 0o040755, b""),
+            at("iPhoneOS/types.h", 7, &placeholder(15)),
+            at("iPhoneOS/again.h", 7, &placeholder(15)),
+            at("iPhoneOS/own.h", 8, b"own bytes"),
+            at("iPhoneOS/twin.h", 8, &placeholder(9)),
+            at("iPhoneOS/next.h", 9, b"next"),
+            trailer(),
+        ])),
+    )
+    .unwrap();
+
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    xip::extract_matching(&archive, &out, &|n| n.starts_with("iPhoneOS/"), |_, _| {}).unwrap();
+
+    assert_eq!(
+        read(&out.join("iPhoneOS/types.h")),
+        "typedef int t;\n",
+        "from the skipped member"
+    );
+    assert_eq!(read(&out.join("iPhoneOS/again.h")), "typedef int t;\n");
+    assert!(
+        !out.join("AppleTVOS/types.h").exists(),
+        "the skipped member stays unwritten"
+    );
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &str| std::fs::metadata(out.join(p)).unwrap().ino();
+    assert_eq!(
+        ino("iPhoneOS/types.h"),
+        ino("iPhoneOS/again.h"),
+        "one file, two names"
+    );
+    assert_eq!(
+        read(&out.join("iPhoneOS/twin.h")),
+        "own bytes",
+        "linked to a written member"
+    );
+    assert_eq!(ino("iPhoneOS/twin.h"), ino("iPhoneOS/own.h"));
+    assert_eq!(read(&out.join("iPhoneOS/next.h")), "next");
+
+    // A visitor hears a repeat of a member it was handed as that member, and
+    // a repeat of one it was not handed as an error, never the placeholder.
+    let mut heard = Vec::new();
+    xip::visit_matching(
+        &archive,
+        &|n| n.starts_with("iPhoneOS/own") || n.ends_with("twin.h"),
+        &mut |name, m| {
+            heard.push(match m {
+                xip::Member::Data(reader, _) => {
+                    let mut text = String::new();
+                    reader.read_to_string(&mut text).unwrap();
+                    format!("{name}={text}")
+                }
+                xip::Member::Same(original) => format!("{name}->{original}"),
+            });
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        heard,
+        [
+            "iPhoneOS/own.h=own bytes",
+            "iPhoneOS/twin.h->iPhoneOS/own.h"
+        ]
+    );
+    let refused = xip::visit_matching(&archive, &|n| n == "iPhoneOS/types.h", &mut |_, _| Ok(()));
+    assert!(
+        refused.is_err(),
+        "a placeholder is never handed over as bytes"
     );
 }
