@@ -30,6 +30,8 @@ use crate::pack;
 use crate::{Error, Result};
 
 mod icons;
+mod raster;
+mod vector;
 
 /// The attribute ids of a 1007 store, in slot order, measured from
 /// Apple's `KEYFORMAT` block.
@@ -507,47 +509,60 @@ fn walk_group(dir: &Path, namespace: &str) -> Result<Vec<Asset>> {
                     })
                 })
                 .unwrap_or(0);
-            let scale = item
-                .get("scale")
+            let declared_scale = item.get("scale").and_then(|v| v.as_str()).map(parse_scale);
+            let idiom = item
+                .get("idiom")
                 .and_then(|v| v.as_str())
-                .map(parse_scale)
-                .unwrap_or(1);
-            let mut source_png = None;
-            let payload = if is_color {
-                istc_color(&name)
+                .unwrap_or("universal")
+                .to_owned();
+            // Each bitmap the entry gives the set: its scale, its rendition
+            // payload, and the PNG it was built from.
+            let mut images: Vec<(u16, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            if is_color {
+                images.push((declared_scale.unwrap_or(1), istc_color(&name), None));
             } else {
-                match item.get("filename").and_then(|v| v.as_str()) {
-                    Some(file) => {
-                        let path = dir.join(file);
-                        match std::fs::read(&path) {
-                            Ok(png) => {
-                                let payload = image_csi(&name, scale, &png)?;
-                                source_png = Some(png);
-                                payload
-                            }
-                            Err(error) => {
-                                return Err(Error::msg(format!(
-                                    "cannot read asset {}: {error}",
-                                    path.display()
-                                )))
-                            }
-                        }
+                let Some(file) = item.get("filename").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let path = dir.join(file);
+                let data = std::fs::read(&path).map_err(|error| {
+                    Error::msg(format!("cannot read asset {}: {error}", path.display()))
+                })?;
+                // What the file holds decides how it is read, the way
+                // ImageIO reads it for Xcode: not its name.
+                let format = raster::sniff(&path, &data).ok_or_else(|| {
+                    Error::msg(format!(
+                        "{}: not an image xtool reads (PNG, JPEG, Photoshop, PDF or SVG)",
+                        path.display()
+                    ))
+                })?;
+                if format.is_vector() {
+                    // A PDF or an SVG renders at the scale its entry names,
+                    // and an entry that names none at every scale: Xcode's
+                    // single-scale vector image.
+                    let scales = declared_scale
+                        .map(|scale| vec![scale])
+                        .unwrap_or_else(|| vector::SCALES.to_vec());
+                    for scale in scales {
+                        let png = vector::render_png(&path, &data, format, scale)?;
+                        images.push((scale, image_csi(&name, scale, &png)?, Some(png)));
                     }
-                    None => continue,
+                } else {
+                    let scale = declared_scale.unwrap_or(1);
+                    let png = raster::png(&path, &data, format)?.into_owned();
+                    images.push((scale, image_csi(&name, scale, &png)?, Some(png)));
                 }
-            };
-            renditions.push(Rendition {
-                appearance,
-                scale,
-                payload,
-                source_png,
-                default_appearance,
-                idiom: item
-                    .get("idiom")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("universal")
-                    .to_owned(),
-            });
+            }
+            for (scale, payload, source_png) in images {
+                renditions.push(Rendition {
+                    appearance,
+                    scale,
+                    payload,
+                    source_png,
+                    default_appearance,
+                    idiom: idiom.clone(),
+                });
+            }
         }
         if !renditions.is_empty() {
             assets.push(Asset { name, renditions });
@@ -1199,6 +1214,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp");
         dir
+    }
+
+    /// A vector image set renders into bitmaps: a single-scale PDF at every
+    /// scale, an SVG entry that names a scale at that one, and the result
+    /// compiles into a store like any PNG set.
+    #[test]
+    fn vector_image_sets_render_into_bitmaps_at_their_scales() {
+        let dir = temp("vector");
+        let catalog = dir.join("Images.xcassets");
+        let back = catalog.join("NavBarBack.imageset");
+        let icon = catalog.join("Icon.imageset");
+        std::fs::create_dir_all(&back).unwrap();
+        std::fs::create_dir_all(&icon).unwrap();
+        std::fs::write(
+            back.join("Contents.json"),
+            r#"{"images":[{"filename":"Back.pdf","idiom":"universal"}],"properties":{"template-rendering-intent":"template"}}"#,
+        )
+        .unwrap();
+        // The smallest page a PDF can be: one object chain, offsets unchecked
+        // by a reader that rebuilds a broken cross-reference table.
+        std::fs::write(
+            back.join("Back.pdf"),
+            "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 12 10] >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n",
+        )
+        .unwrap();
+        std::fs::write(
+            icon.join("Contents.json"),
+            r#"{"images":[{"filename":"icon.svg","idiom":"universal","scale":"2x"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            icon.join("icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
+        )
+        .unwrap();
+        let assets = walk(&catalog).unwrap();
+        let scales = |name: &str| -> Vec<u16> {
+            assets
+                .iter()
+                .find(|a| a.name == name)
+                .unwrap()
+                .renditions
+                .iter()
+                .map(|r| r.scale)
+                .collect()
+        };
+        assert_eq!(scales("NavBarBack"), [1, 2, 3]);
+        assert_eq!(scales("Icon"), [2]);
+        let back = assets.iter().find(|a| a.name == "NavBarBack").unwrap();
+        // The 3x bitmap is the page's 12x10 points, three times over.
+        let csi = &back.renditions[2].payload;
+        assert_eq!(u32::from_le_bytes(csi[12..16].try_into().unwrap()), 36);
+        assert_eq!(u32::from_le_bytes(csi[16..20].try_into().unwrap()), 30);
+        assert!(build_store(&assets, "iphoneos", "15.0").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn icon_catalog(dir: &Path) {

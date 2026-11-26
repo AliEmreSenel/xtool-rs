@@ -28,6 +28,14 @@ p256.workspace = true
 pbkdf2.workspace = true
 plist.workspace = true
 png = "=0.18.1"
+# Vector images in asset catalogs: Xcode renders a PDF or SVG image set into
+# bitmaps at each scale. An icon's glyphs are outlines, so neither renderer
+# carries fonts: resvg's text and system-font features stay off, and so do
+# hayro's embedded standard fonts and CMaps, which are Foxit's and Adobe's.
+resvg = { version = "0.50", default-features = false }
+hayro = { version = "0.9", default-features = false }
+# A JPEG in an image set: ImageIO reads one for Xcode.
+zune-jpeg = "0.5"
 quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true
