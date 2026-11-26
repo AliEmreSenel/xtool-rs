@@ -147,9 +147,19 @@ fn an_xip_is_recognised_and_an_xcode_directory_is_validated() {
     std::fs::write(&not_xip, b"\x1f\x8b\x08\x00").unwrap();
     let error = sdk::Input::detect(&not_xip).unwrap_err().to_string();
     assert!(
-        error.contains("does not appear to be a valid XIP file"),
+        error.contains("does not appear to be a valid XIP or DMG file"),
         "{error}"
     );
+
+    // A disk image is known by its trailer, the last 512 bytes.
+    let dmg = dir.path().join("Xcode_4.6.3.dmg");
+    let mut image = vec![0u8; 4096];
+    image[4096 - 512..4096 - 508].copy_from_slice(b"koly");
+    std::fs::write(&dmg, &image).unwrap();
+    assert!(matches!(
+        sdk::Input::detect(&dmg).unwrap(),
+        sdk::Input::Dmg(_)
+    ));
 
     let fake_app = dir.path().join("NotXcode.app");
     std::fs::create_dir_all(&fake_app).unwrap();

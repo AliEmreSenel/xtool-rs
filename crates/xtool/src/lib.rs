@@ -425,7 +425,7 @@ enum SdkCmd {
     Update,
     /// Import SDKs from any Xcode into the installed bundle's pool
     Import {
-        /// Path to Xcode.xip, Xcode.app
+        /// Path to Xcode.xip, Xcode.app, or an older Xcode's .dmg
         path: PathBuf,
         /// SDK to import (`iphoneos`, `iphonesimulator`, `macosx`); every one
         /// the source carries when omitted

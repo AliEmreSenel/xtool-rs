@@ -127,6 +127,11 @@ xtool sdk install /path/to/Xcode.xip
 # Alternatively: xtool sdk install /path/to/Xcode.app
 # --slim reduces disk use, but slim SDKs cannot be updated in place.
 
+# Add other Xcodes' SDKs beside it: a .xip, an Xcode.app, or an older
+# Xcode's .dmg (4.3 to 8 shipped as disk images). `sdk list` shows them.
+xtool sdk import /path/to/Xcode_4.6.3.dmg --sdk iphoneos
+xtool sdk list
+
 # Configure anisette first for Apple Account login; see docs/LOCAL_ANISETTE.md.
 xtool auth login
 # For SMS-only verification: xtool auth login --sms

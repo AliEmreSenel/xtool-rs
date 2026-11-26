@@ -38,6 +38,9 @@ pub fn current_sdk_version() -> String {
 pub enum Input {
     /// An Xcode installer archive, unpacked by [`crate::xip`].
     Xip(PathBuf),
+    /// An older Xcode's disk image, read by [`crate::dmg`]. Its SDKs can be
+    /// imported; a base bundle needs a Swift toolchain no such Xcode carries.
+    Dmg(PathBuf),
     /// An unpacked `Xcode.app`.
     App(PathBuf),
 }
@@ -70,9 +73,12 @@ impl Input {
             let read = file.read(&mut head)?;
             head[..read].to_vec()
         };
+        if crate::dmg::is_image(path) {
+            return Ok(Self::Dmg(path.to_path_buf()));
+        }
         if !magic.starts_with(b"xar!") {
             return Err(Error::msg(format!(
-                "The file at '{}' does not appear to be a valid XIP file.",
+                "The file at '{}' does not appear to be a valid XIP or DMG file.",
                 path.display()
             )));
         }
@@ -554,22 +560,26 @@ impl Importer<'_> {
         let mut stage: Option<PathBuf> = None;
         match &self.input {
             Input::App(path) => app = path.clone(),
-            Input::Xip(xip) => {
+            Input::Xip(archive) | Input::Dmg(archive) => {
                 let dir = paths::cache()?.join("import-stage");
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir)?;
-                let names = crate::xip::extract_matching(
-                    xip,
-                    &dir,
-                    &|name| self.wanted(name),
-                    |done, total| {
+                let wanted = |name: &str| self.wanted(name);
+                let shown = |label: &'static str| {
+                    move |done: u64, total: u64| {
                         if let Some(percent) =
                             done.checked_mul(100).and_then(|n| n.checked_div(total))
                         {
-                            print!("\r[Extracting XIP] {percent}%");
+                            print!("\r[Extracting {label}] {percent}%");
                         }
-                    },
-                )?;
+                    }
+                };
+                let names = match &self.input {
+                    Input::Dmg(_) => {
+                        crate::dmg::extract_matching(archive, &dir, &wanted, shown("DMG"))?
+                    }
+                    _ => crate::xip::extract_matching(archive, &dir, &wanted, shown("XIP"))?,
+                };
                 println!();
                 let mut apps = names
                     .iter()
@@ -580,8 +590,16 @@ impl Importer<'_> {
                 apps.dedup();
                 app = match apps.len() {
                     1 => dir.join(apps[0]),
-                    0 => return Err(Error::msg("Unrecognized xip layout (Xcode.app not found)")),
-                    _ => return Err(Error::msg("Unrecognized xip layout (multiple apps found)")),
+                    0 => {
+                        return Err(Error::msg(
+                            "Unrecognized archive layout (Xcode.app not found)",
+                        ))
+                    }
+                    _ => {
+                        return Err(Error::msg(
+                            "Unrecognized archive layout (multiple apps found)",
+                        ))
+                    }
                 };
                 stage = Some(dir);
             }
@@ -2042,6 +2060,12 @@ impl Builder {
             }
             (Input::Xip(_), Mode::Update) => {
                 return Err(Error::msg("Can't update with xip input"));
+            }
+            (Input::Dmg(_), _) => {
+                return Err(Error::msg(
+                    "an Xcode disk image carries no Swift toolchain a bundle can build with; \
+                     install from a current Xcode, then add this one's SDKs with `xtool sdk import`",
+                ));
             }
             (Input::App(app), Mode::BuildSlim) => app_dir = app.clone(),
             (Input::App(app), Mode::Update) => {

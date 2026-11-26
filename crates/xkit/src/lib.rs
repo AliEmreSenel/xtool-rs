@@ -29,6 +29,7 @@ pub mod air;
 pub mod airc;
 pub mod car;
 pub mod developer;
+pub mod dmg;
 pub mod ds;
 pub mod dsc;
 pub mod error;
