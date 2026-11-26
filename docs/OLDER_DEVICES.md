@@ -76,6 +76,18 @@ Otherwise the newest pool SDK that carries the architecture is used.
 on a fixture: an armv7 executable with iOS 5.0 as its minimum and 6.1 as its
 SDK, entering through `LC_UNIXTHREAD` the way iOS 5 expects.
 
+## Signing
+
+A 32-bit image is signed the way its devices verify: one SHA-1 code
+directory over 4 KiB pages, the hash and page size of iOS 5 to 10, with the
+five special slots of its era (no DER entitlements, which came with iOS 15).
+With an identity, the CMS signature over that directory uses a SHA-1 digest
+and names its cdhash. A 64-bit image keeps the SHA-256 signature current iOS
+requires. The bundle seal already carries the SHA-1 `files` and `rules` that
+iOS 5 reads, beside the newer `files2` and `rules2`. Tests check the layout and
+the CMS. An ld64-linked armv7 binary signed here has every page hash checked by
+a separate verifier. The signature has not yet been run on an iOS 5 device.
+
 ## Limits
 
 - **No Swift.** The Swift runtime needs iOS 12 on arm64, which no armv7 device

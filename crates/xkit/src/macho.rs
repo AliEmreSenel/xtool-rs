@@ -4,8 +4,11 @@
 //! own `kern/cs_blobs.h` and `mach-o/loader.h`: an `LC_CODE_SIGNATURE` SuperBlob
 //! holding a SHA-256 CodeDirectory, XML/DER entitlements, bundle seals and a
 //! CMS detached signature over the code directory.
-//! The iOS toolchain builds thin 64-bit little-endian images, so those are what
-//! this signs; anything else reports [`crate::Error::Unsupported`].
+//! It signs thin little-endian images: the 64-bit ones current iOS runs, and
+//! the 32-bit armv7 of devices that stop at iOS 10. Those get the signature of
+//! their era: a SHA-1 code directory over 4 KiB pages, which is what iOS 5
+//! reads, under a CMS signature with a SHA-1 digest. Anything else reports an
+//! error.
 
 use std::path::Path;
 
@@ -19,7 +22,9 @@ use crate::{Error, Result};
 /// `LC_CODE_SIGNATURE`: the `linkedit_data_command` carrying the signature.
 pub const LC_CODE_SIGNATURE: u32 = 0x1d;
 const LC_SEGMENT_64: u32 = 0x19;
+const LC_SEGMENT: u32 = 0x1;
 const MH_MAGIC_64: u32 = 0xfeed_facf;
+const MH_MAGIC: u32 = 0xfeed_face;
 
 /// `mach_header_64` is 32 bytes; load commands follow it.
 const HEADER: usize = 32;
@@ -57,6 +62,93 @@ const SPECIAL_ENTITLEMENTS: usize = 5;
 
 /// Code-page size used for the ARM64 iOS images signed by xtool.
 pub const DEFAULT_PAGE_SIZE: u32 = 16 * 1024;
+/// Code-page size of a 32-bit image: the 4 KiB page its kernels hash.
+pub const LEGACY_PAGE_SIZE: u32 = 4 * 1024;
+
+/// Where a thin image keeps what signing reads, by its word size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    bits64: bool,
+}
+
+impl Layout {
+    /// `mach_header_64` is 32 bytes, `mach_header` 28.
+    fn header(self) -> usize {
+        if self.bits64 {
+            HEADER
+        } else {
+            28
+        }
+    }
+    fn segment_cmd(self) -> u32 {
+        if self.bits64 {
+            LC_SEGMENT_64
+        } else {
+            LC_SEGMENT
+        }
+    }
+    /// `segment_command` is 56 bytes and its sections 68; the 64-bit ones
+    /// are 72 and 80.
+    fn segment_size(self) -> usize {
+        if self.bits64 {
+            SEGMENT_SIZE
+        } else {
+            56
+        }
+    }
+    fn section_size(self) -> usize {
+        if self.bits64 {
+            SECTION_SIZE
+        } else {
+            68
+        }
+    }
+    fn nsects(self, b: &[u8], seg: usize) -> usize {
+        u32le(b, seg + if self.bits64 { 64 } else { 48 }).unwrap_or(0) as usize
+    }
+    fn section_offset(self, b: &[u8], section: usize) -> usize {
+        u32le(b, section + if self.bits64 { 48 } else { 40 }).unwrap_or(0) as usize
+    }
+    fn wide(self, b: &[u8], at64: usize, at32: usize) -> u64 {
+        if self.bits64 {
+            u64le(b, at64).unwrap_or(0)
+        } else {
+            u32le(b, at32).unwrap_or(0) as u64
+        }
+    }
+    fn put_wide(self, b: &mut [u8], at64: usize, at32: usize, value: u64) {
+        if self.bits64 {
+            put_u64(b, at64, value);
+        } else {
+            put_u32(b, at32, value as u32);
+        }
+    }
+    fn vmsize(self, b: &[u8], seg: usize) -> u64 {
+        self.wide(b, seg + 32, seg + 28)
+    }
+    fn fileoff(self, b: &[u8], seg: usize) -> u64 {
+        self.wide(b, seg + 40, seg + 32)
+    }
+    fn filesize(self, b: &[u8], seg: usize) -> u64 {
+        self.wide(b, seg + 48, seg + 36)
+    }
+    fn page_size(self) -> u32 {
+        if self.bits64 {
+            DEFAULT_PAGE_SIZE
+        } else {
+            LEGACY_PAGE_SIZE
+        }
+    }
+    /// A 64-bit image hashes with SHA-256. A 32-bit one runs on iOS 10 at
+    /// most, and from iOS 5 on, so it hashes with SHA-1, which all of them read.
+    fn hash(self) -> HashAlg {
+        if self.bits64 {
+            HashAlg::Sha256
+        } else {
+            HashAlg::Sha1
+        }
+    }
+}
 
 /// Everything one signature is derived from.
 #[derive(Default)]
@@ -77,9 +169,9 @@ pub struct Signing<'a> {
 }
 
 impl Signing<'_> {
-    fn page_size(&self) -> u32 {
+    fn page_size_for(&self, layout: Layout) -> u32 {
         if self.page_size == 0 {
-            DEFAULT_PAGE_SIZE
+            layout.page_size()
         } else {
             self.page_size
         }
@@ -116,9 +208,9 @@ pub fn sign_bytes(bytes: &mut Vec<u8>, signing: &Signing) -> Result<()> {
     // Nothing inside a signature depends on the command table, so a probe pass
     // reports the length the real pass will produce.
     image.set_signature(bytes, code_limit, 0)?;
-    let probe = build_signature(bytes, signing)?;
+    let probe = build_signature(bytes, signing, image.layout)?;
     image.set_signature(bytes, code_limit, probe.len())?;
-    let signature = build_signature(bytes, signing)?;
+    let signature = build_signature(bytes, signing, image.layout)?;
     if signature.len() != probe.len() {
         return Err(Error::msg("signature length is not stable across passes"));
     }
@@ -185,7 +277,7 @@ pub fn is_macho(bytes: &[u8]) -> bool {
 
 /// True when the image carries a code signature; `None` when it is not a Mach-O.
 pub fn check_signed(bytes: &[u8]) -> Option<bool> {
-    if u32le(bytes, 0)? == MH_MAGIC_64 {
+    if matches!(u32le(bytes, 0)?, MH_MAGIC_64 | MH_MAGIC) {
         return MachO::parse(bytes)
             .ok()
             .map(|image| image.signature_range(bytes).is_some());
@@ -317,8 +409,9 @@ fn cstr(bytes: &[u8], offset: usize) -> &str {
     std::str::from_utf8(&tail[..end]).unwrap_or_default()
 }
 
-/// A parsed thin 64-bit little-endian Mach-O header.
+/// A parsed thin little-endian Mach-O header, 64-bit or 32-bit.
 pub struct MachO {
+    layout: Layout,
     ncmds: usize,
     sizeofcmds: usize,
     signature_cmd: Option<usize>,
@@ -327,31 +420,34 @@ pub struct MachO {
 
 impl MachO {
     pub fn parse(bytes: &[u8]) -> Result<MachO> {
-        let bad = || Error::msg("not a 64-bit little-endian Mach-O image");
-        if u32le(bytes, 0).ok_or_else(bad)? != MH_MAGIC_64 {
-            return Err(bad());
-        }
+        let bad = || Error::msg("not a thin little-endian Mach-O image");
+        let layout = match u32le(bytes, 0).ok_or_else(bad)? {
+            MH_MAGIC_64 => Layout { bits64: true },
+            MH_MAGIC => Layout { bits64: false },
+            _ => return Err(bad()),
+        };
         let ncmds = u32le(bytes, 16).ok_or_else(bad)? as usize;
         let sizeofcmds = u32le(bytes, 20).ok_or_else(bad)? as usize;
         let mut image = MachO {
+            layout,
             ncmds,
             sizeofcmds,
             signature_cmd: None,
             linkedit_cmd: None,
         };
-        let mut off = HEADER;
+        let mut off = layout.header();
         for _ in 0..ncmds {
             let cmd = u32le(bytes, off).ok_or_else(bad)?;
             let size = u32le(bytes, off + 4).ok_or_else(bad)? as usize;
             if size < 8 || off + size > bytes.len() {
                 return Err(bad());
             }
-            match cmd {
-                LC_CODE_SIGNATURE => image.signature_cmd = Some(off),
-                LC_SEGMENT_64 if segment_name(bytes, off).as_deref() == Some("__LINKEDIT") => {
-                    image.linkedit_cmd = Some(off);
-                }
-                _ => {}
+            if cmd == LC_CODE_SIGNATURE {
+                image.signature_cmd = Some(off);
+            } else if cmd == layout.segment_cmd()
+                && segment_name(bytes, off).as_deref() == Some("__LINKEDIT")
+            {
+                image.linkedit_cmd = Some(off);
             }
             off += size;
         }
@@ -374,7 +470,8 @@ impl MachO {
         if self.signature_cmd.is_some() {
             return Ok(());
         }
-        let at = HEADER + self.sizeofcmds;
+        let layout = self.layout;
+        let at = layout.header() + self.sizeofcmds;
         if at > bytes.len() {
             return Err(Error::msg(
                 "Mach-O load commands run past the end of the file",
@@ -384,17 +481,17 @@ impl MachO {
         // relationship. Use the linker's header padding; inserting 16 bytes
         // here corrupts every segment after __TEXT and its PC-relative code.
         let mut first_section = bytes.len();
-        let mut off = HEADER;
+        let mut off = layout.header();
         for _ in 0..self.ncmds {
             let cmd = u32le(bytes, off).unwrap_or_default();
             let size = u32le(bytes, off + 4).unwrap_or_default() as usize;
             if size < 8 {
                 break;
             }
-            if cmd == LC_SEGMENT_64 {
-                for i in 0..u32le(bytes, off + 64).unwrap_or(0) as usize {
-                    let section = off + SEGMENT_SIZE + i * SECTION_SIZE;
-                    let start = u32le(bytes, section + 48).unwrap_or(0) as usize;
+            if cmd == layout.segment_cmd() {
+                for i in 0..layout.nsects(bytes, off) {
+                    let section = off + layout.segment_size() + i * layout.section_size();
+                    let start = layout.section_offset(bytes, section);
                     if start > 0 {
                         first_section = first_section.min(start);
                     }
@@ -420,18 +517,21 @@ impl MachO {
     /// to cover it: the kernel maps the segment, and the loader validates that
     /// the signature lies inside it.
     fn set_signature(&self, bytes: &mut [u8], dataoff: usize, len: usize) -> Result<()> {
-        let cmd = self.signature_cmd.unwrap_or(HEADER + self.sizeofcmds);
+        let layout = self.layout;
+        let cmd = self
+            .signature_cmd
+            .unwrap_or(layout.header() + self.sizeofcmds);
         put_u32(bytes, cmd + 8, dataoff as u32);
         put_u32(bytes, cmd + 12, len as u32);
         if let Some(seg) = self.linkedit_cmd {
-            let fileoff = u64le(bytes, seg + 40).unwrap_or(0) as usize;
+            let fileoff = layout.fileoff(bytes, seg) as usize;
             let end = dataoff + len;
             if end > fileoff {
-                put_u64(bytes, seg + 48, (end - fileoff) as u64);
-                let size = u64le(bytes, seg + 32)
-                    .unwrap_or(0)
-                    .max(align(end - fileoff, DEFAULT_PAGE_SIZE as usize) as u64);
-                put_u64(bytes, seg + 32, size);
+                layout.put_wide(bytes, seg + 48, seg + 36, (end - fileoff) as u64);
+                let size = layout
+                    .vmsize(bytes, seg)
+                    .max(align(end - fileoff, layout.page_size() as usize) as u64);
+                layout.put_wide(bytes, seg + 32, seg + 28, size);
             }
         }
         Ok(())
@@ -446,10 +546,12 @@ fn segment_name(bytes: &[u8], at: usize) -> Option<String> {
 
 /// Assemble the embedded signature: the code directory, the entitlements and,
 /// for a real identity, a CMS signature over the code directory.
-fn build_signature(code: &[u8], signing: &Signing) -> Result<Vec<u8>> {
+fn build_signature(code: &[u8], signing: &Signing, layout: Layout) -> Result<Vec<u8>> {
     let entitlements = signing.entitlements.map(|e| blob(CSMAGIC_ENTITLEMENTS, e));
+    // DER entitlements arrived with iOS 15, which no 32-bit device runs.
     let der_entitlements = signing
         .entitlements
+        .filter(|_| layout.bits64)
         .map(|xml| {
             let value = crate::plistx::decode(xml)?;
             Ok::<_, Error>(blob(CSMAGIC_DER_ENTITLEMENTS, &der_plist(&value)?))
@@ -468,7 +570,8 @@ fn build_signature(code: &[u8], signing: &Signing) -> Result<Vec<u8>> {
     if let Some(resources) = signing.resources {
         special.push((3, resources.to_vec()));
     }
-    let directory = code_directory_blob(code, signing, HashAlg::Sha256, &special);
+    let alg = layout.hash();
+    let directory = code_directory_blob(code, signing, layout, &special);
     let mut parts = vec![(SLOT_CODEDIRECTORY, directory.clone())];
     parts.push((2, special[0].1.clone()));
     if let Some(ent) = &entitlements {
@@ -480,7 +583,7 @@ fn build_signature(code: &[u8], signing: &Signing) -> Result<Vec<u8>> {
     if let Some((der, key_pem)) = signing.identity {
         parts.push((
             SLOT_CMS,
-            blob(CSMAGIC_BLOBWRAPPER, &cms(&directory, der, key_pem)?),
+            blob(CSMAGIC_BLOBWRAPPER, &cms(&directory, alg, der, key_pem)?),
         ));
     }
     Ok(super_blob(&parts))
@@ -489,9 +592,17 @@ fn build_signature(code: &[u8], signing: &Signing) -> Result<Vec<u8>> {
 fn code_directory_blob(
     code: &[u8],
     signing: &Signing,
-    alg: HashAlg,
+    layout: Layout,
     special: &[(usize, Vec<u8>)],
 ) -> Vec<u8> {
+    let alg = layout.hash();
+    // Seven special slots name the DER entitlements; an image without them
+    // carries the five slots its era's code directory had.
+    let special_slots = if layout.bits64 {
+        CD_SPECIAL_SLOTS
+    } else {
+        SPECIAL_ENTITLEMENTS
+    };
     let ident = signing.identifier.as_bytes();
     let team = signing.team_id.unwrap_or_default().as_bytes();
     let ident_offset = align(CD_HEADER, 16);
@@ -499,10 +610,10 @@ fn code_directory_blob(
     let team_offset = (!team.is_empty()).then_some(after_ident);
     let after_team = team_offset.map_or(after_ident, |at| align(at + team.len() + 1, 16));
     let hash_size = alg.size();
-    let hash_offset = align(after_team + CD_SPECIAL_SLOTS * hash_size, 16);
+    let hash_offset = align(after_team + special_slots * hash_size, 16);
 
     let limit = code.len();
-    let page_size = signing.page_size() as usize;
+    let page_size = signing.page_size_for(layout) as usize;
     let pages = limit.div_ceil(page_size);
     let total = hash_offset + pages * hash_size;
     let mut out = vec![0u8; total];
@@ -519,24 +630,24 @@ fn code_directory_blob(
     put_be_u32(&mut out, 12, flags);
     put_be_u32(&mut out, 16, hash_offset as u32);
     put_be_u32(&mut out, 20, ident_offset as u32);
-    put_be_u32(&mut out, 24, CD_SPECIAL_SLOTS as u32);
+    put_be_u32(&mut out, 24, special_slots as u32);
     put_be_u32(&mut out, 28, pages as u32);
     put_be_u32(&mut out, 32, limit as u32);
     out[36] = hash_size as u8;
     out[37] = alg.id();
     out[38] = 0; // platform: not a platform binary
-    out[39] = signing.page_size().trailing_zeros() as u8;
+    out[39] = signing.page_size_for(layout).trailing_zeros() as u8;
     put_be_u32(&mut out, 48, team_offset.unwrap_or(0) as u32);
     put_be_u64(&mut out, 56, limit as u64);
     // The executable segment is the file-backed __TEXT region.
     if let Ok(image) = MachO::parse(code) {
-        let mut at = HEADER;
+        let mut at = layout.header();
         for _ in 0..image.ncmds {
-            if u32le(code, at) == Some(LC_SEGMENT_64)
+            if u32le(code, at) == Some(layout.segment_cmd())
                 && segment_name(code, at).as_deref() == Some("__TEXT")
             {
-                put_be_u64(&mut out, 64, u64le(code, at + 40).unwrap_or(0));
-                put_be_u64(&mut out, 72, u64le(code, at + 48).unwrap_or(0));
+                put_be_u64(&mut out, 64, layout.fileoff(code, at));
+                put_be_u64(&mut out, 72, layout.filesize(code, at));
             }
             at += u32le(code, at + 4).unwrap_or(0) as usize;
         }
@@ -564,9 +675,11 @@ fn code_directory_blob(
     out
 }
 
-/// A detached CMS signature with Apple's hash-agility attributes binding the
-/// SHA-256 code directory. The content type stays pkcs7-data throughout.
-fn cms(directory: &[u8], cert_der: &[u8], key_pem: &str) -> Result<Vec<u8>> {
+/// A detached CMS signature over the code directory. A SHA-256 directory is
+/// bound by Apple's hash-agility attributes; a SHA-1 one, for a 32-bit image,
+/// is signed with a SHA-1 digest and names its cdhash, the form the iOS
+/// releases those devices run verify. The content type stays pkcs7-data.
+fn cms(directory: &[u8], alg: HashAlg, cert_der: &[u8], key_pem: &str) -> Result<Vec<u8>> {
     use plist::Value;
     let cert = X509::from_der(cert_der)?;
     let key = PKey::private_key_from_pem(key_pem.as_bytes())?;
@@ -579,11 +692,16 @@ fn cms(directory: &[u8], cert_der: &[u8], key_pem: &str) -> Result<Vec<u8>> {
     const DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
     const SIGNED: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
     const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
-    let sha256 = HashAlg::Sha256.hash(directory);
+    const SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
+    let digest = alg.hash(directory);
+    let (oid, message_digest) = match alg {
+        HashAlg::Sha256 => (SHA256, MessageDigest::sha256()),
+        HashAlg::Sha1 => (SHA1, MessageDigest::sha1()),
+    };
     let hashes = crate::plistx::encode_xml(&crate::plistx::dict_with(|d| {
         d.insert(
             "cdhashes".into(),
-            Value::Array(vec![Value::Data(sha256[..20].to_vec())]),
+            Value::Array(vec![Value::Data(digest[..20].to_vec())]),
         );
     }))?;
     let attribute = |oid: &[u8], value: Vec<u8>| der_sequence(&[der(0x06, oid), der(0x31, &value)]);
@@ -594,23 +712,27 @@ fn cms(directory: &[u8], cert_der: &[u8], key_pem: &str) -> Result<Vec<u8>> {
         ),
         attribute(
             &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04],
-            der(0x04, &sha256),
+            der(0x04, &digest),
         ),
         attribute(
             &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x09, 0x01],
             der(0x04, &hashes),
         ),
     ];
-    let agility = [der_sequence(&[der(0x06, SHA256), der(0x04, &sha256)])];
-    attrs.push(attribute(
-        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x09, 0x02],
-        agility.concat(),
-    ));
+    // The second agility attribute names a SHA-256 directory; iOS 11 brought
+    // it, and a SHA-1 signature is for the releases before.
+    if alg == HashAlg::Sha256 {
+        let agility = [der_sequence(&[der(0x06, SHA256), der(0x04, &digest)])];
+        attrs.push(attribute(
+            &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x09, 0x02],
+            agility.concat(),
+        ));
+    }
     attrs.sort();
-    let mut signer = Signer::new(MessageDigest::sha256(), &key)?;
+    let mut signer = Signer::new(message_digest, &key)?;
     signer.update(&der(0x31, &attrs.concat()))?;
     let signature = signer.sign_to_vec()?;
-    let algorithm = der_sequence(&[der(0x06, SHA256), der(0x05, &[])]);
+    let algorithm = der_sequence(&[der(0x06, oid), der(0x05, &[])]);
     let mut serial = cert.serial_number().to_bn()?.to_vec();
     if serial.first().is_none_or(|b| b & 0x80 != 0) {
         serial.insert(0, 0);
@@ -734,26 +856,31 @@ fn super_blob(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HashAlg {
+    Sha1,
     Sha256,
 }
 
 impl HashAlg {
+    /// `CS_HASHTYPE_SHA1` is 1, `CS_HASHTYPE_SHA256` 2.
     fn id(self) -> u8 {
         match self {
+            HashAlg::Sha1 => 1,
             HashAlg::Sha256 => 2,
         }
     }
 
     fn size(self) -> usize {
         match self {
+            HashAlg::Sha1 => 20,
             HashAlg::Sha256 => 32,
         }
     }
 
     fn hash(self, data: &[u8]) -> Vec<u8> {
         let digest = match self {
+            HashAlg::Sha1 => MessageDigest::sha1(),
             HashAlg::Sha256 => MessageDigest::sha256(),
         };
         let mut hasher = Hasher::new(digest).expect("the hash algorithm is available");

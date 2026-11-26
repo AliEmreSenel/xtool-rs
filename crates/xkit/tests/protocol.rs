@@ -1812,3 +1812,164 @@ fn group_ids_reach_the_portal_under_the_account_prefix() {
         "a group id is the App ID's shape with a group. prefix, as upstream builds it"
     );
 }
+
+// ---------- 32-bit images: the signature of iOS 5 to 10 ------------------
+
+/// A 32-bit armv7 executable laid out like `synthetic_binary`: `__PAGEZERO`,
+/// a `__TEXT` holding the file with one section, `__LINKEDIT` at the end,
+/// and header padding for the signature command.
+fn synthetic_armv7(len: usize) -> Vec<u8> {
+    const SEGMENT: usize = 56;
+    const SECTION: usize = 68;
+    let sizeofcmds = (3 * SEGMENT + SECTION) as u32;
+    fn put32(out: &mut [u8], at: usize, value: u32) {
+        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn name(out: &mut [u8], at: usize, text: &str) {
+        out[at..at + text.len()].copy_from_slice(text.as_bytes());
+    }
+    let mut out = vec![0u8; len];
+    put32(&mut out, 0, 0xfeed_face); // MH_MAGIC
+    put32(&mut out, 4, 12); // CPU_TYPE_ARM
+    put32(&mut out, 8, 9); // CPU_SUBTYPE_ARM_V7
+    put32(&mut out, 12, 2); // MH_EXECUTE
+    put32(&mut out, 16, 3); // ncmds
+    put32(&mut out, 20, sizeofcmds);
+    let mut at = 28;
+    put32(&mut out, at, 0x1); // LC_SEGMENT
+    put32(&mut out, at + 4, SEGMENT as u32);
+    name(&mut out, at + 8, "__PAGEZERO");
+    put32(&mut out, at + 28, 0x4000); // vmsize
+    at += SEGMENT;
+    put32(&mut out, at, 0x1);
+    put32(&mut out, at + 4, (SEGMENT + SECTION) as u32);
+    name(&mut out, at + 8, "__TEXT");
+    put32(&mut out, at + 24, 0x4000); // vmaddr
+    put32(&mut out, at + 28, 0x4000); // vmsize
+    put32(&mut out, at + 32, 0); // fileoff
+    put32(&mut out, at + 36, len as u32); // filesize
+    put32(&mut out, at + 48, 1); // nsects
+    let section = at + SEGMENT;
+    name(&mut out, section, "__text");
+    name(&mut out, section + 16, "__TEXT");
+    put32(&mut out, section + 32, 0x5000); // addr
+    put32(&mut out, section + 36, 64); // size
+    put32(&mut out, section + 40, 0x1000); // offset
+    at += SEGMENT + SECTION;
+    put32(&mut out, at, 0x1);
+    put32(&mut out, at + 4, SEGMENT as u32);
+    name(&mut out, at + 8, "__LINKEDIT");
+    put32(&mut out, at + 24, 0x8000); // vmaddr
+    put32(&mut out, at + 28, 0x1000); // vmsize
+    put32(&mut out, at + 32, len as u32); // fileoff
+    for (i, byte) in out[0x1000..].iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    out
+}
+
+fn sha1(bytes: &[u8]) -> Vec<u8> {
+    openssl::hash::hash(openssl::hash::MessageDigest::sha1(), bytes)
+        .unwrap()
+        .to_vec()
+}
+
+#[test]
+fn a_32_bit_image_gets_a_sha1_directory_over_4_kib_pages() {
+    let mut image = synthetic_armv7(0x2400);
+    let entitlements = entitlements_xml("com.example.legacy");
+    macho::sign_bytes(
+        &mut image,
+        &macho::Signing {
+            identifier: "com.example.legacy",
+            team_id: Some("TEAMID1234"),
+            entitlements: Some(&entitlements),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sign::check_signed(&image), Some(true));
+    let signature = macho::signature_of(&image).unwrap();
+    let blobs = macho::blobs(signature).unwrap();
+    let slots: Vec<u32> = blobs.iter().map(|(kind, _)| *kind).collect();
+    // No DER entitlements: iOS 15 brought them, and no 32-bit device runs it.
+    assert_eq!(slots, [0, 2, 5]);
+    let cd = macho::code_directory(blobs[0].1).unwrap();
+    assert_eq!(cd.hash_type, 1, "CS_HASHTYPE_SHA1");
+    assert_eq!(cd.hash_size, 20);
+    assert_eq!(1u32 << cd.page_size, 4096);
+    assert_eq!(cd.n_special_slots, 5);
+    assert_eq!(cd.code_limit as usize + signature.len(), image.len());
+    assert_eq!(cd.n_code_slots, 3, "0x2400 of code in 4 KiB pages");
+    let limit = cd.code_limit as usize;
+    for index in 0..cd.n_code_slots as usize {
+        let (from, to) = (index * 4096, ((index + 1) * 4096).min(limit));
+        assert_eq!(
+            &cd.page_hashes[index * 20..index * 20 + 20],
+            sha1(&image[from..to]).as_slice(),
+            "page {index}"
+        );
+    }
+    // Slot -5, the first of five in memory, is the entitlements digest.
+    assert_eq!(
+        &cd.special_hashes[..20],
+        sha1(&cs_blob(0xfade_7171, &entitlements)).as_slice()
+    );
+    // The signature lies inside __LINKEDIT, which grew to a 4 KiB multiple.
+    let linkedit = 28 + 56 + 56 + 68;
+    let filesize = u32::from_le_bytes(image[linkedit + 36..linkedit + 40].try_into().unwrap());
+    let vmsize = u32::from_le_bytes(image[linkedit + 28..linkedit + 32].try_into().unwrap());
+    assert_eq!(0x2400 + filesize as usize, image.len());
+    assert_eq!(vmsize % 4096, 0);
+    assert!(vmsize >= filesize);
+}
+
+#[test]
+fn a_32_bit_images_cms_signs_its_directory_with_sha1() {
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    use openssl::stack::Stack;
+    use openssl::x509::store::X509StoreBuilder;
+    use openssl::x509::X509;
+
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let mut image = synthetic_armv7(0x2000);
+    macho::sign_bytes(
+        &mut image,
+        &macho::Signing {
+            identifier: "com.example.legacy",
+            team_id: Some("TEAMID1234"),
+            identity: Some((certificate.der(), &key_pem)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let signature = macho::signature_of(&image).unwrap();
+    let blobs = macho::blobs(signature).unwrap();
+    assert_eq!(
+        blobs.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        [0, 2, 0x10000]
+    );
+    let der = &blobs[2].1[8..];
+    // The signer's digest algorithm is SHA-1 (1.3.14.3.2.26), and no
+    // SHA-256 (2.16.840.1.101.3.4.2.1) appears anywhere in the signature.
+    assert!(der
+        .windows(7)
+        .any(|w| w == [0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a]));
+    let sha256_oid = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+    assert!(!der.windows(9).any(|w| w == sha256_oid));
+    let pkcs7 = Pkcs7::from_der(der).unwrap();
+    let mut store = X509StoreBuilder::new().unwrap();
+    store
+        .add_cert(X509::from_pem(cert_pem.as_bytes()).unwrap())
+        .unwrap();
+    pkcs7
+        .verify(
+            &Stack::new().unwrap(),
+            &store.build(),
+            Some(blobs[0].1),
+            None,
+            Pkcs7Flags::NOCRL,
+        )
+        .expect("the SHA-1 code directory verifies against the signing certificate");
+}
