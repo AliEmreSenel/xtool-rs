@@ -86,6 +86,31 @@ The AppIntents macros (`crates/xkit/src/macros/appintents.rs`) are xtool's
 own, written from the contract the SDK's interface declares. No Apple macro
 implementation is included in or distributed with this project.
 
+## sweetpad
+
+xtool's App Intents metadata extraction (`crates/xkit/src/appintents/`) is
+derived from [sweetpad](https://github.com/sweetpad-dev/sweetpad), and its
+test fixtures (`crates/xkit/tests/fixtures/appintents/`) are sweetpad's
+captures of Xcode's output for sweetpad's own probe sources. sweetpad is
+distributed under the following license:
+
+```text
+Copyright (c) 2024 Yevenii Hyzyla
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
 ## Apple's ld64
 
 `xtool sdk ld64` downloads Apple's ld64 linker, as packaged by the

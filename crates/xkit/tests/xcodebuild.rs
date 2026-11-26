@@ -104,6 +104,20 @@ fn builds_a_swift_app_for_the_device() {
     // The Info.plist is the project's, not a generated one.
     assert_eq!(d.str("CFBundleDevelopmentRegion"), Some("en"));
 
+    // The intent in `main.swift` is registered from the bundle's App Intents
+    // metadata, which the compile's constant values describe.
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(app.dir.join("Metadata.appintents/extract.actionsdata"))
+            .expect("the bundle's App Intents metadata"),
+    )
+    .unwrap();
+    assert_eq!(metadata["actions"]["Greet"]["title"]["key"], "Greet");
+    assert_eq!(
+        metadata["actions"]["Greet"]["parameters"][0]["name"],
+        "name"
+    );
+    assert!(app.dir.join("Metadata.appintents/version.json").is_file());
+
     // A script's `swift` is this build's shim: the toolchain's driver,
     // with the SDKROOT that poisons its host compiles dropped.
     let swift = std::fs::read_to_string(out.path().join("bin/swift")).unwrap();

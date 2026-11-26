@@ -27,6 +27,7 @@
 pub mod actool;
 pub mod air;
 pub mod airc;
+pub mod appintents;
 pub mod car;
 pub mod ddistore;
 pub mod developer;

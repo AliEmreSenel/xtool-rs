@@ -3287,6 +3287,14 @@ impl<'a> Context<'a> {
                 ))
         });
         let swift = self.swift_sources(target, settings, work)?;
+        // A bundle whose Swift imports App Intents carries the metadata the
+        // system registers its intents from, extracted after the link.
+        let const_values = imports_app_intents(&swift).then(|| {
+            work.join(format!(
+                "{}.swiftconstvalues",
+                module_name(&settings.product_name())
+            ))
+        });
         let mut objects = Vec::new();
         let mut copied_resources = false;
         for phase in target.phases() {
@@ -3296,7 +3304,12 @@ impl<'a> Context<'a> {
                         let job = self.job(target, settings, work);
                         let object =
                             work.join(format!("{}.o", module_name(&settings.product_name())));
-                        job.compile_swift(&swift, &object, module.as_deref())?;
+                        job.compile_swift(
+                            &swift,
+                            &object,
+                            module.as_deref(),
+                            const_values.as_deref(),
+                        )?;
                         objects.push(object);
                     }
                     for source in target.sources(settings) {
@@ -3419,6 +3432,24 @@ impl<'a> Context<'a> {
             std::fs::rename(&dsym, &moved)?;
         }
 
+        // Xcode's "Extract App Intents Metadata" step, after the link: the
+        // bundle's intents, entities and App Shortcuts, which the system
+        // registers at install. A source the metadata cannot describe yet
+        // leaves the bundle without it - the app runs, and the system does
+        // not learn of its intents.
+        if let Some(values) = const_values.as_deref().filter(|v| v.is_file()) {
+            let tools = platform_version(&self.sdk.sdk).unwrap_or_else(|| "xtool".to_owned());
+            match crate::appintents::write_metadata(&[values.to_path_buf()], &dir, &tools) {
+                Ok(crate::appintents::Outcome::Written) => {
+                    tracing::info!("wrote App Intents metadata for {product}")
+                }
+                Ok(crate::appintents::Outcome::Nothing) => {}
+                Err(e) => tracing::warn!(
+                    "{product} carries no App Intents metadata, so the system will not list its intents: {e}"
+                ),
+            }
+        }
+
         // A package product built as a dynamic library rides in the bundle,
         // where the link's `@executable_path/Frameworks` rpath finds it.
         self.embed_dylibs(&dir)?;
@@ -3491,7 +3522,7 @@ impl<'a> Context<'a> {
             // the flat layout the library's own directory carries, and a
             // consumer's `import Module` reads it from there.
             let module = products.join(format!("{}.swiftmodule", job.swift_module()));
-            job.compile_swift(&swift, &object, Some(&module))?;
+            job.compile_swift(&swift, &object, Some(&module), None)?;
             objects.push(object);
         }
         for source in target.sources(settings) {
@@ -5142,9 +5173,27 @@ impl Job<'_> {
     /// sources that import it. A framework's compile also writes the Swift
     /// module at `module`, the file the bundle's `Modules` carries so a
     /// dependent's `import Name` reads it.
-    fn compile_swift(&self, swift: &[PathBuf], object: &Path, module: Option<&Path>) -> Result<()> {
+    fn compile_swift(
+        &self,
+        swift: &[PathBuf],
+        object: &Path,
+        module: Option<&Path>,
+        const_values: Option<&Path>,
+    ) -> Result<()> {
         let mut cmd = self.swift_base(self.debug_info());
         cmd.arg("-c").arg("-wmo");
+        // The constant values App Intents metadata is extracted from: what
+        // the compile records of each type that conforms to the protocols
+        // Xcode lists in `SWIFT_EMIT_CONST_VALUE_PROTOCOLS`.
+        if let Some(values) = const_values {
+            let list = self.work.join("const_extract_protocols.json");
+            std::fs::create_dir_all(self.work)?;
+            std::fs::write(&list, crate::appintents::protocols_list())?;
+            cmd.arg("-emit-const-values-path")
+                .arg(values)
+                .arg("-const-gather-protocols-list")
+                .arg(&list);
+        }
         if let Some(module) = module {
             std::fs::create_dir_all(
                 module
@@ -5594,6 +5643,41 @@ fn host_tool_paths(script: &str, bin: &Path) -> String {
         }
     }
     text
+}
+
+/// Whether any of a target's Swift sources imports App Intents - plainly,
+/// with an access level, or `@_exported`.
+fn imports_app_intents(sources: &[PathBuf]) -> bool {
+    sources.iter().any(|source| {
+        std::fs::read_to_string(source).is_ok_and(|text| {
+            text.lines().any(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                words.iter().position(|w| *w == "import").is_some_and(|i| {
+                    words.get(i + 1) == Some(&"AppIntents")
+                        && words[..i].iter().all(|w| {
+                            w.starts_with('@')
+                                || matches!(
+                                    *w,
+                                    "public" | "package" | "internal" | "fileprivate" | "private"
+                                )
+                        })
+                })
+            })
+        })
+    })
+}
+
+/// The version of the platform an SDK sits in, `27.1` for
+/// `iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk`: what a bundle's App
+/// Intents metadata names as the tools it was built with.
+fn platform_version(sdk: &Path) -> Option<String> {
+    let platform = sdk.parent()?.parent()?.parent()?;
+    let plist = plist::Value::from_file(platform.join("Info.plist")).ok()?;
+    plist
+        .as_dictionary()?
+        .get("CFBundleVersion")?
+        .as_string()
+        .map(str::to_owned)
 }
 
 /// A script's paths spelled the way the filesystem carries them. Xcode runs
@@ -6737,6 +6821,30 @@ mod tests {
              \"${SRCROOT}/Buildsystem/Tools/update_strings.py\" $SRCROOT/Buildsystem/Out/new.txt\n\
              curl https://example.com/buildsystem/tools ./Resources/*.strings\n"
         );
+    }
+
+    #[test]
+    fn a_target_that_imports_app_intents_is_found_by_its_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let plain = file("a.swift", "import SwiftUI\nlet x = \"import AppIntents\"\n");
+        assert!(!imports_app_intents(std::slice::from_ref(&plain)));
+        for text in [
+            "import AppIntents\n",
+            "  public import AppIntents // the system's\n",
+            "@_exported import AppIntents\n",
+        ] {
+            let source = file("b.swift", text);
+            assert!(imports_app_intents(&[plain.clone(), source]), "{text}");
+        }
+        assert!(!imports_app_intents(&[file(
+            "c.swift",
+            "import AppIntentsTesting\n"
+        )]));
     }
 
     #[test]
