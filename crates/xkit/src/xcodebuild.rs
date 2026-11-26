@@ -4463,6 +4463,15 @@ impl Job<'_> {
             if source.kind == FileType::ObjCxx {
                 cmd.arg("-fcxx-modules");
             }
+            // A framework that defines a module compiles its own sources as
+            // that module, the way Xcode names it to clang: its headers are
+            // then read as text, never imported. SignalServiceKit's sources
+            // include a header by its bare name and again through the
+            // umbrella `<SignalServiceKit/SignalServiceKit.h>`, and read as
+            // the module the second time they define every class twice.
+            if self.settings.flag("DEFINES_MODULE", false) {
+                cmd.arg(format!("-fmodule-name={}", self.swift_module()));
+            }
         }
         // A package's module imported by a source builds here, in clang's
         // implicit module build, with this line's flags; SwiftPM compiles a
