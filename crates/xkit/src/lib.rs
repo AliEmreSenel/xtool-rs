@@ -42,6 +42,7 @@ pub mod intents;
 pub mod ld64;
 pub mod lsp;
 pub mod macho;
+pub mod macpaths;
 pub mod macros;
 pub mod metal;
 pub mod mig;

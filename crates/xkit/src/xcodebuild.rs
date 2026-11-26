@@ -1283,6 +1283,9 @@ struct Context<'a> {
     warnings: Vec<String>,
     built: Built,
     scripts: usize,
+    /// The `/usr` overlay scripts see macOS's tool paths through, made the
+    /// first time a script runs; `None` inside on a host that cannot.
+    mac_paths: Option<Option<crate::macpaths::MacPaths>>,
 }
 
 impl<'a> Context<'a> {
@@ -1372,6 +1375,7 @@ impl<'a> Context<'a> {
             warnings: Vec::new(),
             built: Built::new(),
             scripts: 0,
+            mac_paths: None,
             configuration: request.configuration.clone(),
         };
         context.register(request.target.project());
@@ -3845,6 +3849,15 @@ impl<'a> Context<'a> {
         std::fs::create_dir_all(work.join("Generated"))?;
         let mut cmd = Command::new("/bin/sh");
         cmd.arg(&file).current_dir(settings.src_root()).envs(env);
+        // The scripts the phase runs in turn are the project's files, which
+        // call Xcode's tools at macOS's paths: they run where those paths
+        // answer.
+        let paths = self.mac_paths.get_or_insert_with(|| {
+            crate::macpaths::MacPaths::prepare(&self.bin, &self.work.join("MacOSUsr"))
+        });
+        if let Some(paths) = paths {
+            paths.apply(&mut cmd)?;
+        }
         tracing::info!("running script phase `{name}`");
         // A script's failure is the build's. A script that runs a tool this
         // host does not carry - the shell's 126, the shell's 127 - names a
