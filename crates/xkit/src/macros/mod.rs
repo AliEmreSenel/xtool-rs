@@ -15,6 +15,7 @@
 //! The wire format is swift-syntax's plugin protocol: each message is a
 //! little-endian 64-bit length and that many bytes of JSON.
 
+mod animatable;
 mod appintents;
 mod swiftui;
 pub mod syntax;
@@ -56,8 +57,14 @@ pub struct Request {
     /// The protocols of an extension macro's list the type does not conform
     /// to yet, as written in an inheritance clause.
     pub conformances: Option<String>,
+    /// The declarations around the expansion, innermost first, each as
+    /// source with an empty body: `extension EnvironmentValues {}`.
+    pub lexical: Vec<String>,
+    /// The file of the expansion, as `#file` spells it, and the line the
+    /// declaration (or a freestanding macro) starts on.
+    pub file: String,
+    pub line: u64,
     /// Where a diagnostic about the expansion points.
-    file: String,
     offset: u64,
 }
 
@@ -159,7 +166,7 @@ fn handle(message: &Value) -> Value {
 fn request(body: &Value, syntax: &Value, decl: Option<&Value>) -> Request {
     let text = |v: &Value| v.as_str().map(str::to_owned);
     let source = |node: &Value| text(&node["source"]).unwrap_or_default();
-    let (attribute, decl) = match decl {
+    let (attribute, decl_source) = match decl {
         Some(decl) => (source(syntax), source(decl)),
         None => (String::new(), source(syntax)),
     };
@@ -169,10 +176,21 @@ fn request(body: &Value, syntax: &Value, decl: Option<&Value>) -> Request {
         role: text(&body["macroRole"]).unwrap_or_default(),
         discriminator: text(&body["discriminator"]).unwrap_or_default(),
         attribute,
-        decl,
+        decl: decl_source,
         extended_type: text(&body["extendedTypeSyntax"]["source"]),
         conformances: text(&body["conformanceListSyntax"]["source"]),
+        lexical: body["lexicalContext"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| text(&node["source"]))
+            .collect(),
         file: text(&syntax["location"]["fileName"]).unwrap_or_default(),
+        line: decl
+            .map(|decl| &decl["location"])
+            .unwrap_or(&syntax["location"])["line"]
+            .as_u64()
+            .unwrap_or(0),
         offset: syntax["location"]["offset"].as_u64().unwrap_or(0),
     }
 }

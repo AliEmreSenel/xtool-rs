@@ -1,4 +1,5 @@
-//! `SwiftUIMacros`: `@State` and the helper macros its expansion carries.
+//! `SwiftUIMacros`: `@State` and `@Entry`, and the helper macros their
+//! expansions carry; `@Animatable` is in `animatable`.
 //!
 //! Since the iOS 27 SDK, `@State` is a macro rather than a property wrapper:
 //! a peer role that adds the `_name` storage and the `$name` binding, and an
@@ -17,6 +18,9 @@ use super::syntax::{self, Tokens, Var};
 use super::{Expansion, Request};
 
 pub fn expand(req: &Request) -> Expansion {
+    if let Some(expansion) = super::animatable::expand(req) {
+        return expansion;
+    }
     match req.type_name.as_str() {
         "StateMacro" => match req.role.as_str() {
             "peer" => state_peers(req),
@@ -27,7 +31,148 @@ pub fn expand(req: &Request) -> Expansion {
         "StateProjectedValueMacro" => projected_value(req, "__"),
         "StatePropertyWrapperStorageMacro" => wrapper_storage(req),
         "StateInitialStoredValueMacro" => initial_stored_value(req),
+        "EntryMacro" => match req.role.as_str() {
+            "peer" => entry_key(req),
+            "accessor" => entry_accessors(req),
+            _ => Expansion::unsupported(req),
+        },
+        "EntryDefaultValueMacro" => entry_default_getter(req),
+        "SendableEntryDefaultMacro" => entry_default_declaration(req, "static let"),
+        "UnsafeEntryDefaultMacro" => {
+            entry_default_declaration(req, "nonisolated(unsafe) static var")
+        }
+        // The type checks Apple's expansion runs say nothing when they pass.
+        "EntryTypeCheckMacro" | "EntryTypeCheckClassMacro" => Expansion::of(vec!["()".to_owned()]),
         _ => Expansion::unsupported(req),
+    }
+}
+
+/// The key protocol an `@Entry` property's key conforms to, by the type the
+/// enclosing extension extends; `None` outside the four that take one.
+fn entry_key_type(req: &Request) -> Option<(&'static str, bool)> {
+    let context = req.lexical.first()?;
+    let tokens = Tokens::new(context);
+    let decl = syntax::type_decl(&tokens)?;
+    if decl.keyword != "extension" {
+        return None;
+    }
+    let extended = decl.name.split_whitespace().collect::<String>();
+    let leaf = extended.rsplit('.').next().unwrap_or(&extended);
+    let qualified_by = |modules: &[&str]| {
+        extended == leaf || modules.iter().any(|m| extended == format!("{m}.{leaf}"))
+    };
+    match leaf {
+        "EnvironmentValues" if qualified_by(&["SwiftUI", "SwiftUICore"]) => {
+            Some(("SwiftUICore.EnvironmentKey", false))
+        }
+        "Transaction" if qualified_by(&["SwiftUI", "SwiftUICore"]) => {
+            Some(("SwiftUICore.TransactionKey", false))
+        }
+        "ContainerValues" if qualified_by(&["SwiftUI", "SwiftUICore"]) => {
+            Some(("SwiftUICore.ContainerValueKey", false))
+        }
+        "FocusedValues" if qualified_by(&["SwiftUI"]) => Some(("SwiftUI.FocusedValueKey", true)),
+        _ => None,
+    }
+}
+
+/// `@Entry var name: T = value` in an extension of `EnvironmentValues` and
+/// its kin: the key the values are stored under, whose default is the
+/// property's initial value. A focused value has no default: its key names
+/// the type the optional property wraps.
+fn entry_key(req: &Request) -> Expansion {
+    let Some((key_type, focused)) = entry_key_type(req) else {
+        return Expansion::error(
+            "'@Entry' macro can only attach to var declarations inside extensions of EnvironmentValues, ContainerValues, Transaction, or FocusedValues",
+        );
+    };
+    let tokens = Tokens::new(&req.decl);
+    let Some(var) = syntax::var(&tokens) else {
+        return Expansion::of(Vec::new());
+    };
+    if var.keyword == "let" {
+        return Expansion::error("'@Entry' can only be applied to a 'var' declaration");
+    }
+    let [binding] = var.bindings.as_slice() else {
+        return Expansion::error(
+            "'@Entry' can only be applied to a 'var' declaration with a simple name",
+        );
+    };
+    let Some(name) = &binding.name else {
+        return Expansion::error(
+            "'@Entry' can only be applied to a 'var' declaration with a simple name",
+        );
+    };
+    if focused {
+        let wrapped = binding
+            .ty
+            .as_deref()
+            .filter(|_| binding.optional)
+            .and_then(|ty| ty.strip_suffix('?'));
+        let Some(wrapped) = wrapped else {
+            return Expansion::error("'@Entry' on 'FocusedValues' requires an optional type");
+        };
+        return Expansion::of(vec![format!(
+            "private struct __Key_{name}: {key_type} {{\n    typealias Value = {}\n}}",
+            wrapped.trim()
+        )]);
+    }
+    let Some(value) = &binding.value else {
+        return Expansion::error("Property missing a default value");
+    };
+    let annotation = binding
+        .ty
+        .as_ref()
+        .map(|ty| format!(": {ty}"))
+        .unwrap_or_default();
+    Expansion::of(vec![format!(
+        "private struct __Key_{name}: {key_type} {{\n    @SwiftUICore.__EntryDefaultValue\n    static var defaultValue{annotation} = {value}\n}}"
+    )])
+}
+
+/// An `@Entry` property reads and writes its key's slot.
+fn entry_accessors(req: &Request) -> Expansion {
+    let tokens = Tokens::new(&req.decl);
+    let Some(var) = syntax::var(&tokens) else {
+        return Expansion::of(Vec::new());
+    };
+    if var.keyword == "let" {
+        return Expansion::error("'@Entry' can only be applied to a 'var' declaration");
+    }
+    let Some(name) = var.bindings.first().and_then(|b| b.name.clone()) else {
+        return Expansion::of(Vec::new());
+    };
+    Expansion::of(vec![
+        format!("get {{ self[__Key_{name}.self] }}"),
+        format!("set {{ self[__Key_{name}.self] = newValue }}"),
+        format!("_modify {{ yield &self[__Key_{name}.self] }}"),
+    ])
+}
+
+/// The key's default value, computed afresh on each read: a stored static
+/// would be state shared across threads.
+fn entry_default_getter(req: &Request) -> Expansion {
+    let tokens = Tokens::new(&req.decl);
+    match syntax::var(&tokens).and_then(|var| var.bindings.first().and_then(|b| b.value.clone())) {
+        Some(value) => Expansion::of(vec![format!("get {{ {value} }}")]),
+        None => Expansion::error("'@__EntryDefaultValue' requires an initialized variable"),
+    }
+}
+
+/// `#_EntryDefaultValue(value, macroName:)`: the key's `defaultValue`,
+/// declared the way `introducer` spells it.
+fn entry_default_declaration(req: &Request, introducer: &str) -> Expansion {
+    let tokens = Tokens::new(&req.decl);
+    let Some(open) = (0..tokens.len()).find(|&i| tokens.is(i, "(")) else {
+        return Expansion::error("'#_EntryDefaultValue' takes a value");
+    };
+    let close = tokens.closing(open);
+    match syntax::arguments(&tokens, (open + 1, close))
+        .into_iter()
+        .next()
+    {
+        Some((None, value)) => Expansion::of(vec![format!("{introducer} defaultValue = {value}")]),
+        _ => Expansion::error("'#_EntryDefaultValue' takes a value"),
     }
 }
 

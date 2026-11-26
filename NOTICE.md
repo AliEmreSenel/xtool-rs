@@ -50,8 +50,9 @@ authors.
 
 ## OpenAppleMacros
 
-xtool's expansions of SwiftUI's `@State` macro and its helper macros
-(`crates/xkit/src/macros/swiftui.rs`) are derived from
+xtool's expansions of SwiftUI's `@State`, `@Entry` and `@Animatable` macros
+and their helper macros (`crates/xkit/src/macros/swiftui.rs` and
+`crates/xkit/src/macros/animatable.rs`) are derived from
 [OpenAppleMacros](https://github.com/xtool-org/OpenAppleMacros), which is
 distributed under the following license:
 

@@ -207,10 +207,10 @@ fn previews_contribute_nothing() {
 fn an_unimplemented_macro_is_an_error_at_its_attribute() {
     let reply = exchange(&[attached(
         "SwiftUIMacros",
-        "EntryMacro",
+        "NoSuchMacro",
         "peer",
-        "@Entry",
-        "@Entry var x = 0",
+        "@NoSuch",
+        "@NoSuch var x = 0",
     )]);
     let diagnostic = &reply[0]["expandMacroResult"]["diagnostics"][0];
     assert_eq!(
@@ -220,7 +220,7 @@ fn an_unimplemented_macro_is_an_error_at_its_attribute() {
     assert!(diagnostic["message"]
         .as_str()
         .unwrap()
-        .contains("SwiftUIMacros.EntryMacro"));
+        .contains("SwiftUIMacros.NoSuchMacro"));
 }
 
 #[test]

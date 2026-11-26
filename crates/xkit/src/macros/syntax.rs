@@ -398,6 +398,9 @@ pub struct Binding {
     pub value: Option<String>,
     /// The binding carries an accessor block: computed, or observed.
     pub accessors: bool,
+    /// The accessor block holds observers alone - `willSet`, `didSet` - so
+    /// the binding keeps its storage.
+    pub observed: bool,
 }
 
 /// A stored or computed property, as its source reads.
@@ -475,7 +478,32 @@ pub fn var(t: &Tokens) -> Option<Var> {
         }
         if t.is(i, "{") {
             binding.accessors = true;
-            i = t.closing(i) + 1;
+            let close = t.closing(i);
+            // Each accessor at the block's own level names itself.
+            let mut depth = 0usize;
+            let mut observed = true;
+            let mut named_any = false;
+            for j in i + 1..close {
+                match t.text(j) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                    word if depth == 0 && t.kind(j) == Some(Kind::Ident) && !t.is(j - 1, "@") => {
+                        if matches!(word, "willSet" | "didSet") {
+                            named_any = true;
+                        } else if !MODIFIERS.contains(&word) && !named_any {
+                            observed = false;
+                            break;
+                        }
+                    }
+                    _ if depth == 0 && !named_any => {
+                        observed = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            binding.observed = observed && named_any;
+            i = close + 1;
         }
         bindings.push(binding);
         if t.is(i, ",") {
@@ -576,6 +604,75 @@ pub fn type_decl(t: &Tokens) -> Option<TypeDecl> {
         inherited,
         body: (i + 1, close),
     })
+}
+
+/// The words that introduce a declaration.
+const DECLARATION_KEYWORDS: &[&str] = &[
+    "var",
+    "let",
+    "func",
+    "init",
+    "deinit",
+    "subscript",
+    "struct",
+    "class",
+    "enum",
+    "case",
+    "typealias",
+    "extension",
+    "protocol",
+    "actor",
+    "associatedtype",
+    "macro",
+    "import",
+];
+
+/// The member declarations of a type's body, each as its token range: a
+/// member starts on a new line (or after a `;`) with an attribute, a
+/// modifier, a declaration keyword or a `#` directive, and runs to the next.
+/// Attributes on lines of their own stay with the declaration they precede.
+pub fn members(t: &Tokens, body: (usize, usize)) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    let mut introduced = false;
+    for i in body.0..body.1 {
+        if depth == 0 {
+            let fresh = i == body.0
+                || t.is(i - 1, ";")
+                || t.src[t.toks[i - 1].end..t.toks[i].start].contains('\n');
+            let word = t.text(i);
+            let begins = t.is(i, "@")
+                || t.is(i, "#")
+                || MODIFIERS.contains(&word)
+                || DECLARATION_KEYWORDS.contains(&word);
+            if fresh && begins && (start.is_none() || introduced) {
+                if let Some(start) = start {
+                    out.push((start, i));
+                }
+                start = Some(i);
+                introduced = false;
+            }
+            if DECLARATION_KEYWORDS.contains(&word) || t.is(i, "#") {
+                introduced = true;
+            }
+        }
+        match t.text(i) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if let Some(start) = start {
+        out.push((start, body.1));
+    }
+    out
+}
+
+/// The line token `i` is on, counting `first` as the line the source starts on.
+pub fn line_of(t: &Tokens, i: usize, first: u64) -> u64 {
+    let at = t.toks.get(i).map_or(t.src.len(), |tok| tok.start);
+    first + t.src[..at].matches('\n').count() as u64
 }
 
 /// One enum case: its name and, when it carries one, the payload as
@@ -705,6 +802,14 @@ mod tests {
         assert_eq!(v.bindings[0].value.as_deref(), Some("0"));
         assert!(v.bindings[0].accessors);
 
+        assert!(v.bindings[0].observed);
+        let v = var_of("var x: Int { willSet { } didSet { } }");
+        assert!(v.bindings[0].observed);
+        let v = var_of("var x: Int { get { 1 } set { } }");
+        assert!(v.bindings[0].accessors && !v.bindings[0].observed);
+        let v = var_of("var x: Int { 1 }");
+        assert!(!v.bindings[0].observed);
+
         let v = var_of("var x = make { 1 }");
         assert_eq!(v.bindings[0].value.as_deref(), Some("make { 1 }"));
         assert!(!v.bindings[0].accessors);
@@ -745,6 +850,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn splits_a_body_into_members() {
+        let src = "struct S {\n    @available(iOS 17, *)\n    var a: Int = 1 { didSet { } }\n    let b = [1,\n        2]\n    var c: Int { 3 }; var d = 4\n    func f() {\n        var x = 1\n    }\n}";
+        let t = Tokens::new(src);
+        let decl = type_decl(&t).unwrap();
+        let members: Vec<&str> = members(&t, decl.body)
+            .into_iter()
+            .map(|(a, b)| t.span(a, b))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                "@available(iOS 17, *)\n    var a: Int = 1 { didSet { } }",
+                "let b = [1,\n        2]",
+                "var c: Int { 3 };",
+                "var d = 4",
+                "func f() {\n        var x = 1\n    }",
+            ]
+        );
+        let (b, _) = members_first(&t, decl.body, 1);
+        assert_eq!(line_of(&t, b, 10), 13);
+    }
+
+    fn members_first(t: &Tokens, body: (usize, usize), n: usize) -> (usize, usize) {
+        members(t, body)[n]
     }
 
     #[test]
