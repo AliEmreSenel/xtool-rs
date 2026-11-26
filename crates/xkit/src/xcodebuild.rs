@@ -427,6 +427,15 @@ fn public_header_dirs(map: &Path) -> Vec<PathBuf> {
 /// configuration, platform and architecture (`Release-iphoneos-arm64`), and
 /// mirrors them in a directory named for the configuration alone; a plain
 /// SwiftPM build names its directory by the SDK's triple.
+/// Whether a `swift package describe --type json` answer declares targets,
+/// all of them binary: a package of prebuilt XCFrameworks, with no source a
+/// build compiles.
+fn all_binary_targets(describe: &serde_json::Value) -> bool {
+    describe["targets"].as_array().is_some_and(|targets| {
+        !targets.is_empty() && targets.iter().all(|target| target["type"] == "binary")
+    })
+}
+
 fn product_dir(scratch: &Path, configuration: toolchain::Configuration) -> Result<PathBuf> {
     let name = configuration.as_str();
     let mirror = scratch.join(name);
@@ -2635,6 +2644,15 @@ impl<'a> Context<'a> {
                 return Ok(done.dir.clone());
             }
         }
+        // A package whose targets are all binary has nothing to compile: its
+        // products are the XCFrameworks resolution downloads into the
+        // scratch's artifacts, where the product lookup and the slice scan
+        // find them. The native engine refuses such a package outright ("The
+        // package does not contain a buildable target"), so it is resolved,
+        // not built.
+        if self.binary_only(&root) {
+            return self.resolve_binary_package(id, &root, names, configuration);
+        }
         // SwiftBuild spawns the resource tools from the package root, and
         // Linux carries xcstringstool: the real compiler is placed in the
         // checkouts of this build, so a package's string catalogs compile
@@ -2735,6 +2753,58 @@ impl<'a> Context<'a> {
                 scratch: scratch.clone(),
                 maps: source_module_maps(&root),
                 products: all,
+            },
+        );
+        Ok(dir)
+    }
+
+    /// Whether every target the manifest at `root` declares is a binary
+    /// target. A manifest that fails to describe itself is not binary-only:
+    /// its build reports the failure.
+    fn binary_only(&mut self, root: &Path) -> bool {
+        all_binary_targets(&self.describe_json(root))
+    }
+
+    /// Fetch a binary-only package's artifacts into the scratch a build of it
+    /// would use, and record it as built: its products are those artifacts.
+    fn resolve_binary_package(
+        &mut self,
+        id: &str,
+        root: &Path,
+        names: &BTreeSet<String>,
+        configuration: toolchain::Configuration,
+    ) -> Result<PathBuf> {
+        let scratch = std::path::absolute(
+            self.packages
+                .join("build")
+                .join(root.file_name().unwrap_or_default()),
+        )
+        .map_err(|e| Error::msg(format!("cannot name the build directory: {e}")))?;
+        let mut cmd = Command::new(toolchain::swift_binary()?);
+        cmd.arg("package")
+            .arg("--package-path")
+            .arg(root)
+            .arg("--scratch-path")
+            .arg(&scratch)
+            .arg("resolve")
+            .current_dir(root)
+            .env_remove("SDKROOT");
+        run(&mut cmd, "swift package resolve")?;
+        // The products directory a build would write: empty, so a lookup of a
+        // product file beside the build finds none and turns to the artifact.
+        let dir = scratch.join(configuration.as_str());
+        std::fs::create_dir_all(&dir)?;
+        let products = match self.package_builds.get(id) {
+            Some(done) => names.union(&done.products).cloned().collect(),
+            None => names.clone(),
+        };
+        self.package_builds.insert(
+            id.to_owned(),
+            PackageBuild {
+                dir: dir.clone(),
+                scratch,
+                maps: source_module_maps(root),
+                products,
             },
         );
         Ok(dir)
@@ -5940,6 +6010,23 @@ mod tests {
     use super::*;
     use crate::pbxproj::copy_destination;
     use crate::plistx::dict_of;
+
+    #[test]
+    fn a_package_of_binary_targets_only_has_nothing_to_build() {
+        let binary = serde_json::json!({"targets": [
+            {"name": "VLCMediaLibraryKit", "type": "binary"},
+        ]});
+        assert!(all_binary_targets(&binary));
+        let mixed = serde_json::json!({"targets": [
+            {"name": "Core", "type": "binary"},
+            {"name": "Wrapper", "type": "library"},
+        ]});
+        assert!(!all_binary_targets(&mixed), "a source target still builds");
+        // An empty or unreadable manifest is left to the build, which names
+        // the failure.
+        assert!(!all_binary_targets(&serde_json::json!({"targets": []})));
+        assert!(!all_binary_targets(&serde_json::Value::Null));
+    }
 
     #[test]
     fn the_swift_shim_keeps_the_sdkroot_away_from_the_driver() {
