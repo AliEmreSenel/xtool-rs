@@ -4730,6 +4730,15 @@ impl Job<'_> {
                 .arg("-Xfrontend")
                 .arg(format!("{}#{}", plugins.display(), server.display()));
         }
+        // The cross-import overlays an SDK module names for a pair of
+        // imports load in each file that imports both sides: an app's
+        // `import MediaIntents` beside `import AppIntents` reaches
+        // `AudioSearch`'s `_SystemIntentValue` conformance through
+        // `_MediaIntents_AppIntents`, and a file that imports one side alone
+        // sees neither the overlay nor what it re-exports - Signal's own
+        // `Future` and `Subscription` stay its own beside Combine's. Xcode's
+        // compiles load them so; the driver leaves them off for this host.
+        cmd.arg("-Xfrontend").arg("-enable-cross-import-overlays");
         cmd.arg("-Xcc")
             .arg("-isysroot")
             .arg("-Xcc")
@@ -5097,84 +5106,6 @@ impl Job<'_> {
         Ok(renamed)
     }
 
-    /// The overlay modules bridging pairs of imports the target's sources
-    /// declare: an SDK module `M` ships `M.swiftcrossimport/O.swiftoverlay`
-    /// naming the overlays that tie `M` to `O`, and Xcode's compiler imports
-    /// the overlay when a source imports both sides. This compiler's trigger
-    /// stays silent on the bundle's module layout, so the pair's overlays
-    /// ride in as implicit imports: one app's `import PlayerIntents` beside
-    /// `import AppIntents` reaches `AudioSearch`'s retroactive
-    /// `_SystemIntentValue` conformance through `_PlayerIntents_AppIntents`.
-    fn swift_cross_import_overlays(&self, swift: &[PathBuf]) -> Vec<String> {
-        let imports: std::collections::BTreeSet<String> = swift
-            .iter()
-            .filter_map(|source| std::fs::read_to_string(source).ok())
-            .flat_map(|text| swift_imports(&text))
-            .collect();
-        if imports.is_empty() {
-            return Vec::new();
-        }
-        let mut overlays: Vec<String> = Vec::new();
-        for root in [
-            self.sdk.sdk.join("System/Library/Frameworks"),
-            self.sdk
-                .sdk
-                .join("System/iOSSupport/System/Library/Frameworks"),
-            self.sdk.sdk.join("usr/lib/swift"),
-        ] {
-            let Ok(entries) = std::fs::read_dir(&root) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                // A framework nests its module's overlays under Modules, the
-                // SDK's stdlib lays its overlay directories in place.
-                let mut overlay_dirs: Vec<(String, PathBuf)> = Vec::new();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(owner) = name.strip_suffix(".swiftcrossimport") {
-                    overlay_dirs.push((owner.to_owned(), entry.path()));
-                }
-                let modules = entry.path().join("Modules");
-                if let Ok(sub) = std::fs::read_dir(&modules) {
-                    for sub in sub.flatten() {
-                        let sub_name = sub.file_name().to_string_lossy().into_owned();
-                        if let Some(owner) = sub_name.strip_suffix(".swiftcrossimport") {
-                            overlay_dirs.push((owner.to_owned(), sub.path()));
-                        }
-                    }
-                }
-                for (owner, dir) in overlay_dirs {
-                    let Ok(files) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for file in files.flatten() {
-                        let file_name = file.file_name().to_string_lossy().into_owned();
-                        let Some(sibling) = file_name.strip_suffix(".swiftoverlay") else {
-                            continue;
-                        };
-                        if !imports.contains(owner.as_str()) || !imports.contains(sibling) {
-                            continue;
-                        }
-                        // The YAML names the modules bridging the pair.
-                        let Ok(text) = std::fs::read_to_string(file.path()) else {
-                            continue;
-                        };
-                        for line in text.lines() {
-                            if let Some(rest) = line.trim().strip_prefix("- name:") {
-                                let overlay = rest.trim();
-                                if !overlay.is_empty()
-                                    && !overlays.iter().any(|seen| seen.as_str() == overlay)
-                                {
-                                    overlays.push(overlay.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        overlays
-    }
-
     /// Compile every Swift source of a module as one object, and write the
     /// Objective-C interface header under `DerivedSources`, where Xcode's
     /// `DERIVED_SOURCES_DIR` puts it and a script phase of a dependent pod
@@ -5234,17 +5165,6 @@ impl Job<'_> {
                 .ok_or_else(|| Error::msg("the generated header has no directory"))?,
         )?;
         cmd.arg("-emit-objc-header-path").arg(&header);
-        // The cross-import overlays Xcode's toolchain loads for a pair of
-        // imports: one app's `import PlayerIntents` beside `import AppIntents`
-        // reaches `AudioSearch`'s retroactive conformances through
-        // `_PlayerIntents_AppIntents`, which the SDK ships as a bridge module
-        // no source imports by hand.
-        for overlay in self.swift_cross_import_overlays(swift) {
-            cmd.arg("-Xfrontend")
-                .arg("-import-module")
-                .arg("-Xfrontend")
-                .arg(overlay);
-        }
         cmd.args(swift);
         cmd.arg("-o").arg(object);
         tracing::debug!("compiling {} Swift sources", swift.len());
@@ -5659,21 +5579,8 @@ fn host_tool_paths(script: &str, bin: &Path) -> String {
 /// with an access level, or `@_exported`.
 fn imports_app_intents(sources: &[PathBuf]) -> bool {
     sources.iter().any(|source| {
-        std::fs::read_to_string(source).is_ok_and(|text| {
-            text.lines().any(|line| {
-                let words: Vec<&str> = line.split_whitespace().collect();
-                words.iter().position(|w| *w == "import").is_some_and(|i| {
-                    words.get(i + 1) == Some(&"AppIntents")
-                        && words[..i].iter().all(|w| {
-                            w.starts_with('@')
-                                || matches!(
-                                    *w,
-                                    "public" | "package" | "internal" | "fileprivate" | "private"
-                                )
-                        })
-                })
-            })
-        })
+        std::fs::read_to_string(source)
+            .is_ok_and(|text| swift_imports(&text).iter().any(|m| m == "AppIntents"))
     })
 }
 
