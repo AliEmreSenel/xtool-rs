@@ -5618,27 +5618,13 @@ fn case_path_word(word: &str, root: &Path, env: &BTreeMap<String, String>) -> Op
             parts.push(part.to_owned());
             continue;
         }
-        if dir.join(part).symlink_metadata().is_ok() {
-            dir.push(part);
-            parts.push(part.to_owned());
-            continue;
-        }
-        let wanted = part.to_lowercase();
-        let mut found: Vec<String> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.to_lowercase() == wanted)
-            .collect();
-        found.sort();
-        let Some(name) = found.into_iter().next() else {
+        let Some(name) = crate::paths::name_on_disk(&dir, part) else {
             parts.push(part.to_owned());
             break;
         };
+        changed |= name != part;
         dir.push(&name);
         parts.push(name);
-        changed = true;
     }
     parts.extend(components.map(str::to_owned));
     changed.then(|| format!("{prefix}{}{tail}", parts.join("/")))

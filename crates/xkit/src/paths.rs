@@ -200,3 +200,82 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+
+/// The name `dir` carries for `name`, read the way macOS's case-insensitive
+/// filesystem reads it: `name` itself when it exists, else the entry that
+/// matches it without regard to case - the first in order when the
+/// directory carries several. `None` when no spelling answers.
+pub fn name_on_disk(dir: &Path, name: &str) -> Option<String> {
+    if dir.join(name).symlink_metadata().is_ok() {
+        return Some(name.to_owned());
+    }
+    let wanted = name.to_lowercase();
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|entry| entry.to_lowercase() == wanted)
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// `path` spelled the way the filesystem carries it. A project written on
+/// macOS names its files in whatever case its author typed, and the Mac
+/// answers every spelling; Linux answers only the one on disk. Each
+/// component is looked up in turn, and the walk ends at the first that no
+/// spelling answers - a file a build is still to create - with the rest of
+/// the path as written.
+pub fn on_disk(path: &Path) -> PathBuf {
+    if path.symlink_metadata().is_ok() {
+        return path.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    let mut components = path.components();
+    for part in components.by_ref() {
+        let std::path::Component::Normal(name) = part else {
+            out.push(part.as_os_str());
+            continue;
+        };
+        let Some(name) = name.to_str() else {
+            out.push(name);
+            break;
+        };
+        match name_on_disk(&out, name) {
+            Some(found) => out.push(found),
+            None => {
+                out.push(name);
+                break;
+            }
+        }
+    }
+    out.extend(components);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_takes_the_case_the_filesystem_carries() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        std::fs::create_dir_all(base.join("Sources/App")).unwrap();
+        std::fs::write(base.join("Sources/App/Main.swift"), "").unwrap();
+        assert_eq!(
+            on_disk(&base.join("sources/app/main.swift")),
+            base.join("Sources/App/Main.swift")
+        );
+        // A file still to be created keeps its spelling past the folders
+        // that exist.
+        assert_eq!(
+            on_disk(&base.join("sources/Out/new.swift")),
+            base.join("Sources/Out/new.swift")
+        );
+        assert_eq!(
+            on_disk(&base.join("Sources/App/Main.swift")),
+            base.join("Sources/App/Main.swift")
+        );
+    }
+}

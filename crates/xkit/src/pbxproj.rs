@@ -1271,10 +1271,11 @@ fn base_configuration(config: Option<&Dictionary>, project: &Project) -> Option<
     if path.is_absolute() {
         return Some(path.to_path_buf());
     }
-    match dict.str("sourceTree").unwrap_or("<group>") {
-        "SOURCE_ROOT" => Some(normalize(&project.src_root.join(path))),
-        _ => Some(normalize(&project.group_base(id).join(path))),
-    }
+    let path = match dict.str("sourceTree").unwrap_or("<group>") {
+        "SOURCE_ROOT" => normalize(&project.src_root.join(path)),
+        _ => normalize(&project.group_base(id).join(path)),
+    };
+    Some(crate::paths::on_disk(&path))
 }
 
 /// Merge setting layers, lowest first. A layer inherits from the layers below
@@ -2193,7 +2194,7 @@ impl<'a> FileReference<'a> {
         let raw = self.path_setting()?;
         let path = Path::new(raw);
         if path.is_absolute() {
-            return Some(normalize(path));
+            return Some(crate::paths::on_disk(&normalize(path)));
         }
         let base = match self.source_tree() {
             "SOURCE_ROOT" => self.project.src_root.clone(),
@@ -2205,7 +2206,8 @@ impl<'a> FileReference<'a> {
             "<group>" | "GROUP" => self.project.group_base(&self.id),
             _ => return None,
         };
-        Some(normalize(&base.join(path)))
+        // The Mac that wrote the project answers its reference in any case.
+        Some(crate::paths::on_disk(&normalize(&base.join(path))))
     }
 }
 
@@ -2764,7 +2766,7 @@ pub fn workspace_members(workspace: &Path) -> Vec<PathBuf> {
     {
         for prefix in ["group:", "container:"] {
             if let Some(path) = location.strip_prefix(prefix) {
-                let path = normalize(&base.join(path));
+                let path = crate::paths::on_disk(&normalize(&base.join(path)));
                 if path.is_dir() {
                     members.push(path);
                 }
