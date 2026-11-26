@@ -138,7 +138,7 @@ fn content_range(toc: &str) -> Result<(u64, u64)> {
     loop {
         match reader.read_event().map_err(xml_error)? {
             Event::Start(e) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 // A fresh `file` entry starts a fresh set of values; `path` is
                 // the enclosing path here, so it names the parent of `tag`.
                 if tag == "file" && at(&path, &["xar", "toc"]) {
@@ -149,10 +149,7 @@ fn content_range(toc: &str) -> Result<(u64, u64)> {
                 path.push(tag);
             }
             Event::Text(e) => {
-                let text = e
-                    .decode()
-                    .map_err(|e| Error::msg(format!("corrupt .xip archive: {e}")))?
-                    .into_owned();
+                let text = e.xml10_content().into_owned();
                 // The data range lives in `data`'s children, and a file's name
                 // is the third element of its `file` entry.
                 match path.last().map(String::as_str) {
@@ -163,7 +160,7 @@ fn content_range(toc: &str) -> Result<(u64, u64)> {
                 }
             }
             Event::End(e) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 if tag == "file" && at(&path, &["xar", "toc", "file"]) && name == "Content" {
                     return match (offset, length) {
                         (Some(offset), Some(length)) => Ok((offset, length)),

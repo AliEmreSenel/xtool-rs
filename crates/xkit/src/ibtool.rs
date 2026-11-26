@@ -318,7 +318,7 @@ fn parse_xml(path: &Path) -> Result<El> {
                 );
             }
             Event::Text(e) => {
-                let text = e.decode().map_err(xml_error)?;
+                let text = e.xml10_content();
                 if let Some(top) = stack.last_mut() {
                     top.text.push_str(&text);
                 }
@@ -342,7 +342,7 @@ fn parse_xml(path: &Path) -> Result<El> {
 }
 
 fn name(e: &quick_xml::events::BytesStart) -> String {
-    String::from_utf8_lossy(e.local_name().as_ref()).into_owned()
+    e.local_name().as_ref().to_owned()
 }
 
 fn attrs(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> {
@@ -350,8 +350,10 @@ fn attrs(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> {
         .flatten()
         .map(|a| {
             Ok((
-                String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                a.unescape_value().map_err(xml_error)?.into_owned(),
+                a.key.as_ref().to_owned(),
+                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map_err(xml_error)?
+                    .into_owned(),
             ))
         })
         .collect()

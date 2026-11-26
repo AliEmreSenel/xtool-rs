@@ -166,7 +166,7 @@ pub struct Rx<'a> {
 impl RxToken for Rx<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
-        F: FnOnce(&mut [u8]) -> R,
+        F: FnOnce(&[u8]) -> R,
     {
         f(self.buf)
     }
@@ -281,8 +281,8 @@ fn write_probe(stream: &mut Stream, gateway: &Ipv6Address, host: &Ipv6Address) {
     let mut packet = vec![0u8; IPV6_HEADER];
     packet[0] = 0x60;
     packet[6] = 255; // no next header
-    packet[8..24].copy_from_slice(gateway.as_bytes());
-    packet[24..40].copy_from_slice(host.as_bytes());
+    packet[8..24].copy_from_slice(&gateway.octets());
+    packet[24..40].copy_from_slice(&host.octets());
     packet[7] = 64;
     let _ = stream.write_all(&packet);
     let _ = stream.flush();

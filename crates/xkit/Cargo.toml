@@ -42,7 +42,7 @@ url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
 zip.workspace = true
-smoltcp = { version = "0.11", default-features = false, features = ["std", "proto-ipv6", "socket-tcp", "medium-ip"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "proto-ipv6", "socket-tcp", "medium-ip"] }
 
 [dev-dependencies]
 base64.workspace = true
