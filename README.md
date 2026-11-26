@@ -1,8 +1,10 @@
-# xtool (Rust)
+# xtool-rs
 
-An experimental, Linux-first toolkit for building, signing, packaging and deploying
-iOS apps. This repository contains the `xtool` CLI and the `xkit` Rust library,
-based on the Swift [xtool project](https://github.com/xtool-org/xtool).
+An unofficial, experimental, Linux-first toolkit for building, signing, packaging
+and deploying iOS apps. This repository contains the `xtool` CLI and the `xkit`
+Rust library, ported from the Swift [xtool](https://github.com/xtool-org/xtool)
+project. It is not affiliated with the xtool project or with Apple; see
+[Legal](#legal).
 
 The main target is `arm64-apple-ios` on a physical device. There are SwiftPM and
 Xcode-project build paths, Rust implementations of several Apple resource tools,
@@ -99,14 +101,15 @@ For signing and device work:
   requires paid Developer Program access and suitable permissions.
 - For Apple Account authentication, an anisette provider configured as described
   in [local anisette setup](docs/LOCAL_ANISETTE.md). The local option requires
-  Python 3.11+, Bubblewrap, a separately built ADI server, the supported
-  Apple-signed `adid` binary and an already provisioned identity. xtool does
-  **not** include an automatic in-process anisette provider. External servers
-  and command providers are also supported.
+  Bubblewrap, an ADI server you build yourself, the supported Apple-signed
+  `adid` binary and an already provisioned identity. xtool ships neither the
+  server nor any Apple binary, and does **not** include an in-process anisette
+  provider. External servers and command providers are also supported.
 - `usbmuxd`, permission to access its socket and pairing-record directory, and a
   paired device. Launch/debugging on modern iOS additionally needs Developer
   Mode, developer-profile trust and a personalized developer image. The Rust
-  device protocol implementation uses usbmuxd without linking libimobiledevice.
+  device protocol implementation talks to usbmuxd directly and links no
+  third-party device library.
 
 ## Build and setup
 
@@ -240,8 +243,12 @@ configuration is not supported.
 ```sh
 cargo build --locked
 cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
+
+CI runs the same checks plus `cargo fmt --check`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) before sending changes, and
+[SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
 The suite includes tests for authentication primitives, signing, protocol
 framing, project parsing, packaging, SDK construction and resource formats.
@@ -278,13 +285,44 @@ state behind these notes are not bundled with the repository.
 `crates/xtool` contains the CLI; `crates/xkit` contains the build, signing,
 SDK, developer-service, resource-format and device-protocol implementations.
 
-This project builds on the MIT-licensed
-[Swift xtool](https://github.com/xtool-org/xtool). The
-[libimobiledevice](https://libimobiledevice.org) project and public Apple
-protocol reverse-engineering work informed the device implementation. The
-local anisette backend is a separate executable with its own license; see
-[its setup notes](docs/LOCAL_ANISETTE.md).
+This project is an unofficial Rust port of the Swift
+[xtool](https://github.com/xtool-org/xtool) by Kabir Oberai, used under the
+MIT License (see [NOTICE.md](NOTICE.md)). Device-protocol details were
+cross-checked against public reverse-engineering work, including
+libimobiledevice and pymobiledevice3, and measured on hardware. The device's
+crash-report service opens files only for allow-listed client labels, so
+`xtool crash` checks in under the label `pymobiledevice3`.
 
-The Rust project is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE)
-and [NOTICE.md](NOTICE.md). Apple SDKs,
-binaries and third-party tools are separate inputs with their own licenses.
+## Legal
+
+**License.** xtool-rs is free software under the GNU General Public License,
+version 3 or (at your option) any later version; see [LICENSE](LICENSE) and
+[NOTICE.md](NOTICE.md). It comes with no warranty.
+
+**Not affiliated with Apple.** Apple, Xcode, iPhone, iOS, macOS, Metal and
+Swift are trademarks of Apple Inc. They are used only to describe what this
+software interoperates with, and the tool names `xtool install-links` creates
+(`xcodebuild`, `xcrun`, …) exist so build scripts written for Apple's tools run
+unchanged. This project is not affiliated with, sponsored by or endorsed by
+Apple, nor by the xtool project.
+
+**No Apple software included.** This repository contains no Apple SDKs,
+frameworks, binaries or disk images. xtool fetches Apple material only from
+Apple's own services or from your own device, at your request: for example
+personalization tickets for developer images and your device's system
+symbols. You supply your own Xcode, SDK and, for local anisette, the `adid`
+binary, and you must have the right to use them. Apple's Xcode and SDK
+agreement and the macOS license restrict how and where that software may be
+used; complying with them is your responsibility. The local anisette server is
+a separate GPL-2.0 program that you build yourself; xtool does not ship it.
+
+**Apple accounts and services.** xtool signs in to Apple's account and
+developer services and identifies itself to them the way Apple's own tools do.
+Apple may change these services at any time, and may limit, suspend or
+terminate accounts, certificates, App IDs, provisioning profiles or devices
+used with unofficial tools. You use xtool with your Apple account at your own
+risk.
+
+**Interoperability.** File formats and protocols were implemented from public
+documentation, analysis of Apple software and testing on devices, so that
+independently written software can interoperate with Apple's platforms.

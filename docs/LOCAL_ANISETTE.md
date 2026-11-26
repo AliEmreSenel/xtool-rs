@@ -4,9 +4,15 @@ Apple rejects the identity class an in-process Linux provider can provision:
 Grand Slam login with those account tokens returns HTTP 503. xtool therefore
 never mints attestation headers in-process. The local provider is a reviewed
 ADI server driving the supported Apple-signed `adid` binary, run by xtool
-itself inside a Bubblewrap sandbox. It requires Python 3.11+, Bubblewrap, a
-reviewed server build, the supported Apple-signed `adid` binary, and an
-existing provisioned identity.
+itself inside a Bubblewrap sandbox. It requires Bubblewrap, a reviewed server
+build, the supported Apple-signed `adid` binary, and an existing provisioned
+identity.
+
+xtool does not ship, download or build either of them. Build the server from
+source as described below rather than using a prebuilt image that bundles
+Apple binaries, and take `adid` only from a macOS installation you are
+licensed to use. Running Apple software outside the terms of its license is
+your responsibility; see [Legal](../README.md#legal).
 
 The sandbox (`xkit::gs::anisette::helper`) gives the server a new user, PID
 and network namespace. It mounts system files and executables read-only and
@@ -44,8 +50,8 @@ Android provisioning record into the macOS provider.
 
 The reviewed backend is
 [anisette-server-rs at 6a4b0fbb9e83e43e1011aa636b73c06050ede14d](https://github.com/fdkevin0/anisette-server-rs/tree/6a4b0fbb9e83e43e1011aa636b73c06050ede14d).
-It is a separate GPL executable, never linked into xtool — the sandbox runs
-it as its own process. Its supported guest hash is
+It is a separate executable under GPL-2.0-only, never linked into xtool — the
+sandbox runs it as its own process. Its supported guest hash is
 `4b6b320f08edcf5d65ed1141399b76a8d9323fee2045c577c5d2f30f35a5dae1`. For the
 binary used in this session, OpenSSL verified the code-signing CMS against
 Apple's bundled root; all 887 code pages and signed requirements and
