@@ -70,10 +70,11 @@ fn install_links(remove: bool) -> Result<()> {
             .as_ref()
             .is_ok_and(|meta| meta.file_type().is_symlink());
         if remove {
-            if is_link && std::fs::read_link(&link).is_ok_and(|target| target == exe) {
-                if unlink(&link)? {
-                    println!("removed {}", link.display());
-                }
+            if is_link
+                && std::fs::read_link(&link).is_ok_and(|target| target == exe)
+                && unlink(&link)?
+            {
+                println!("removed {}", link.display());
             }
             continue;
         }
