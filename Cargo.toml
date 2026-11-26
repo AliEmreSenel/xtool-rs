@@ -19,7 +19,7 @@ dialoguer = { version = "0.12", features = ["password"] }
 
 # Async + process
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "time", "signal", "sync"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "native-tls", "json", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "native-tls", "json", "http2"] }
 # Apple's auth chains are signed with SHA-1, which rustls refuses; the Grand
 # Slam client goes through OpenSSL, which needs to hand over its trust store.
 native-tls = "0.2"
