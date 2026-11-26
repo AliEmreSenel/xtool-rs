@@ -2088,7 +2088,7 @@ impl Builder {
                             print!("\r[Installing SDKs] {percent}%");
                         }
                     }
-                    None if count % 100 == 0 => {
+                    None if count.is_multiple_of(100) => {
                         print!("\r[Installing SDKs] Installed {count} files");
                     }
                     _ => {}

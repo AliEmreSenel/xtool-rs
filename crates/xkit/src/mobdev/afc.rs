@@ -198,7 +198,9 @@ impl Afc<'_> {
         }
         let fields: Vec<_> = body.split(|b| *b == 0).collect();
         fields
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find_map(|pair| {
                 (pair[0] == b"st_size")
                     .then(|| std::str::from_utf8(pair[1]).ok()?.parse().ok())

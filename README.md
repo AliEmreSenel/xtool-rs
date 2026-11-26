@@ -78,8 +78,7 @@ notes linked below describe the device checks and the gaps found so far.
 For building the Rust CLI:
 
 - Linux; development and device validation have been done on Arch Linux.
-- Rust and Cargo. The workspace declares edition 2021 and `rust-version = 1.85`;
-  a current stable toolchain is recommended.
+- A current stable Rust toolchain with Cargo.
 - A host C build toolchain, OpenSSL development libraries and `pkg-config` for
   the Rust OpenSSL dependency.
 

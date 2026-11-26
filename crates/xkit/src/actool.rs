@@ -1507,7 +1507,11 @@ mod tests {
             assert_eq!((reader.info().width, reader.info().height), (side, side));
             let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
             reader.next_frame(&mut pixels).unwrap();
-            assert!(pixels.chunks_exact(3).all(|rgb| rgb == [12, 34, 56]));
+            assert!(pixels
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|rgb| *rgb == [12, 34, 56]));
         }
     }
 

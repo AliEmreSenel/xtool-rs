@@ -377,7 +377,7 @@ pub fn pbzx(payload: &[u8], chunk_size: usize) -> Vec<u8> {
     // The size the header names must not divide the payload, or the last chunk
     // would read as a full one and the reader would ask for a chunk to come.
     let mut size = chunk_size;
-    while !payload.is_empty() && payload.len() % size == 0 {
+    while !payload.is_empty() && payload.len().is_multiple_of(size) {
         size += 1;
     }
 
@@ -410,7 +410,7 @@ fn xz(data: &[u8]) -> Vec<u8> {
 pub fn pbzx_xz(payload: &[u8], chunk_size: usize) -> Vec<u8> {
     assert!(chunk_size > 0);
     let mut size = chunk_size;
-    while !payload.is_empty() && payload.len() % size == 0 {
+    while !payload.is_empty() && payload.len().is_multiple_of(size) {
         size += 1;
     }
 

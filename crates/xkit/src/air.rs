@@ -444,7 +444,7 @@ impl Bits {
         if self.nbits != 0 {
             out.push(self.acc as u8);
         }
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
         out

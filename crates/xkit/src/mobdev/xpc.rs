@@ -265,7 +265,7 @@ fn pad_after(len: usize) -> usize {
 fn write_key(out: &mut Vec<u8>, key: &str) {
     out.extend_from_slice(key.as_bytes());
     out.push(0);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }

@@ -115,8 +115,10 @@ impl Archive {
             return Err(Error::msg("not a NIBArchive"));
         }
         let words: Vec<u32> = bytes[10..HEADER]
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
             .collect();
         if words[0] != 1 || !matches!(words[1], 9 | 10) {
             return Err(Error::msg(format!(

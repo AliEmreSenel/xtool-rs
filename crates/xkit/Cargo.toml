@@ -3,7 +3,6 @@ name = "xkit"
 description = "Toolkit for building, signing and deploying iOS apps from Linux: Apple developer services, Grand Slam auth, iOS device protocol, .ipa packaging"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true

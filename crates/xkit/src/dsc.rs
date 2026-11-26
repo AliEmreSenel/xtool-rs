@@ -788,7 +788,7 @@ pub fn explode(dir: &Path, out: &Path) -> XResult<usize> {
                 eprintln!("sysroot: skipped {}: {e}", image.path);
             }
         }
-        if done % 500 == 0 {
+        if done.is_multiple_of(500) {
             eprintln!("sysroot: {done} of {total} dylibs");
         }
     }
