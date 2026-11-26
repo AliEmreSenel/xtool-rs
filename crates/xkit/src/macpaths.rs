@@ -41,7 +41,7 @@ impl MacPaths {
         }
         let upper = root.join("upper");
         let work = root.join("work");
-        let _ = std::fs::remove_dir_all(root);
+        clear(root);
         for dir in DIRS {
             std::fs::create_dir_all(upper.join(dir)).ok()?;
         }
@@ -61,7 +61,9 @@ impl MacPaths {
                 if Path::new("/usr").join(dir).join(&name).exists() {
                     continue;
                 }
-                std::os::unix::fs::symlink(&path, upper.join(dir).join(&name)).ok()?;
+                let link = upper.join(dir).join(&name);
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(&path, link).ok()?;
             }
         }
         let paths = MacPaths { upper, work };
@@ -135,6 +137,23 @@ impl MacPaths {
     }
 }
 
+/// Remove a previous build's overlay. The overlay leaves its own work
+/// directory unreadable - mode 0 - so each directory is opened up first.
+fn clear(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn open_up(dir: &Path) {
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            open_up(&entry.path());
+        }
+    }
+    open_up(root);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Write `bytes` to a `/proc` file with system calls alone.
 unsafe fn write_proc(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
     let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
@@ -176,23 +195,29 @@ mod tests {
         std::fs::write(&tool, "#!/bin/sh\necho \"shim $*\"\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let Some(paths) = MacPaths::prepare(&shims, &dir.path().join("usr")) else {
-            eprintln!("skipping: this host cannot overlay /usr for a script");
-            return;
-        };
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg("/usr/libexec/PlistBuddy -c Print && /usr/bin/PlistBuddy x && id -u && test -x /usr/bin/env");
-        paths.apply(&mut cmd).unwrap();
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        let uid = unsafe { libc::getuid() };
-        assert_eq!(text, format!("shim -c Print\nshim x\n{uid}\n"));
+        // Twice over one directory: a second build reuses the first's, whose
+        // overlay left its work directory unreadable.
+        for run in 0..2 {
+            let Some(paths) = MacPaths::prepare(&shims, &dir.path().join("usr")) else {
+                assert_eq!(run, 0, "a second build lost the overlay");
+                eprintln!("skipping: this host cannot overlay /usr for a script");
+                return;
+            };
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(
+                "/usr/libexec/PlistBuddy -c Print && /usr/bin/PlistBuddy x && id -u && test -x /usr/bin/env",
+            );
+            paths.apply(&mut cmd).unwrap();
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let uid = unsafe { libc::getuid() };
+            assert_eq!(text, format!("shim -c Print\nshim x\n{uid}\n"));
+        }
         // Outside the namespace, nothing changed.
         assert!(!Path::new("/usr/bin/PlistBuddy").exists());
     }

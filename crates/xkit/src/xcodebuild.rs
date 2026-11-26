@@ -3853,7 +3853,14 @@ impl<'a> Context<'a> {
         // call Xcode's tools at macOS's paths: they run where those paths
         // answer.
         let paths = self.mac_paths.get_or_insert_with(|| {
-            crate::macpaths::MacPaths::prepare(&self.bin, &self.work.join("MacOSUsr"))
+            let paths =
+                crate::macpaths::MacPaths::prepare(&self.bin, &self.work.join("MacOSUsr"));
+            if paths.is_none() {
+                tracing::warn!(
+                    "script phases run without macOS's tool paths: this host cannot overlay /usr for them, so a script that calls /usr/libexec/PlistBuddy or /usr/bin/xcrun by path will not find it"
+                );
+            }
+            paths
         });
         if let Some(paths) = paths {
             paths.apply(&mut cmd)?;
