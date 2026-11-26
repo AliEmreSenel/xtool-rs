@@ -17,6 +17,7 @@
 
 mod animatable;
 mod appintents;
+mod swiftdata;
 mod swiftui;
 pub mod syntax;
 
@@ -34,7 +35,12 @@ pub fn server_script(exe: &std::path::Path) -> String {
 }
 
 /// The macro modules this server answers.
-pub const MODULES: [&str; 3] = ["AppIntentsMacros", "PreviewsMacros", "SwiftUIMacros"];
+pub const MODULES: [&str; 4] = [
+    "AppIntentsMacros",
+    "PreviewsMacros",
+    "SwiftDataMacros",
+    "SwiftUIMacros",
+];
 
 /// The plugin protocol version this server speaks: swift-syntax's current,
 /// the one the toolchain's own `swift-plugin-server` answers with.
@@ -199,6 +205,7 @@ fn expand(req: Request) -> Value {
     let expansion = match req.module.as_str() {
         "SwiftUIMacros" => swiftui::expand(&req),
         "AppIntentsMacros" => appintents::expand(&req),
+        "SwiftDataMacros" => swiftdata::expand(&req),
         // Previews show in Xcode's canvas alone: `#Preview` and
         // `@Previewable` contribute nothing to a build, and their
         // arguments are type-checked all the same.

@@ -340,3 +340,108 @@ fn a_union_value_names_its_cases_and_values() {
     );
     assert!(union.contains("case .name(let value):\n            return value"));
 }
+
+fn model_member(decl: &str) -> String {
+    expand(
+        "SwiftDataMacros",
+        "PersistentModelMacro",
+        "memberAttribute",
+        "@Model",
+        decl,
+    )
+}
+
+#[test]
+fn a_models_stored_properties_live_in_its_backing_data() {
+    assert_eq!(
+        model_member("\n    var title: String"),
+        "@_PersistedProperty"
+    );
+    assert_eq!(
+        model_member("@Relationship(deleteRule: .cascade) var notes: [Note] = []"),
+        "@_PersistedProperty"
+    );
+    assert_eq!(
+        model_member("@Attribute(.transformable(by: ColorTransformer.self)) var color: UIColor?"),
+        "@_TransformablePersistedProperty"
+    );
+    // Transient, computed, static and lazy properties, constants and
+    // methods are the class's own.
+    for decl in [
+        "@Transient var scratch: Int = 0",
+        "var summary: String { title }",
+        "static var count = 0",
+        "lazy var cache = [String]()",
+        "let id: UUID",
+        "init(title: String) { self.title = title }",
+    ] {
+        assert_eq!(model_member(decl), "", "{decl}");
+    }
+}
+
+#[test]
+fn a_model_describes_its_properties_to_the_schema() {
+    let members = expand(
+        "SwiftDataMacros",
+        "PersistentModelMacro",
+        "member",
+        "@Model",
+        "@Model\nfinal class Note {\n    @Attribute(.unique) var id: UUID = UUID()\n    var title: String\n    @Relationship(inverse: \\Folder.notes) var folder: Folder?\n    @Transient var scratch = 0\n    var summary: String { title }\n    init(title: String) { self.title = title }\n}",
+    );
+    for line in [
+        "SwiftData.Schema.PropertyMetadata(name: \"id\", keypath: \\Note.id, defaultValue: UUID(), metadata: SwiftData.Schema.Attribute(.unique))",
+        "SwiftData.Schema.PropertyMetadata(name: \"title\", keypath: \\Note.title, defaultValue: nil, metadata: nil)",
+        "SwiftData.Schema.PropertyMetadata(name: \"folder\", keypath: \\Note.folder, defaultValue: nil, metadata: SwiftData.Schema.Relationship(inverse: \\Folder.notes))",
+        "required init(backingData: any SwiftData.BackingData<Note>) {",
+        "private var _$backingData: any SwiftData.BackingData<Note> = Note.createBackingData()",
+    ] {
+        assert!(members.contains(line), "{line}\n{members}");
+    }
+    assert!(!members.contains("\"scratch\""), "{members}");
+    assert!(!members.contains("\"summary\""), "{members}");
+}
+
+#[test]
+fn a_query_property_reads_its_query() {
+    let decl = "@Query(sort: \\Note.created, order: .reverse) private var notes: [Note]";
+    let attribute = "@Query(sort: \\Note.created, order: .reverse) ";
+    assert_eq!(
+        expand("SwiftDataMacros", "QueryMacro", "peer", attribute, decl),
+        "private let _notes: SwiftData.Query<[Note].Element, [Note]> = SwiftData.Query(sort: \\Note.created, order: .reverse)"
+    );
+    assert_eq!(
+        expand("SwiftDataMacros", "QueryMacro", "accessor", attribute, decl),
+        "{\n    get {\n        _notes.wrappedValue\n    }\n}"
+    );
+}
+
+#[test]
+fn a_model_actor_runs_on_its_containers_executor() {
+    let mut message = attached(
+        "SwiftDataMacros",
+        "PersistentModelActorMacro",
+        "extension",
+        "@ModelActor",
+        "@ModelActor\nactor Importer {}",
+    );
+    message["expandAttachedMacro"]["extendedTypeSyntax"] =
+        json!({"kind": "type", "source": "Importer", "location": location()});
+    message["expandAttachedMacro"]["conformanceListSyntax"] = json!({
+        "kind": "type",
+        "source": "struct Placeholder: SwiftData.ModelActor {}",
+        "location": location(),
+    });
+    assert_eq!(
+        expanded(&exchange(&[message])[0]),
+        "extension Importer: SwiftData.ModelActor {\n}"
+    );
+    let members = expand(
+        "SwiftDataMacros",
+        "PersistentModelActorMacro",
+        "member",
+        "@ModelActor",
+        "@ModelActor\nactor Importer {}",
+    );
+    assert!(members.contains("nonisolated let modelExecutor: any SwiftData.ModelExecutor"));
+    assert!(members.contains("init(modelContainer: SwiftData.ModelContainer) {"));
+}
