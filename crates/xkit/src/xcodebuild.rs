@@ -759,13 +759,15 @@ fn swift_package_args() -> Vec<String> {
 }
 
 /// `SWIFT_VERSION` names a language version; swiftc wants the major form:
-/// "5.0" and "6.0" both name Swift 5 and 6, "4.2" stays 4.2. Xcode folds
+/// "5.0" and "6.0" both name Swift 5 and 6, "4.2" stays 4.2, and "4.0"
+/// names Swift 4, which swiftc spells "4" and refuses as "4.0". Xcode folds
 /// every 5.x and 6.x mode onto its major version the same way, so a pod
 /// that pins "5.2" compiles in Swift 5 mode.
 pub fn language_version(setting: &str) -> &str {
     let version = setting.trim();
     match version.split_once('.') {
         Some((major, _)) if major == "5" || major == "6" => major,
+        Some(("4", minor)) if minor != "2" => "4",
         _ => version,
     }
 }
@@ -6236,6 +6238,9 @@ mod tests {
         assert_eq!(language_version("5.0"), "5");
         assert_eq!(language_version("6.0"), "6");
         assert_eq!(language_version("4.2"), "4.2");
+        // Swift 4 mode is "4" to swiftc; pods still pin "4.0".
+        assert_eq!(language_version("4.0"), "4");
+        assert_eq!(language_version("4"), "4");
         assert_eq!(language_version("5"), "5");
         assert_eq!(language_version(""), "");
         // Xcode folds every Swift 5.x and 6.x language mode onto its major
