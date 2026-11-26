@@ -1,0 +1,91 @@
+# Building for older devices
+
+A device that stops at iOS 10 or earlier, such as the iPad 1 (iOS 5.1.1), the
+iPhone 4 and 4S, or the iPhone 5 and 5c, runs 32-bit ARM code: armv7, or armv7s
+on the A6. Building for one needs two things a current Xcode no longer has: an
+SDK whose libraries still carry armv7, and a linker that writes it.
+
+## SDKs from older Xcodes
+
+Each Xcode's SDKs go into the installed bundle's pool beside the current one.
+Xcode 4.3 to 8 shipped as `.dmg` disk images and later ones as `.xip`, and
+`xtool sdk import` reads all three forms, an unpacked `Xcode.app` included:
+
+```sh
+xtool sdk import /path/to/Xcode_4.6.3.dmg --sdk iphoneos
+xtool sdk list
+# iphoneos: 27.1 (active; arm64 arm64e), 6.1 (armv7 armv7s)
+```
+
+The import reads the image directly, with no mounting and no other tools, and
+writes only the SDK. Xcode 4.6.3's iPhoneOS 6.1 SDK takes about 2 seconds and
+520 MB. The active SDK is unchanged: `xtool sdk use` still picks the one arm64
+builds use.
+
+Which SDK suits a device:
+
+| Xcode | iPhoneOS SDK | Lowest deployment target | Stub libraries |
+| --- | --- | --- | --- |
+| 4.6.3 | 6.1 | 4.3 | Mach-O |
+| 9.4.1 | 11.4 | 8.0 | `.tbd` |
+| 13.4.1 | 15.5 | 9.0 | `.tbd` |
+
+The 6.1 row is the one this guide's builds used. The other two rows follow
+those Xcodes' own deployment limits. For iOS 5 and 6 devices, use Xcode
+4.6.3's 6.1 SDK. SDKs from iOS 9 on keep their libraries as `.tbd` text
+stubs, which ld64 reads only when it was built with Apple's libtapi. The ld64
+below is built without it, so a build picks a Mach-O stub SDK.
+
+## The linker
+
+LLVM's Mach-O linker, the one the Swift toolchain ships, links arm64 and
+x86_64 only: its 32-bit ARM support was an experiment that LLVM removed.
+armv7 is linked by ld64, Apple's own linker, which Apple publishes under the
+Apple Public Source License 2.0 and the cctools-port project builds for Linux.
+That license is not compatible with this project's GPL, so xtool ships no
+copy. It builds one on your machine instead:
+
+```sh
+xtool sdk ld64
+# Building Apple's ld64 from https://github.com/tpoechtrager/cctools-port.git at ef969083...
+# [ld64] installed ld64-957.1 at ~/.local/share/xtool/tools/ld64/ld64
+```
+
+The command clones one pinned commit, refuses any other, and needs `git`,
+`clang`, `clang++` and `make`. ld64's Blocks runtime and libdispatch come from
+the Swift toolchain's static libraries when the system has none. The build
+takes about a minute. Apple's license file is installed beside the binary.
+`XTOOL_LD64` names an ld64 you already have instead, and `xtool setup` reports
+which one is in use.
+
+## Building
+
+An Xcode 4-era project already says what it targets:
+`ARCHS = $(ARCHS_STANDARD_32_BIT)`, which is armv7, and an
+`IPHONEOS_DEPLOYMENT_TARGET` such as 5.0. Nothing else is needed:
+
+```sh
+xtool project build App.xcodeproj
+# building App (Release) for armv7-apple-ios5.0 with iPhoneOS6.1.sdk
+```
+
+`--arch armv7` (or `armv7s`) builds a project that names arm64. `--sdk 6.1`
+picks a pool version, as does an `SDKROOT` like `iphoneos6.1` in the project.
+Otherwise the newest pool SDK that carries the architecture is used.
+`xcodebuild -arch armv7 -sdk iphoneos6.1` does the same. The result is checked
+on a fixture: an armv7 executable with iOS 5.0 as its minimum and 6.1 as its
+SDK, entering through `LC_UNIXTHREAD` the way iOS 5 expects.
+
+## Limits
+
+- **No Swift.** The Swift runtime needs iOS 12 on arm64, which no armv7 device
+  runs, so a target with Swift sources is refused. Write these apps in C and
+  Objective-C.
+- **One architecture per build.** A universal armv7 + arm64 binary is not
+  assembled.
+- **Resources follow current formats.** Asset catalogs, storyboards and
+  launch screens are compiled the way current iOS reads them. iOS 5 and 6
+  predate asset catalogs and launch storyboards, so use loose PNGs and
+  `Default.png` launch images there.
+- **Settings conditions.** An `[arch=armv7]` setting is not applied yet.
+  Conditions are evaluated for arm64.

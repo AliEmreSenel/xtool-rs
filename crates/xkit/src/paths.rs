@@ -26,6 +26,18 @@ pub fn cache() -> Result<PathBuf> {
     Ok(base.join("xtool"))
 }
 
+/// Tools xtool builds for the user, such as Apple's ld64: `$XTOOL_HOME/tools`
+/// when that is set, else `$XDG_DATA_HOME/xtool/tools`.
+pub fn tools_dir() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("XTOOL_HOME") {
+        return Ok(PathBuf::from(p).join("tools"));
+    }
+    let base = dirs::data_dir().ok_or_else(|| {
+        crate::Error::msg("cannot find a data directory; set $XTOOL_HOME explicitly")
+    })?;
+    Ok(base.join("xtool/tools"))
+}
+
 pub fn auth_token_path() -> Result<PathBuf> {
     Ok(home()?.join("auth.json"))
 }

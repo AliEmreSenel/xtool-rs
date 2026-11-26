@@ -37,6 +37,7 @@ pub mod genstrings;
 pub mod gs;
 pub mod ibtool;
 pub mod intents;
+pub mod ld64;
 pub mod lsp;
 pub mod macho;
 pub mod metal;

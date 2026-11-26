@@ -452,6 +452,13 @@ enum SdkCmd {
     Status,
     /// List SDKs registered with SwiftPM
     List,
+    /// Build Apple's ld64 here, the linker armv7 apps need. It is fetched
+    /// from cctools-port at a pinned commit and is not part of xtool
+    Ld64 {
+        /// Build it again even when one is installed
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -531,6 +538,14 @@ enum ProjectCmd {
         /// Install on the device after building
         #[arg(short, long)]
         install: bool,
+        /// The architecture to build, over the target's ARCHS: arm64, or
+        /// armv7 and armv7s for devices that stop at iOS 10
+        #[arg(long)]
+        arch: Option<String>,
+        /// The pool's iPhoneOS SDK version to build with, as `xtool sdk list`
+        /// prints it; for armv7, the newest that carries it when omitted
+        #[arg(long)]
+        sdk: Option<String>,
         #[command(flatten)]
         conn: Connection,
     },
@@ -785,6 +800,11 @@ async fn setup() -> Result<()> {
         }
         Ok(None) => println!("  not installed; run `xtool sdk install <Xcode.xip>`"),
         Err(e) => println!("  unknown: {e}"),
+    }
+    println!("ld64 (armv7 links only)");
+    match xkit::ld64::find() {
+        Some(found) => println!("  ld64-{} at {}", found.version, found.path.display()),
+        None => println!("  not found; `xtool sdk ld64` builds Apple's linker here"),
     }
     println!("Swift SDKs");
     match toolchain::sdk_list() {
@@ -1060,6 +1080,33 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
                 output.display()
             );
         }
+        SdkCmd::Ld64 { force } => {
+            if !force {
+                if let Some(found) = xkit::ld64::find() {
+                    println!(
+                        "ld64-{} at {} links {}",
+                        found.version,
+                        found.path.display(),
+                        found.archs.join(" ")
+                    );
+                    println!("(--force builds the pinned cctools-port again)");
+                    return Ok(());
+                }
+            }
+            println!(
+                "Building Apple's ld64 from {} at {}.",
+                xkit::ld64::SOURCE,
+                xkit::ld64::COMMIT
+            );
+            println!(
+                "It is Apple's code under the Apple Public Source License 2.0, built on this \
+                 machine for your use; xtool does not ship it."
+            );
+            let work = paths::cache()?.join("ld64-build");
+            let built = xkit::ld64::build(&work, |step| println!("[ld64] {step}"))?;
+            let _ = std::fs::remove_dir_all(work.join("cctools-port"));
+            println!("ld64-{} links {}", built.version, built.archs.join(" "));
+        }
         SdkCmd::Status => match sdk::DarwinSDK::current()? {
             Some(installed) => {
                 println!("Darwin SDK is installed");
@@ -1080,10 +1127,20 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
                     let pool = pool
                         .iter()
                         .map(|version| {
+                            // Which devices a version builds for is its
+                            // architectures, so the device SDKs name them.
+                            let archs = (platform == sdk::Platform::PhoneOs)
+                                .then(|| sdk::sdk_for_listing(&installed.bundle, version))
+                                .flatten();
+                            let mut notes = Vec::new();
                             if *version == active {
-                                format!("{version} (active)")
-                            } else {
+                                notes.push("active".to_owned());
+                            }
+                            notes.extend(archs);
+                            if notes.is_empty() {
                                 version.clone()
+                            } else {
+                                format!("{version} ({})", notes.join("; "))
                             }
                         })
                         .collect::<Vec<_>>()
@@ -1722,6 +1779,8 @@ async fn xcodebuild_cmd(args: &[String]) -> Result<()> {
                 ipa,
                 sign,
                 install: false,
+                arch: plan.arch,
+                sdk: plan.sdk_version,
                 conn: Connection::default(),
             })
             .await
@@ -2158,6 +2217,8 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
             ipa,
             sign,
             install,
+            arch,
+            sdk: sdk_version,
             conn,
         } => {
             let project = open_project(path)?;
@@ -2170,16 +2231,40 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
             let installed = sdk::DarwinSDK::current()?.ok_or_else(|| {
                 anyhow::anyhow!("no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`")
             })?;
-            let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE)?;
-            let settings = target.settings(configuration.as_deref(), Some(&paths.sdk))?;
+            let mut paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE)?;
+            let mut settings = target.settings(configuration.as_deref(), Some(&paths.sdk))?;
+            // The architecture picks the SDK and the linker: a 32-bit one
+            // links with ld64 against an SDK that still carries it. An SDK
+            // the project names (`SDKROOT = iphoneos6.1`) is taken when the
+            // command line names none.
+            let arch = arch
+                .or_else(|| settings.archs().first().cloned())
+                .unwrap_or_else(|| "arm64".to_owned());
+            let named = sdk_version.or_else(|| {
+                settings
+                    .sdk_setting()
+                    .strip_prefix("iphoneos")
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            });
+            if xkit::ld64::needs_ld64(&arch) {
+                let ld64 = xkit::ld64::for_arch(&arch)?;
+                paths = sdk::SdkPaths::for_arch(&installed.bundle, &arch, named.as_deref(), &ld64)?;
+                settings = target.settings(configuration.as_deref(), Some(&paths.sdk))?;
+            } else if let Some(version) = named.as_deref() {
+                paths.sdk = sdk::sdk_for_arch(&installed.bundle, &arch, Some(version), true)?;
+                settings = target.settings(configuration.as_deref(), Some(&paths.sdk))?;
+            }
             let executable = settings.executable_name();
             let running = settings.configuration().to_owned();
             let tools = xcodebuild::Tools::find()?;
             println!(
-                "building {} ({}) for {}",
+                "building {} ({}) for {}-apple-ios{} with {}",
                 target.name(),
                 running,
-                toolchain::IOS_TRIPLE
+                arch,
+                settings.deployment_target(),
+                paths.sdk.file_name().unwrap_or_default().to_string_lossy()
             );
             let build = xcodebuild::build(&xcodebuild::Request {
                 target,
@@ -2187,6 +2272,7 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
                 sdk: &paths,
                 out_dir: &out,
                 tools: &tools,
+                arch: Some(arch.clone()),
                 // The build's tool steps spawn this binary at each tool's
                 // own name: the same frontends a person runs from a shell.
                 tool_program: Some(build_tool_program()?),

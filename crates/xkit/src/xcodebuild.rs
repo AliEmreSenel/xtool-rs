@@ -501,6 +501,8 @@ pub struct Request<'a> {
     pub sdk: &'a SdkPaths,
     pub out_dir: &'a Path,
     pub tools: &'a Tools,
+    /// The architecture to build, over the first the target's `ARCHS` names.
+    pub arch: Option<String>,
     /// The program the build's tools spawn as: `xtool actool`,
     /// `xtool metal`, `xtool metallib`, `xtool ibtool`. Absent runs the
     /// same tool code in process, which is what a library user does.
@@ -542,6 +544,10 @@ pub struct XcodebuildPlan {
     pub configuration: Option<String>,
     /// Where the products go: `-derivedDataPath`'s `Build/Products`.
     pub out: PathBuf,
+    /// The architecture `-arch` names.
+    pub arch: Option<String>,
+    /// The SDK version `-sdk` names: `iphoneos6.1` asks for 6.1.
+    pub sdk_version: Option<String>,
 }
 
 /// The action an `xcodebuild` command names.
@@ -607,17 +613,28 @@ pub fn xcodebuild_plan(args: &[String]) -> Result<XcodebuildPlan> {
             "xcodebuild: -sdk {sdk} is not carried: this host builds iPhoneOS apps"
         )));
     }
-    for arch in args
+    let mut arch = None;
+    for named in args
         .windows(2)
         .filter(|pair| pair[0] == "-arch")
         .map(|pair| pair[1].as_str())
     {
-        if arch != "arm64" {
+        if !matches!(named, "arm64" | "armv7" | "armv7s") {
             return Err(Error::msg(format!(
-                "xcodebuild: -arch {arch} is not carried: this host builds arm64"
+                "xcodebuild: -arch {named} is not carried: this host builds arm64, armv7 and armv7s"
             )));
         }
+        if arch.is_some() {
+            return Err(Error::msg(
+                "xcodebuild: one -arch per build; a universal binary is not carried",
+            ));
+        }
+        arch = Some(named.to_owned());
     }
+    let sdk_version = sdk
+        .strip_prefix("iphoneos")
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned);
     // The action is the command's first word that is no flag and no flag's
     // value; xcodebuild builds when it names none.
     let mut action: Option<&str> = None;
@@ -663,6 +680,8 @@ pub fn xcodebuild_plan(args: &[String]) -> Result<XcodebuildPlan> {
             Some(dir) => Path::new(dir).join("Build").join("Products"),
             None => PathBuf::from("xtool"),
         },
+        arch,
+        sdk_version,
     })
 }
 
@@ -1218,10 +1237,10 @@ impl<'a> Context<'a> {
                 std::os::unix::fs::symlink(&products, &alias)?;
             }
         }
-        let arch = settings
-            .archs()
-            .first()
-            .cloned()
+        let arch = request
+            .arch
+            .clone()
+            .or_else(|| settings.archs().first().cloned())
             .unwrap_or_else(|| "arm64".to_owned());
         let triple = triple(&arch, &settings.deployment_target());
         // `iPhoneOS27.1.sdk` ends in the SDK version scripts ask `xcrun` for.
@@ -3415,6 +3434,14 @@ impl<'a> Context<'a> {
                 swift.push(path);
             }
         }
+        if crate::ld64::needs_ld64(&self.arch) && !swift.is_empty() {
+            return Err(Error::msg(format!(
+                "{} has Swift sources, and Swift does not build for {}: its runtime needs \
+                 iOS 12 on arm64. A target for these devices is C and Objective-C",
+                target.name(),
+                self.arch
+            )));
+        }
         Ok(swift)
     }
 
@@ -4680,7 +4707,10 @@ impl Job<'_> {
         // out beside the strip.
         if self.configuration.as_deref() == Some("Release") {
             cmd.arg("-Xlinker").arg("-dead_strip");
-            cmd.arg("-Xlinker").arg("--dead-strip-duplicates");
+            // ld64.lld's own word; Apple's ld64 already lets them coexist.
+            if self.sdk.linker_version.is_none() {
+                cmd.arg("-Xlinker").arg("--dead-strip-duplicates");
+            }
         }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);
@@ -4988,6 +5018,11 @@ impl Job<'_> {
         if let Some(ld) = &self.sdk.linker {
             cmd.arg(format!("-fuse-ld={}", ld.display()));
         }
+        // Apple's ld64 takes the flags of its own release, and the driver
+        // writes them by the version it is told.
+        if let Some(version) = &self.sdk.linker_version {
+            cmd.arg(format!("-mlinker-version={version}"));
+        }
         for path in &self.sdk.libraries {
             cmd.arg("-L").arg(path);
         }
@@ -5050,7 +5085,10 @@ impl Job<'_> {
         // Xcode's linker checks them after the strip.
         if self.configuration.as_deref() == Some("Release") {
             cmd.arg("-Xlinker").arg("-dead_strip");
-            cmd.arg("-Xlinker").arg("--dead-strip-duplicates");
+            // ld64.lld's own word; Apple's ld64 already lets them coexist.
+            if self.sdk.linker_version.is_none() {
+                cmd.arg("-Xlinker").arg("--dead-strip-duplicates");
+            }
         }
         self.product_type_flags(&mut cmd);
         cmd.arg("-o").arg(binary);

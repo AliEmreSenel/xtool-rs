@@ -126,6 +126,58 @@ pub fn sign_bytes(bytes: &mut Vec<u8>, signing: &Signing) -> Result<()> {
     Ok(())
 }
 
+/// The architectures a Mach-O file holds, by Apple's names: every slice of a
+/// universal file, or the one a thin image is built for.
+pub fn fat_arch_names(bytes: &[u8]) -> Vec<String> {
+    fn name(cpu: u32, sub: u32) -> Option<&'static str> {
+        match (cpu, sub & 0x00ff_ffff) {
+            (12, 6) => Some("armv6"),
+            (12, 9) => Some("armv7"),
+            (12, 10) => Some("armv7f"),
+            (12, 11) => Some("armv7s"),
+            (12, 12) => Some("armv7k"),
+            (0x0100_000c, 2) => Some("arm64e"),
+            (0x0100_000c, _) => Some("arm64"),
+            (0x0200_000c, _) => Some("arm64_32"),
+            (7, _) => Some("i386"),
+            (0x0100_0007, _) => Some("x86_64"),
+            _ => None,
+        }
+    }
+    let word = |at: usize, big: bool| {
+        bytes.get(at..at + 4).map(|b| {
+            let b: [u8; 4] = b.try_into().unwrap();
+            if big {
+                u32::from_be_bytes(b)
+            } else {
+                u32::from_le_bytes(b)
+            }
+        })
+    };
+    let mut out = Vec::new();
+    match word(0, true) {
+        // fat_header, then fat_arch entries of 20 bytes (fat_arch_64: 32).
+        Some(magic @ (0xcafe_babe | 0xcafe_babf)) => {
+            let stride = if magic == 0xcafe_babe { 20 } else { 32 };
+            let count = word(4, true).unwrap_or(0) as usize;
+            for i in 0..count.min(64) {
+                let at = 8 + i * stride;
+                if let (Some(cpu), Some(sub)) = (word(at, true), word(at + 4, true)) {
+                    out.extend(name(cpu, sub).map(str::to_owned));
+                }
+            }
+        }
+        _ => {
+            if let (Some(0xfeed_face | 0xfeed_facf), Some(cpu), Some(sub)) =
+                (word(0, false), word(4, false), word(8, false))
+            {
+                out.extend(name(cpu, sub).map(str::to_owned));
+            }
+        }
+    }
+    out
+}
+
 /// True when `bytes` starts with a Mach-O image this module can sign.
 pub fn is_macho(bytes: &[u8]) -> bool {
     MachO::parse(bytes).is_ok()

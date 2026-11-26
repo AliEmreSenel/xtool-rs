@@ -1,0 +1,194 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 46;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		BB0000000000000000000B01 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000B11 /* main.m */; };
+		BB0000000000000000000B02 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000B14 /* UIKit.framework */; };
+		BB0000000000000000000B03 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000B15 /* Foundation.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		BB0000000000000000000B11 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		BB0000000000000000000B12 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB0000000000000000000B13 /* LegacyTest.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LegacyTest.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000000000000000000B14 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		BB0000000000000000000B15 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		BB0000000000000000000B25 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000000000000000000B02 /* UIKit.framework in Frameworks */,
+				BB0000000000000000000B03 /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		BB0000000000000000000B30 = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000B11 /* main.m */,
+				BB0000000000000000000B32 /* App */,
+				BB0000000000000000000B33 /* Frameworks */,
+				BB0000000000000000000B34 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		BB0000000000000000000B32 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000B12 /* Info.plist */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		BB0000000000000000000B33 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000B14 /* UIKit.framework */,
+				BB0000000000000000000B15 /* Foundation.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		BB0000000000000000000B34 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000B13 /* LegacyTest.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		BB0000000000000000000B40 /* LegacyTest */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB0000000000000000000B50 /* Build configuration list for PBXNativeTarget "LegacyTest" */;
+			buildPhases = (
+				BB0000000000000000000B24 /* Sources */,
+				BB0000000000000000000B25 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LegacyTest;
+			productName = LegacyTest;
+			productReference = BB0000000000000000000B13 /* LegacyTest.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BB0000000000000000000B60 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 0460;
+			};
+			buildConfigurationList = BB0000000000000000000B51 /* Build configuration list for PBXProject "LegacyTest" */;
+			compatibilityVersion = "Xcode 3.2";
+			developmentRegion = English;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+			);
+			mainGroup = BB0000000000000000000B30;
+			productRefGroup = BB0000000000000000000B34 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				BB0000000000000000000B40 /* LegacyTest */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		BB0000000000000000000B24 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000000000000000000B01 /* main.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		BB0000000000000000000B70 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "$(ARCHS_STANDARD_32_BIT)";
+				CLANG_ENABLE_OBJC_ARC = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu99;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 5.0;
+				SDKROOT = iphoneos;
+			};
+			name = Debug;
+		};
+		BB0000000000000000000B71 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = "$(ARCHS_STANDARD_32_BIT)";
+				CLANG_ENABLE_OBJC_ARC = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu99;
+				IPHONEOS_DEPLOYMENT_TARGET = 5.0;
+				SDKROOT = iphoneos;
+			};
+			name = Release;
+		};
+		BB0000000000000000000B72 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = "App/Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.xtool.legacytest;
+				PRODUCT_NAME = LegacyTest;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		BB0000000000000000000B73 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = "App/Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.xtool.legacytest;
+				PRODUCT_NAME = LegacyTest;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		BB0000000000000000000B50 /* Build configuration list for PBXNativeTarget "LegacyTest" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB0000000000000000000B72 /* Debug */,
+				BB0000000000000000000B73 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		BB0000000000000000000B51 /* Build configuration list for PBXProject "LegacyTest" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB0000000000000000000B70 /* Debug */,
+				BB0000000000000000000B71 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = BB0000000000000000000B60 /* Project object */;
+}

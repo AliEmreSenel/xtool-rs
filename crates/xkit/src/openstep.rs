@@ -19,9 +19,22 @@ use crate::{Error, Result};
 
 /// Parse an OpenStep plist, e.g. the contents of a `project.pbxproj`.
 pub fn parse(text: &str) -> Result<Value> {
+    parse_with(text, true)
+}
+
+/// Parse a project file: as [`parse`], but a bare token with a dot stays the
+/// text it is. Xcode reads every bare token as a string, and a setting like
+/// `IPHONEOS_DEPLOYMENT_TARGET = 5.0` or `MACOSX_DEPLOYMENT_TARGET = 10.10`
+/// is a version: as a real it would print as `5` and `10.1`.
+pub fn parse_project(text: &str) -> Result<Value> {
+    parse_with(text, false)
+}
+
+fn parse_with(text: &str, reals: bool) -> Result<Value> {
     let mut parser = Parser {
         text: text.as_bytes(),
         pos: 0,
+        reals,
     };
     parser.skip_trivia();
     let value = parser.value()?;
@@ -35,6 +48,8 @@ pub fn parse(text: &str) -> Result<Value> {
 struct Parser<'a> {
     text: &'a [u8],
     pos: usize,
+    /// Whether a bare token with a dot reads as a real.
+    reals: bool,
 }
 
 /// Bytes that end a bare (unquoted) string.
@@ -106,7 +121,11 @@ impl Parser<'_> {
             Some(b'"') => Ok(Value::from(self.quoted_string()?)),
             Some(b) if !DELIMITERS.contains(&b) && !is_space(b) => {
                 let token = self.bare_string()?;
-                Ok(number(&token).unwrap_or(Value::from(token)))
+                let coerced = match self.reals || !token.contains('.') {
+                    true => number(&token),
+                    false => None,
+                };
+                Ok(coerced.unwrap_or(Value::from(token)))
             }
             _ => Err(self.error("expected a value")),
         }
@@ -433,6 +452,24 @@ mod tests {
         assert_eq!(d.int("mask"), Some(2147483647));
         assert_eq!(d.int("negative"), Some(-3));
         assert_eq!(d.get("real").and_then(|v| v.as_real()), Some(2.5));
+        let project = parse_project("{ IPHONEOS_DEPLOYMENT_TARGET = 5.0; MACOSX = 10.10; n = 7; }")
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            project
+                .get("IPHONEOS_DEPLOYMENT_TARGET")
+                .and_then(|v| v.as_string()),
+            Some("5.0")
+        );
+        assert_eq!(
+            project.get("MACOSX").and_then(|v| v.as_string()),
+            Some("10.10")
+        );
+        assert_eq!(
+            project.get("n").and_then(|v| v.as_signed_integer()),
+            Some(7)
+        );
         // The format has no booleans: YES/NO are strings.
         assert_eq!(d.str("flag"), Some("NO"));
         assert_eq!(d.data("bytes"), Some(&[1u8, 2, 0xff][..]));

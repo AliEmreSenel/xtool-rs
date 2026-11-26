@@ -48,6 +48,15 @@ SOFTWARE.
 This project is not affiliated with or endorsed by the xtool project or its
 authors.
 
+## Apple's ld64
+
+`xtool sdk ld64` downloads Apple's ld64 linker, as packaged by the
+[cctools-port](https://github.com/tpoechtrager/cctools-port) project, at one
+pinned commit, and builds it on the user's machine. ld64 is Apple's software
+under the Apple Public Source License 2.0, which is not compatible with the
+GPL. No part of it is included in or distributed with this project. The build
+installs Apple's license beside the binary it produces.
+
 ## Trademarks
 
 Apple, Xcode, iPhone, iPad, iOS, macOS, Metal, Swift and other Apple names

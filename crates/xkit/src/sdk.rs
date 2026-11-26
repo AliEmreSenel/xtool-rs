@@ -624,7 +624,13 @@ impl Importer<'_> {
                 )));
             }
             copy_sdks(&source, &sdks_dir(self.bundle, *platform), *platform)?;
-            imported.push((*platform, versions(self.bundle, *platform)?));
+            let pool = versions(self.bundle, *platform)?;
+            for version in &pool {
+                settings_json_from_plist(
+                    &sdks_dir(self.bundle, *platform).join(sdk_name_of(*platform, version)),
+                )?;
+            }
+            imported.push((*platform, pool));
         }
         if let Some(stage) = stage {
             println!("[Cleaning up]");
@@ -763,6 +769,9 @@ pub struct SdkPaths {
     pub tools_dir: PathBuf,
     /// The toolset's linker, for swiftc's `-ld-path`.
     pub linker: Option<PathBuf>,
+    /// The linker's ld64 version when it is Apple's ld64, for clang's
+    /// `-mlinker-version`: the driver picks the flags it passes by it.
+    pub linker_version: Option<String>,
     /// The toolset's librarian, for archiving a static library.
     pub librarian: Option<PathBuf>,
     /// The platform's clang runtime, for a clang whose own resource directory
@@ -866,11 +875,232 @@ impl SdkPaths {
             libraries: list("librarySearchPaths"),
             tools_dir,
             linker,
+            linker_version: None,
             librarian,
             runtime,
             macro_plugins,
         })
     }
+
+    /// The paths of a build for a 32-bit architecture: the bundle's tools,
+    /// an SDK from the pool that carries `arch`, and Apple's ld64 to link.
+    /// The bundle's Swift libraries and its compiler-rt are arm64 only, and
+    /// no Swift builds for these devices, so none of them is named.
+    pub fn for_arch(
+        bundle: &Path,
+        arch: &str,
+        version: Option<&str>,
+        ld64: &crate::ld64::Ld64,
+    ) -> Result<SdkPaths> {
+        let mut paths = SdkPaths::for_triple(bundle, crate::toolchain::IOS_TRIPLE)?;
+        paths.sdk = sdk_for_arch(bundle, arch, version, ld64.tapi)?;
+        settings_json_from_plist(&paths.sdk)?;
+        paths.linker = Some(ld64.path.clone());
+        paths.linker_version = Some(ld64.version.clone());
+        paths.includes.clear();
+        paths.libraries.clear();
+        paths.runtime = None;
+        paths.macro_plugins = None;
+        Ok(paths)
+    }
+}
+
+/// How an SDK's libraries describe themselves to a linker: real Mach-O stub
+/// libraries (every iPhoneOS SDK through 8.x), or `.tbd` text stubs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stubs {
+    MachO,
+    Tbd,
+}
+
+/// The architectures an SDK links for, and the form of its stubs, as its
+/// libSystem says.
+pub fn sdk_archs(sdk: &Path) -> Option<(Vec<String>, Stubs)> {
+    let lib = sdk.join("usr/lib");
+    if let Ok(bytes) = std::fs::read(lib.join("libSystem.B.dylib")) {
+        return Some((crate::macho::fat_arch_names(&bytes), Stubs::MachO));
+    }
+    let text = std::fs::read_to_string(lib.join("libSystem.tbd"))
+        .or_else(|_| std::fs::read_to_string(lib.join("libSystem.B.tbd")))
+        .ok()?;
+    Some((tbd_archs(&text), Stubs::Tbd))
+}
+
+/// A `.tbd`'s architectures: `archs: [ armv7, arm64 ]` up to v3, `targets:
+/// [ armv7-ios, arm64-ios ]` from v4, on the first document's line.
+fn tbd_archs(text: &str) -> Vec<String> {
+    let Some(line) = text.lines().find_map(|line| {
+        let line = line.trim_start();
+        line.strip_prefix("archs:")
+            .or_else(|| line.strip_prefix("targets:"))
+    }) else {
+        return Vec::new();
+    };
+    let mut archs: Vec<String> = line
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|word| word.trim())
+        .filter(|word| !word.is_empty())
+        .map(|word| word.split('-').next().unwrap_or(word).to_owned())
+        .collect();
+    archs.dedup();
+    archs
+}
+
+/// Give an SDK the `SDKSettings.json` clang reads its version from. SDKs
+/// before Xcode 11 carry only `SDKSettings.plist`, and a clang without the
+/// JSON records the deployment target as the SDK version in every binary it
+/// links. The JSON is the plist's own keys.
+pub fn settings_json_from_plist(sdk: &Path) -> Result<()> {
+    let json = sdk.join("SDKSettings.json");
+    let plist = sdk.join("SDKSettings.plist");
+    if json.exists() || !plist.is_file() {
+        return Ok(());
+    }
+    let value = plist::Value::from_file(&plist)
+        .map_err(|e| Error::msg(format!("cannot read {}: {e}", plist.display())))?;
+    let Some(dict) = value.as_dictionary() else {
+        return Ok(());
+    };
+    let text = |key: &str| dict.get(key).and_then(|v| v.as_string()).map(str::to_owned);
+    let Some(version) = text("Version") else {
+        return Ok(());
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("Version".into(), version.clone().into());
+    out.insert(
+        "MaximumDeploymentTarget".into(),
+        text("MaximumDeploymentTarget")
+            .unwrap_or_else(|| format!("{version}.99"))
+            .into(),
+    );
+    for key in ["CanonicalName", "DisplayName", "MinimalDisplayName"] {
+        if let Some(value) = text(key) {
+            out.insert(key.into(), value.into());
+        }
+    }
+    std::fs::write(&json, serde_json::to_vec_pretty(&out)?)?;
+    Ok(())
+}
+
+/// Does an SDK whose stubs name `archs` link `arch`? An arm64 image links
+/// against arm64e stubs, which are all a current SDK lists.
+fn carries(archs: &[String], arch: &str) -> bool {
+    archs
+        .iter()
+        .any(|a| a == arch || (arch == "arm64" && a.starts_with("arm64e")))
+}
+
+/// A pool iPhoneOS version's architectures, for a listing: `armv7 armv7s`,
+/// or `arm64 arm64e` for a current SDK, whose stubs name arm64e variants.
+pub fn sdk_for_listing(bundle: &Path, version: &str) -> Option<String> {
+    let sdk = sdks_dir(bundle, Platform::PhoneOs).join(sdk_name_of(Platform::PhoneOs, version));
+    let (archs, _) = sdk_archs(&sdk)?;
+    let mut shown: Vec<String> = Vec::new();
+    if carries(&archs, "arm64") && !archs.iter().any(|a| a == "arm64") {
+        shown.push("arm64".to_owned());
+    }
+    for arch in archs {
+        let arch = arch.split('.').next().unwrap_or(&arch).to_owned();
+        if !shown.contains(&arch) {
+            shown.push(arch);
+        }
+    }
+    (!shown.is_empty()).then(|| shown.join(" "))
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+
+    #[test]
+    fn tbd_stubs_name_their_architectures_either_way() {
+        assert_eq!(
+            tbd_archs("--- !tapi-tbd-v3\narchs: [ armv7, armv7s, arm64 ]\n"),
+            ["armv7", "armv7s", "arm64"]
+        );
+        assert_eq!(
+            tbd_archs("--- !tapi-tbd\ntbd-version: 4\ntargets:  [ arm64e-ios, arm64e.x1-ios ]\n"),
+            ["arm64e", "arm64e.x1"]
+        );
+    }
+
+    #[test]
+    fn arm64_links_against_arm64e_stubs_and_armv7_against_its_own() {
+        let current = vec!["arm64e".to_owned()];
+        assert!(carries(&current, "arm64"));
+        assert!(!carries(&current, "armv7"));
+        let old = vec!["armv7".to_owned(), "armv7s".to_owned()];
+        assert!(carries(&old, "armv7"));
+        assert!(!carries(&old, "arm64"));
+    }
+
+    #[test]
+    fn a_universal_stub_names_its_slices() {
+        let mut fat = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2];
+        for (cpu, sub) in [(12u32, 9u32), (12, 11)] {
+            fat.extend_from_slice(&cpu.to_be_bytes());
+            fat.extend_from_slice(&sub.to_be_bytes());
+            fat.extend_from_slice(&[0; 12]);
+        }
+        assert_eq!(crate::macho::fat_arch_names(&fat), ["armv7", "armv7s"]);
+    }
+}
+
+/// The pool's iPhoneOS SDK for a 32-bit build: `version` when one is named,
+/// else the newest that carries `arch` and has stubs the linker reads.
+pub fn sdk_for_arch(
+    bundle: &Path,
+    arch: &str,
+    version: Option<&str>,
+    tapi: bool,
+) -> Result<PathBuf> {
+    let platform = Platform::PhoneOs;
+    let pool = versions(bundle, platform)?;
+    let path_of = |v: &str| sdks_dir(bundle, platform).join(sdk_name_of(platform, v));
+    if let Some(version) = version {
+        if !pool.iter().any(|v| v == version) {
+            return Err(Error::msg(format!(
+                "no iPhoneOS{version} SDK in the pool ({}); add it with `xtool sdk import`",
+                pool.join(", ")
+            )));
+        }
+        let sdk = path_of(version);
+        let Some((archs, stubs)) = sdk_archs(&sdk) else {
+            return Err(Error::msg(format!(
+                "cannot read the libraries of {}",
+                sdk.display()
+            )));
+        };
+        if !carries(&archs, arch) {
+            return Err(Error::msg(format!(
+                "the iPhoneOS{version} SDK carries no {arch}: it has {}",
+                archs.join(", ")
+            )));
+        }
+        if stubs == Stubs::Tbd && !tapi {
+            return Err(Error::msg(format!(
+                "the iPhoneOS{version} SDK keeps its libraries as .tbd stubs, and this ld64 was \
+                 built without TAPI; use an SDK from Xcode 6 or older, such as Xcode 4.6.3's 6.1"
+            )));
+        }
+        return Ok(sdk);
+    }
+    for version in &pool {
+        let sdk = path_of(version);
+        if let Some((archs, stubs)) = sdk_archs(&sdk) {
+            if carries(&archs, arch) && (stubs == Stubs::MachO || tapi) {
+                return Ok(sdk);
+            }
+        }
+    }
+    Err(Error::msg(format!(
+        "no iPhoneOS SDK in the pool carries {arch} ({}); import one from an older Xcode, \
+         such as `xtool sdk import Xcode_4.6.3.dmg --sdk iphoneos`",
+        pool.join(", ")
+    )))
 }
 
 /// The compiler-rt library of an SDK key, named the way compiler-rt names it.

@@ -89,7 +89,7 @@ impl Project {
     /// Parse pbxproj text located at `file`, which gives the project its name
     /// and its `SRCROOT`.
     pub fn parse(text: &str, file: &Path) -> Result<Project> {
-        let value = crate::openstep::parse(text)?;
+        let value = crate::openstep::parse_project(text)?;
         let root = value
             .as_dictionary()
             .ok_or_else(|| Error::msg(format!("{} is not a pbxproj", file.display())))?;
@@ -1464,6 +1464,13 @@ fn builtin_vars(
         ("EXTENSIONS_FOLDER_PATH", "Extensions"),
         ("SWIFT_VERSION", "5.0"),
         ("ARCHS", "arm64"),
+        // Xcode's architecture lists. A project from Xcode 4 names
+        // `$(ARCHS_STANDARD_32_BIT)`, which is armv7: the iPad 1 and the
+        // iPhone 4 run nothing else.
+        ("ARCHS_STANDARD", "arm64"),
+        ("ARCHS_STANDARD_64_BIT", "arm64"),
+        ("ARCHS_STANDARD_32_BIT", "armv7"),
+        ("ARCHS_STANDARD_INCLUDING_64_BIT", "arm64"),
         ("DEVELOPMENT_LANGUAGE", "en"),
     ] {
         if map.str(key).is_none() {

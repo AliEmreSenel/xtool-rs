@@ -85,6 +85,7 @@ fn builds_a_swift_app_for_the_device() {
         sdk: &paths,
         out_dir: out.path(),
         tools: &tools,
+        arch: None,
         // The library test runs the tools in process.
         tool_program: None,
     })
@@ -135,6 +136,7 @@ fn builds_the_metal_shader_into_the_apps_metallib() {
         sdk: &paths,
         out_dir: out.path(),
         tools: &tools,
+        arch: None,
         // The library test runs the tools in process.
         tool_program: None,
     })
@@ -229,6 +231,7 @@ fn synchronized_media_reaches_the_app_and_ipa_without_an_explicit_resources_phas
         sdk: &paths,
         out_dir: &root.join("out"),
         tools: &tools,
+        arch: None,
         tool_program: None,
     })
     .unwrap();
@@ -278,4 +281,67 @@ fn synchronized_media_reaches_the_app_and_ipa_without_an_explicit_resources_phas
     assert_eq!(&bom.records("RENDITIONS", true).unwrap()[0].1[..4], b"ISTC");
     assert!(!app.dir.join("Images.xcassets").exists());
     assert!(!app.dir.join("Audio").exists());
+}
+
+/// An Xcode 4-era Objective-C app for an iPad 1: `$(ARCHS_STANDARD_32_BIT)`
+/// is armv7, the deployment target is iOS 5.0, and the link is Apple's ld64
+/// against an SDK that still carries armv7. It runs where both are present -
+/// `xtool sdk ld64` and an SDK imported from an older Xcode - and says what
+/// it skipped elsewhere.
+#[test]
+fn builds_an_objective_c_app_for_armv7() {
+    let installed = sdk::DarwinSDK::current().expect("the SDK's own record is readable");
+    let Some(installed) = installed else {
+        eprintln!("skipped: no Darwin SDK installed; run `xtool sdk install <Xcode.xip>`");
+        return;
+    };
+    let Ok(tools) = xcodebuild::Tools::find() else {
+        eprintln!("skipped: swiftc and clang are not on this host's PATH");
+        return;
+    };
+    let Ok(ld64) = xkit::ld64::for_arch("armv7") else {
+        eprintln!("skipped: no ld64 for armv7; run `xtool sdk ld64`");
+        return;
+    };
+    let Ok(paths) = sdk::SdkPaths::for_arch(&installed.bundle, "armv7", None, &ld64) else {
+        eprintln!("skipped: no SDK in the pool carries armv7; import one from an older Xcode");
+        return;
+    };
+    let project = pbxproj::Project::open(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/LegacyTest/LegacyTest.xcodeproj"),
+    )
+    .expect("open the fixture");
+    let target = project.app_target().unwrap();
+    assert_eq!(
+        target
+            .settings(Some("Release"), Some(&paths.sdk))
+            .unwrap()
+            .archs(),
+        ["armv7"],
+        "Xcode 4's 32-bit architecture list"
+    );
+
+    let out = tempfile::tempdir().unwrap();
+    let build = xcodebuild::build(&xcodebuild::Request {
+        target,
+        configuration: Some("Release".to_owned()),
+        sdk: &paths,
+        out_dir: out.path(),
+        tools: &tools,
+        arch: Some("armv7".to_owned()),
+        tool_program: None,
+    })
+    .expect("build");
+
+    let app = build.app.expect("the app target builds an app bundle");
+    let bytes = std::fs::read(app.dir.join("LegacyTest")).expect("the linked executable");
+    assert_eq!(xkit::macho::fat_arch_names(&bytes), ["armv7"]);
+    let plist = plist::Value::from_file(app.dir.join("Info.plist")).unwrap();
+    let d = plist.as_dictionary().unwrap();
+    assert_eq!(
+        d.str("MinimumOSVersion"),
+        Some("5.0"),
+        "the project's 5.0, kept as text"
+    );
 }
