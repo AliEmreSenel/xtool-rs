@@ -98,15 +98,19 @@ tunnel's seconds of setup. Launching and attaching use the tunnel's
 debugger on iOS 17 and later, and lockdownd's debugserver before.
 
 The debugserver of an older device answers once the developer image of its
-release is mounted. Xcode carries those images for iOS up to 16:
+release is mounted. Xcode carries those images for iOS up to 16, and xtool
+stores them from the Xcode it imports SDKs from:
 
 ```sh
-xtool ddi import /path/to/Xcode_4.6.3.dmg
-# developer images for iOS 4.2, 4.3, 5.0, 5.1, 6.0, 6.1 (10B141) in ~/.cache/xtool/ddi/classic
-xtool ddi mount             # picks the image of the connected device's release
-xtool launch <installed-bundle-id>
-xtool debug attach <pid>    # armv7 registers are read as r0-r15
+xtool sdk import /path/to/Xcode_4.6.3.dmg --sdk iphoneos
+# [Developer images] classic for iOS 4.2, 4.3, 5.0, 5.1, 6.0, 6.1 (10B141)
+xtool launch <installed-bundle-id>   # mounts the device's image first
+xtool debug attach <pid>             # armv7 registers are read as r0-r15
 ```
+
+`xtool ddi import` stores an Xcode's images without its SDKs. The
+[developer image section](DEVICE_WORKFLOW.md#developer-image) of the device
+guide describes the store.
 
 | Command | Before iOS 17 |
 | --- | --- |

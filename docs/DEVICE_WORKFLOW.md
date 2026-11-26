@@ -78,34 +78,46 @@ not treated as an identity signature for installation.
 
 ## Developer image
 
+A device serves its debugger, and launches apps for one, only while Apple's
+developer image is mounted. xtool keeps the images in a store of its own and
+mounts the one a device needs by itself: `launch`, the `debug` commands and
+`symbols pull` mount it first when none is mounted, which is the state after
+every restart.
+
+The images come only with Xcode, and xtool takes them from the Xcode it is
+given: `xtool sdk install` and `xtool sdk import` store the ones their Xcode
+carries. `xtool ddi import` takes them from any other source: an Xcode
+`.xip`, `.dmg` or `.app`, `XcodeSystemResources.pkg`, `iOS_DDI.dmg`, or a
+`Restore` folder. Archives are read as they stream, nothing is unpacked
+beside them, and only what a mount reads is kept, under
+`~/.local/share/xtool/ddi` (`$XTOOL_HOME/ddi` when that is set):
+
+- `personalized/<build>/`: the one image iOS 17 and later mount on every
+  device. Xcode 15 and later carry it in `XcodeSystemResources.pkg`, as
+  `iOS_DDI.dmg`. Xcode 27.1's is 17 MB.
+- `classic/<release>/`: the image of one release before iOS 17, with its
+  signature, from an Xcode that supported that release.
+
+When no image for a device is stored, xtool looks for an Xcode in
+`$XTOOL_XCODE`, the current folder and `~/Downloads`, and stores that one's
+before it gives up.
+
 ```sh
-xtool ddi status
-xtool ddi mount-personalized /path/to/Restore
+xtool ddi status    # the stored images, the mounted one, Developer Mode
+xtool ddi mount     # mount now; a Restore folder or a classic image can be named
 ```
 
-A device before iOS 17 mounts the classic image of its release instead:
-`xtool ddi import` copies them out of an Xcode, and `xtool ddi mount` picks
-the device's. See [building for older devices](OLDER_DEVICES.md#devices-before-ios-17).
-
-The directory must contain Apple's `BuildManifest.plist` and the image and
-trust-cache files named by its matching board/chip identity. xtool checks
-their SHA-384 digests, obtains a device-bound ticket directly from Apple's
-HTTPS TSS service, uploads the image and mounts it as `Personalized`.
-This request uses device identifiers and a nonce, and carries no Apple ID
-credentials. Mounting an already mounted image is a no-op.
-
-For this workspace, the assets were extracted as data from the existing
-Xcode installation's `Contents/Resources/Packages/XcodeSystemResources.pkg`
-and its `iOS_DDI.dmg`. No installer scripts were executed. They are cached at:
-
-```sh
-xtool ddi mount-personalized ~/.cache/xtool/ddi/27A9275/Restore
-```
+A personalized mount checks the image's and trust cache's SHA-384 against
+the manifest entry for the device's board and chip, asks Apple's HTTPS
+signing service for a ticket bound to the device and to a nonce it has just
+generated, uploads the image and mounts it as `Personalized`. The request
+carries device identifiers only, never Apple ID credentials, and is made for
+every mount. A classic mount uploads the image with its signature. Either
+needs Developer Mode.
 
 After mounting, the phone advertises its debugger and CoreDevice application
 services. Developer services use their manifest ports directly; debugproxy
-does not use an RSD check-in or an extra TLS upgrade. The image may need
-mounting again after a device restart.
+does not use an RSD check-in or an extra TLS upgrade.
 
 ## Debugger
 
@@ -279,8 +291,8 @@ plain stream data, one stream per file. The older lockdown service
 `com.apple.dt.fetchsymbols` \u2014 4-byte command framing, what iOS 16 and
 below answer with \u2014 is not offered on 17+, and the manifest's lockdown
 shim refuses to start developer services (`InvalidService`). The service
-exists only with the personalized developer image mounted (`xtool ddi
-mount-personalized`). Files are saved under
+exists only with the personalized developer image mounted, which `symbols
+pull` mounts itself. Files are saved under
 `$XTOOL_CACHE/symbols/<version>-<build>/` at their device paths (on iOS
 17+ the cache lives in the OS cryptex), and the cache is exploded
 natively (xkit's `dsc` module) into the `sysroot/` directory there: the

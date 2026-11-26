@@ -30,8 +30,8 @@ notes linked below describe the device checks and the gaps found so far.
 | Authentication | Apple Account login with trusted-device or SMS 2FA, plus App Store Connect API keys. Account login needs a separately configured anisette provider; see below. |
 | Physical devices | Enumeration, pairing, file transfer, app listing, installation, uninstall, launch, console capture, logs and crash-report commands. The recorded end-to-end validation used a USB iPhone 13 running iOS 27.0. |
 | Developer images and debugging | Classic and personalized image mounting, CoreDevice launch, register reads, LLDB forwarding and system-symbol downloads. Fresh [device checks](docs/DEBUGGER_VALIDATION.md) passed source breakpoints, stepping, variables, registers, backtraces and C expressions; Swift expressions failed on the tested setup. |
-| SDK management | Extract an Xcode `.xip` or use an unpacked `Xcode.app`, construct and install a Darwin Swift SDK using the host's tools, and import/select platform SDK versions, including older Xcodes' `.dmg` images. |
-| Older devices | Build C and Objective-C apps for armv7 devices back to iOS 5 (the iPad 1) against an SDK imported from an older Xcode, linked by Apple's ld64, which `xtool sdk ld64` builds locally, and signed with SHA-1 code directories. Devices before iOS 17 are reached through lockdownd, with classic developer images from `xtool ddi import`. Checked on a current device and in tests, not yet on an iOS 5 device. See [older devices](docs/OLDER_DEVICES.md). |
+| SDK management | Extract an Xcode `.xip` or use an unpacked `Xcode.app`, construct and install a Darwin Swift SDK using the host's tools, and import/select platform SDK versions, including older Xcodes' `.dmg` images. Only the files used are read out of Xcode; no copy of Xcode is kept. The developer images an Xcode carries are stored with it and mounted on a device when a command needs them. |
+| Older devices | Build C and Objective-C apps for armv7 devices back to iOS 5 (the iPad 1) against an SDK imported from an older Xcode, linked by Apple's ld64, which `xtool sdk ld64` builds locally, and signed with SHA-1 code directories. Devices before iOS 17 are reached through lockdownd, with the classic developer images of the Xcode their SDK came from. Checked on a current device and in tests, not yet on an iOS 5 device. See [older devices](docs/OLDER_DEVICES.md). |
 | Asset catalogs | Write `Assets.car`, generate app icons and publish PNG resources as a runtime compatibility path. SpriteKit image loading was device-tested; file-backed catalog lookup remains incomplete. See [resource validation](docs/RESOURCE_VALIDATION.md). |
 | Storyboards and XIBs | Emit `.storyboardc` and `.nib` files with UIKit object graphs. Startup, layout, controls, segues and light/dark appearance were checked on one UIKit app. See [storyboard validation](docs/STORYBOARD_VALIDATION.md). |
 | Metal | Compile a subset of Metal Shading Language to AIR and package `.metallib` archives. Format tests and a build integration test exist; full compiler and GPU runtime compatibility are not established. |
@@ -126,7 +126,8 @@ xtool setup
 # Build and install the Darwin Swift SDK from your Xcode archive.
 xtool sdk install /path/to/Xcode.xip
 # Alternatively: xtool sdk install /path/to/Xcode.app
-# --slim reduces disk use, but slim SDKs cannot be updated in place.
+# Only the files the SDK uses are read out of Xcode, and the developer
+# images it carries are stored; devices get theirs mounted as needed.
 
 # Add other Xcodes' SDKs beside it: a .xip, an Xcode.app, or an older
 # Xcode's .dmg (4.3 to 8 shipped as disk images). `sdk list` shows them.

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -53,9 +53,10 @@ struct Chunk {
     length: u64,
 }
 
-/// A UDIF image as a disk that can be read at any offset.
-pub struct Image {
-    file: fs::File,
+/// A UDIF image as a disk that can be read at any offset: a file, or an
+/// image held in memory.
+pub struct Image<S = fs::File> {
+    file: S,
     chunks: Vec<Chunk>,
     /// The partitions the block table names, as (name, first sector).
     partitions: Vec<(String, u64)>,
@@ -65,12 +66,25 @@ pub struct Image {
 
 impl Image {
     pub fn open(path: &Path) -> Result<Image> {
-        let mut file = fs::File::open(path)?;
+        let file = fs::File::open(path)?;
         let size = file.metadata()?.len();
+        Image::read(file, size, &path.display().to_string())
+    }
+}
+
+impl Image<Cursor<Vec<u8>>> {
+    /// An image that is already in memory, such as one read out of a package.
+    pub fn from_bytes(bytes: Vec<u8>, label: &str) -> Result<Self> {
+        let size = bytes.len() as u64;
+        Image::read(Cursor::new(bytes), size, label)
+    }
+}
+
+impl<S: Read + Seek> Image<S> {
+    fn read(mut file: S, size: u64, label: &str) -> Result<Image<S>> {
         if size < SECTOR {
             return Err(Error::msg(format!(
-                "{} is too short to be a disk image",
-                path.display()
+                "{label} is too short to be a disk image"
             )));
         }
         let mut trailer = [0u8; 512];
@@ -78,8 +92,7 @@ impl Image {
         file.read_exact(&mut trailer)?;
         if &trailer[..4] != b"koly" {
             return Err(Error::msg(format!(
-                "{} is not a UDIF disk image: no `koly` trailer",
-                path.display()
+                "{label} is not a UDIF disk image: no `koly` trailer"
             )));
         }
         let data_fork = be64(&trailer, 0x18);
@@ -87,8 +100,7 @@ impl Image {
         let xml_length = be64(&trailer, 0xe0);
         if xml_length == 0 || xml_offset + xml_length > size {
             return Err(Error::msg(format!(
-                "{} keeps its block table in a resource fork, which xtool does not read",
-                path.display()
+                "{label} keeps its block table in a resource fork, which xtool does not read"
             )));
         }
         let mut xml = vec![0u8; xml_length as usize];
@@ -344,8 +356,8 @@ struct File {
 }
 
 /// An HFS+ volume on an image: its catalog read into memory.
-pub struct Volume<'a> {
-    image: &'a mut Image,
+pub struct Volume<'a, S = fs::File> {
+    image: &'a mut Image<S>,
     base: u64,
     block_size: u64,
     /// Extents past a fork's first eight, by (file id, fork type).
@@ -356,8 +368,8 @@ pub struct Volume<'a> {
     decmpfs: HashMap<u32, Vec<u8>>,
 }
 
-impl<'a> Volume<'a> {
-    pub fn open(image: &'a mut Image) -> Result<Volume<'a>> {
+impl<'a, S: Read + Seek> Volume<'a, S> {
+    pub fn open(image: &'a mut Image<S>) -> Result<Volume<'a, S>> {
         let base = image.hfs_volume()?;
         let mut header = [0u8; 512];
         image.read_at(base + 1024, &mut header)?;
@@ -502,7 +514,7 @@ impl<'a> Volume<'a> {
     }
 }
 
-impl Volume<'_> {
+impl<S: Read + Seek> Volume<'_, S> {
     /// A compressed file's bytes. HFS+ compression keeps a file's data in its
     /// `com.apple.decmpfs` attribute, after a 16-byte header naming the codec
     /// and the size: inline for a small file (type 3), or in the resource
@@ -717,67 +729,16 @@ pub fn extract_matching(
 ) -> Result<Vec<String>> {
     let mut image = Image::open(dmg)?;
     let mut volume = Volume::open(&mut image)?;
-    let mut memo = HashMap::new();
-    let private = volume
-        .folders
-        .iter()
-        .find(|(_, (parent, name))| *parent == ROOT_FOLDER && name == PRIVATE_DATA)
-        .map(|(id, _)| *id);
-    // A hard link's data is the `iNode<n>` file in the private folder.
-    let inodes: HashMap<String, File> = volume
-        .files
-        .iter()
-        .filter(|f| Some(f.parent) == private)
-        .map(|f| (f.name.clone(), f.clone()))
-        .collect();
-    let mut chosen = Vec::new();
-    for file in &volume.files {
-        if Some(file.parent) == private {
-            continue;
-        }
-        let Some(dir) = (if file.parent == ROOT_FOLDER {
-            Some(String::new())
-        } else {
-            volume.folder_path(file.parent, &mut memo)
-        }) else {
-            continue;
-        };
-        let path = if dir.is_empty() {
-            file.name.clone()
-        } else {
-            format!("{dir}/{}", file.name)
-        };
-        if !wanted(&path) {
-            continue;
-        }
-        let source = if file.finder == HARD_LINK {
-            inodes
-                .get(&format!("iNode{}", file.special))
-                .cloned()
-                .ok_or_else(|| Error::msg(format!("{path} is a hard link to a missing inode")))?
-        } else {
-            file.clone()
-        };
-        chosen.push((path, file.mode, source));
-    }
-    // Folders first, so an empty one the filter wants exists too.
+    let (folders, chosen) = volume.select(wanted)?;
     let mut names = Vec::new();
-    let mut folders: Vec<String> = volume
-        .folders
-        .keys()
-        .filter_map(|id| volume.folder_path(*id, &mut memo))
-        .filter(|path| !path.is_empty() && !path.starts_with(PRIVATE_DATA) && wanted(path))
-        .collect();
-    folders.sort();
     for path in folders {
         fs::create_dir_all(destination(out_dir, &path)?)?;
         names.push(path);
     }
-    // In the order the data lies on the volume, so the image reads forward.
-    chosen.sort_by_key(|(_, _, f)| f.data.extents.first().map(|e| e.0).unwrap_or(0));
     let total: u64 = chosen.iter().map(|(_, _, f)| f.data.size).sum();
     let mut done = 0u64;
     for (path, mode, source) in chosen {
+        let compressed = source.owner_flags & UF_COMPRESSED != 0;
         let dest = destination(out_dir, &path)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -785,12 +746,8 @@ pub fn extract_matching(
         if dest.symlink_metadata().is_ok() {
             fs::remove_file(&dest)?;
         }
-        let compressed = source.owner_flags & UF_COMPRESSED != 0;
         if mode & S_IFMT == S_IFLNK {
-            let target = match compressed {
-                true => volume.decompressed(&source, &path)?,
-                false => volume.read_fork(&source.data, source.id, FORK_DATA)?,
-            };
+            let target = volume.contents(&source, &path)?;
             std::os::unix::fs::symlink(String::from_utf8_lossy(&target).as_ref(), &dest)?;
         } else {
             let mut out = std::io::BufWriter::new(fs::File::create(&dest)?);
@@ -815,6 +772,102 @@ pub fn extract_matching(
         names.push(path);
     }
     Ok(names)
+}
+
+/// Hand every regular file of `image` whose volume path `wanted` accepts to
+/// `visit`, with its bytes. For small files, such as a developer image's:
+/// each is held in memory whole.
+pub fn visit_matching<S: Read + Seek>(
+    image: &mut Image<S>,
+    wanted: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut volume = Volume::open(image)?;
+    let (_, chosen) = volume.select(wanted)?;
+    for (path, mode, source) in chosen {
+        if mode & S_IFMT == S_IFLNK {
+            continue;
+        }
+        let bytes = volume.contents(&source, &path)?;
+        visit(&path, bytes)?;
+    }
+    Ok(())
+}
+
+impl<S: Read + Seek> Volume<'_, S> {
+    /// A file's bytes, decompressed when HFS+ compression keeps them.
+    fn contents(&mut self, file: &File, path: &str) -> Result<Vec<u8>> {
+        if file.owner_flags & UF_COMPRESSED != 0 {
+            self.decompressed(file, path)
+        } else {
+            self.read_fork(&file.data, file.id, FORK_DATA)
+        }
+    }
+
+    /// The wanted folders, sorted, and the wanted files with their modes and
+    /// the records that hold their data, in the order that data lies on the
+    /// volume so the image reads forward.
+    #[allow(clippy::type_complexity)]
+    fn select(
+        &self,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> Result<(Vec<String>, Vec<(String, u16, File)>)> {
+        let volume = self;
+        let mut memo = HashMap::new();
+        let private = volume
+            .folders
+            .iter()
+            .find(|(_, (parent, name))| *parent == ROOT_FOLDER && name == PRIVATE_DATA)
+            .map(|(id, _)| *id);
+        // A hard link's data is the `iNode<n>` file in the private folder.
+        let inodes: HashMap<String, File> = volume
+            .files
+            .iter()
+            .filter(|f| Some(f.parent) == private)
+            .map(|f| (f.name.clone(), f.clone()))
+            .collect();
+        let mut chosen = Vec::new();
+        for file in &volume.files {
+            if Some(file.parent) == private {
+                continue;
+            }
+            let Some(dir) = (if file.parent == ROOT_FOLDER {
+                Some(String::new())
+            } else {
+                volume.folder_path(file.parent, &mut memo)
+            }) else {
+                continue;
+            };
+            let path = if dir.is_empty() {
+                file.name.clone()
+            } else {
+                format!("{dir}/{}", file.name)
+            };
+            if !wanted(&path) {
+                continue;
+            }
+            let source = if file.finder == HARD_LINK {
+                inodes
+                    .get(&format!("iNode{}", file.special))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::msg(format!("{path} is a hard link to a missing inode"))
+                    })?
+            } else {
+                file.clone()
+            };
+            chosen.push((path, file.mode, source));
+        }
+        let mut folders: Vec<String> = volume
+            .folders
+            .keys()
+            .filter_map(|id| volume.folder_path(*id, &mut memo))
+            .filter(|path| !path.is_empty() && !path.starts_with(PRIVATE_DATA) && wanted(path))
+            .collect();
+        folders.sort();
+        chosen.sort_by_key(|(_, _, f)| f.data.extents.first().map(|e| e.0).unwrap_or(0));
+        Ok((folders, chosen))
+    }
 }
 
 /// `name` as a path under `out_dir`, refusing anything that escapes it.

@@ -26,16 +26,27 @@ pub fn cache() -> Result<PathBuf> {
     Ok(base.join("xtool"))
 }
 
-/// Tools xtool builds for the user, such as Apple's ld64: `$XTOOL_HOME/tools`
-/// when that is set, else `$XDG_DATA_HOME/xtool/tools`.
-pub fn tools_dir() -> Result<PathBuf> {
+/// What xtool keeps for the user that it cannot fetch again by itself: the
+/// developer images taken from an Xcode, and the tools it builds.
+/// `$XTOOL_HOME` when that is set, else `$XDG_DATA_HOME/xtool`.
+pub fn data_dir() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("XTOOL_HOME") {
-        return Ok(PathBuf::from(p).join("tools"));
+        return Ok(PathBuf::from(p));
     }
     let base = dirs::data_dir().ok_or_else(|| {
         crate::Error::msg("cannot find a data directory; set $XTOOL_HOME explicitly")
     })?;
-    Ok(base.join("xtool/tools"))
+    Ok(base.join("xtool"))
+}
+
+/// The user's downloads folder, where an Xcode archive usually lands.
+pub fn downloads_dir() -> Option<PathBuf> {
+    dirs::download_dir()
+}
+
+/// Tools xtool builds for the user, such as Apple's ld64.
+pub fn tools_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("tools"))
 }
 
 pub fn auth_token_path() -> Result<PathBuf> {

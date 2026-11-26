@@ -28,6 +28,7 @@ pub mod actool;
 pub mod air;
 pub mod airc;
 pub mod car;
+pub mod ddistore;
 pub mod developer;
 pub mod dmg;
 pub mod ds;

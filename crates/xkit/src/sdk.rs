@@ -446,6 +446,15 @@ fn normalize_base(bundle: &Path, platform: Platform) -> Result<()> {
 pub fn apply_saved_selection(bundle: &Path) -> Result<()> {
     let path = selection_path(bundle);
     if !path.is_file() {
+        // No choice was made. A pool that kept imported versions across a
+        // reinstall is still brought to one shape: every version under its
+        // own name, the newest building.
+        let imported = Platform::ALL
+            .iter()
+            .any(|p| versions(bundle, *p).is_ok_and(|pool| !pool.is_empty()));
+        if imported {
+            apply_selection(bundle, &BTreeMap::new())?;
+        }
         return Ok(());
     }
     let selection = read_selection(&path)?;
@@ -522,6 +531,34 @@ pub fn apply_selection(bundle: &Path, selection: &BTreeMap<String, String>) -> R
     Ok(())
 }
 
+/// Move the SDK versions an installed bundle's pool holds into a new bundle
+/// that does not have them, so a reinstall keeps what was imported: the old
+/// bundle is removed after. The new bundle's own version stays its own.
+pub fn carry_pool(old: &Path, new: &Path) -> Result<Vec<String>> {
+    let mut kept = Vec::new();
+    for platform in Platform::ALL {
+        let to = sdks_dir(new, platform);
+        if !to.is_dir() {
+            continue;
+        }
+        let base = active_version(new, platform).ok();
+        let present = versions(new, platform).unwrap_or_default();
+        for version in versions(old, platform).unwrap_or_default() {
+            if base.as_deref() == Some(version.as_str()) || present.contains(&version) {
+                continue;
+            }
+            let name = sdk_name_of(platform, &version);
+            let target = to.join(&name);
+            if std::fs::symlink_metadata(&target).is_ok() {
+                continue;
+            }
+            std::fs::rename(sdks_dir(old, platform).join(&name), &target)?;
+            kept.push(name);
+        }
+    }
+    Ok(kept)
+}
+
 /// Make one imported version the active one, and record the choice: the saved
 /// selection is what `xtool sdk install` re-applies to a rebuilt bundle.
 pub fn use_version(bundle: &Path, platform: Platform, version: &str) -> Result<()> {
@@ -564,7 +601,7 @@ impl Importer<'_> {
                 let dir = paths::cache()?.join("import-stage");
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir)?;
-                let wanted = |name: &str| self.wanted(name);
+                let wanted = |name: &str| self.wanted(name) || crate::ddistore::is_member(name);
                 let shown = |label: &'static str| {
                     move |done: u64, total: u64| {
                         if let Some(percent) =
@@ -603,6 +640,14 @@ impl Importer<'_> {
                 };
                 stage = Some(dir);
             }
+        }
+        // The developer images of the same Xcode go to xtool's store.
+        match crate::ddistore::harvest_app(&app) {
+            Ok(found) if !found.is_empty() => {
+                println!("[Developer images] {}", found.describe());
+            }
+            Ok(_) => {}
+            Err(e) => println!("[Developer images] not stored: {e}"),
         }
         let mut imported = Vec::new();
         for platform in self.platforms {
@@ -650,109 +695,6 @@ impl Importer<'_> {
                 ))
             })
     }
-}
-
-/// Where an Xcode keeps the classic developer disk images, per iOS version:
-/// `DeviceSupport/<version>/DeveloperDiskImage.dmg` and its `.signature`.
-/// Xcodes up to 14 carry them, for iOS up to 16; the personalized images of
-/// iOS 17 and later are mounted with `xtool ddi mount-personalized`.
-const DEVICE_SUPPORT: &str = "Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/";
-
-/// The version directory and file name of a classic image's member, when
-/// `name` (as an archive spells it) is one.
-fn device_support_member(name: &str) -> Option<(&str, &str)> {
-    let rest = inside_developer(name).strip_prefix(DEVICE_SUPPORT)?;
-    let (version, file) = rest.split_once('/')?;
-    matches!(
-        file,
-        "DeveloperDiskImage.dmg" | "DeveloperDiskImage.dmg.signature"
-    )
-    .then_some((version, file))
-}
-
-/// Copy an Xcode's classic developer disk images into `out`, one directory
-/// per iOS version as Xcode names them (`5.1`, `6.1 (10B141)`), and return
-/// those names. Only the images and their signatures are read out of an
-/// archive.
-pub fn import_device_support(input: &Input, out: &Path) -> Result<Vec<String>> {
-    let wanted = |name: &str| device_support_member(name).is_some();
-    let stage = paths::cache()?.join("ddi-import-stage");
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)?;
-    let names: Vec<String> = match input {
-        Input::Xip(path) => crate::xip::extract_matching(path, &stage, &wanted, |_, _| {})?,
-        Input::Dmg(path) => crate::dmg::extract_matching(path, &stage, &wanted, |_, _| {})?,
-        Input::App(app) => {
-            let dir = app.join(DEVICE_SUPPORT);
-            let mut names = Vec::new();
-            for version in std::fs::read_dir(&dir)
-                .map_err(|e| Error::msg(format!("cannot read {}: {e}", dir.display())))?
-                .flatten()
-            {
-                for file in ["DeveloperDiskImage.dmg", "DeveloperDiskImage.dmg.signature"] {
-                    let from = version.path().join(file);
-                    if from.is_file() {
-                        let name = format!(
-                            "Xcode.app/{DEVICE_SUPPORT}{}/{file}",
-                            version.file_name().to_string_lossy()
-                        );
-                        let to = stage.join(&name);
-                        std::fs::create_dir_all(to.parent().unwrap())?;
-                        std::fs::copy(&from, &to)?;
-                        names.push(name);
-                    }
-                }
-            }
-            names
-        }
-    };
-    let mut versions = Vec::new();
-    for name in &names {
-        let Some((version, file)) = device_support_member(name) else {
-            continue;
-        };
-        let dest = out.join(version);
-        std::fs::create_dir_all(&dest)?;
-        std::fs::copy(stage.join(name), dest.join(file))?;
-        if !versions.iter().any(|v| v == version) {
-            versions.push(version.to_owned());
-        }
-    }
-    std::fs::remove_dir_all(&stage)?;
-    versions.sort_by_key(|v| version_key(v.split(' ').next().unwrap_or(v)));
-    if versions.is_empty() {
-        return Err(Error::msg(
-            "this Xcode carries no classic developer disk images (Xcode 15 and later have none)",
-        ));
-    }
-    Ok(versions)
-}
-
-/// The classic image in `dir` for a device running `version` (`5.1.1`):
-/// Xcode's directory for its major and minor release, `5.1` or a build-named
-/// `6.1 (10B141)`.
-pub fn device_support_for(dir: &Path, version: &str) -> Option<PathBuf> {
-    let mut parts = version.split('.');
-    let release = format!(
-        "{}.{}",
-        parts.next().unwrap_or("0"),
-        parts.next().unwrap_or("0")
-    );
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|path| {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-            name.as_deref().is_some_and(|name| {
-                name == version || name == release || name.starts_with(&format!("{release} ("))
-            })
-        })
-        .map(|path| path.join("DeveloperDiskImage.dmg"))
-        .filter(|image| image.is_file())
-        .collect();
-    found.sort();
-    found.pop()
 }
 
 /// The path inside the app bundle, with the archive's `Xcode.app/` prefix gone
@@ -1117,33 +1059,6 @@ pub fn sdk_for_listing(bundle: &Path, version: &str) -> Option<String> {
 #[cfg(test)]
 mod arch_tests {
     use super::*;
-
-    #[test]
-    fn classic_images_are_named_by_their_release() {
-        assert_eq!(
-            device_support_member(
-                "Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/6.1 (10B141)/DeveloperDiskImage.dmg"
-            ),
-            Some(("6.1 (10B141)", "DeveloperDiskImage.dmg"))
-        );
-        assert!(device_support_member(
-            "Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/5.1/Symbols/x"
-        )
-        .is_none());
-        let dir = tempfile::tempdir().unwrap();
-        for release in ["5.0", "5.1", "6.1 (10B141)"] {
-            std::fs::create_dir_all(dir.path().join(release)).unwrap();
-            std::fs::write(dir.path().join(release).join("DeveloperDiskImage.dmg"), b"").unwrap();
-        }
-        let found = |v| device_support_for(dir.path(), v).map(|p| p.parent().unwrap().to_owned());
-        assert_eq!(
-            found("5.1.1"),
-            Some(dir.path().join("5.1")),
-            "an iPad 1's 5.1.1"
-        );
-        assert_eq!(found("6.1.3"), Some(dir.path().join("6.1 (10B141)")));
-        assert_eq!(found("7.0"), None);
-    }
 
     #[test]
     fn tbd_stubs_name_their_architectures_either_way() {
@@ -2389,11 +2304,24 @@ impl Builder {
 
         match (&self.input, self.mode) {
             (Input::Xip(path), Mode::BuildSlim) => {
-                // A slim bundle keeps no Xcode, so unpack to a staging dir and
-                // copy the wanted files out of it.
+                // A slim bundle keeps no Xcode: only the files it wants, and
+                // the developer images, are read out of the archive, into a
+                // staging folder inside the bundle they then move from.
                 let dir = output.join("DeveloperStage");
                 std::fs::create_dir(&dir)?;
-                let names = extract_xip(path, &dir)?;
+                let names = crate::xip::extract_matching(
+                    path,
+                    &dir,
+                    &|name| is_wanted(name) || crate::ddistore::is_member(name),
+                    |done, total| {
+                        if let Some(percent) =
+                            done.checked_mul(100).and_then(|n| n.checked_div(total))
+                        {
+                            print!("\r[Extracting XIP] {percent}%");
+                        }
+                    },
+                )?;
+                println!();
                 wanted = Some(names.iter().filter(|n| is_wanted(n)).count());
                 let mut apps = std::fs::read_dir(&dir)?
                     .filter_map(|e| e.ok())
@@ -2452,12 +2380,24 @@ impl Builder {
             }
         }
 
+        // The developer images the same Xcode carries go to xtool's store,
+        // so a device can be mounted without the Xcode again.
+        match crate::ddistore::harvest_app(&app_dir) {
+            Ok(found) if !found.is_empty() => {
+                println!("[Developer images] {}", found.describe());
+            }
+            Ok(_) => {}
+            Err(e) => println!("[Developer images] not stored: {e}"),
+        }
+
         std::fs::create_dir(&dev)?;
         let mut to_do = vec!["Contents/Developer".to_string()];
         let mut count = 0usize;
         while let Some(next) = to_do.pop() {
-            for child in std::fs::read_dir(app_dir.join(&next))? {
-                let child = child?;
+            // Listed first: a staged entry moves out of the folder it is read from.
+            let children =
+                std::fs::read_dir(app_dir.join(&next))?.collect::<std::io::Result<Vec<_>>>()?;
+            for child in children {
                 let path = format!("{next}/{}", child.file_name().to_string_lossy());
                 if !is_wanted(&path) {
                     continue;
@@ -2498,6 +2438,10 @@ impl Builder {
                     // `link(2)` on a symlink links the link, as Foundation's
                     // `linkItem` does, so the tree's layout is kept.
                     std::fs::hard_link(child.path(), &dest)?;
+                } else if stage.is_some() {
+                    // The staged files are the bundle's own: they move, so
+                    // the disk holds one copy of the SDK, not two.
+                    std::fs::rename(child.path(), &dest)?;
                 } else if kind.is_symlink() {
                     std::os::unix::fs::symlink(std::fs::read_link(child.path())?, &dest)?;
                 } else {

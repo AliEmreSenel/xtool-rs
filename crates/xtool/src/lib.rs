@@ -413,12 +413,14 @@ enum AuthMode {
 
 #[derive(Subcommand)]
 enum SdkCmd {
-    /// Install the Darwin Swift SDK from Xcode.xip, Xcode.app or a built SDK
+    /// Install the Darwin Swift SDK from Xcode.xip, Xcode.app or a built SDK,
+    /// with the developer images that Xcode carries
     Install {
-        /// Path to Xcode.xip, Xcode.app, or darwin.xtoolsdk; asked for when omitted
+        /// Path to Xcode.xip, Xcode.app, or darwin.xtoolsdk; an Xcode found in
+        /// $XTOOL_XCODE, this folder or ~/Downloads is offered when omitted
         path: Option<PathBuf>,
-        /// Install a slim SDK (uses less disk space). Slim SDKs cannot be updated in place.
-        #[arg(long)]
+        /// Accepted for older scripts: every SDK keeps only the files it uses
+        #[arg(long, hide = true)]
         slim: bool,
     },
     /// Update the installed Darwin Swift SDK in place
@@ -596,22 +598,28 @@ enum DsListCmd {
 enum DdiCmd {
     /// Report the mounted image and developer mode
     Status,
-    /// Personalize and mount Apple assets from a local directory containing BuildManifest.plist
+    /// `mount` with a Restore folder; kept for the commands written before
+    #[command(hide = true)]
     MountPersonalized {
         directory: PathBuf,
         #[command(flatten)]
         conn: Connection,
     },
-    /// Upload and mount a developer disk image: the one named, or for a
-    /// device before iOS 17, the imported image of its iOS release
+    /// Mount the developer image the device needs: the stored one for its
+    /// iOS release when none is named. Commands that need it mount it
+    /// themselves
     Mount {
+        /// A Restore folder, or a classic DeveloperDiskImage.dmg
         image: Option<PathBuf>,
-        /// The image's signature file; defaults to <image>.signature
+        /// The classic image's signature file; defaults to <image>.signature
         #[arg(long)]
         signature: Option<PathBuf>,
+        #[command(flatten)]
+        conn: Connection,
     },
-    /// Copy an Xcode's classic developer disk images (iOS up to 16) out of
-    /// its .dmg, .xip or .app, for `xtool ddi mount`
+    /// Store the developer images an Xcode carries, from its .xip, .dmg or
+    /// .app, XcodeSystemResources.pkg, iOS_DDI.dmg or a Restore folder.
+    /// `xtool sdk install` and `sdk import` do this for their Xcode
     Import { path: PathBuf },
     /// Unmount a developer disk image
     Unmount {
@@ -805,6 +813,14 @@ async fn setup() -> Result<()> {
         Ok(None) => println!("  not installed; run `xtool sdk install <Xcode.xip>`"),
         Err(e) => println!("  unknown: {e}"),
     }
+    println!("Developer images");
+    match xkit::ddistore::stored() {
+        Ok(stored) if stored.is_empty() => println!(
+            "  none; `xtool sdk install` stores your Xcode's, or `xtool ddi import <Xcode>`"
+        ),
+        Ok(stored) => println!("  {}", stored.describe()),
+        Err(e) => println!("  unknown: {e}"),
+    }
     println!("ld64 (armv7 links only)");
     match xkit::ld64::find() {
         Some(found) => println!("  ld64-{} at {}", found.version, found.path.display()),
@@ -953,14 +969,17 @@ async fn auth(cmd: AuthCmd) -> Result<()> {
 /// `$XDG_CONFIG_HOME/swiftpm/swift-sdks`, built from an Xcode installer.
 async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
     match cmd {
-        SdkCmd::Install { path, slim } => {
+        SdkCmd::Install { path, slim: _ } => {
             let path = match path {
                 Some(path) => path,
-                None => PathBuf::from(
-                    dialoguer::Input::<String>::new()
-                        .with_prompt("Path to Xcode.xip, Xcode.app, or darwin.xtoolsdk")
-                        .interact_text()?,
-                ),
+                None => {
+                    let mut prompt = dialoguer::Input::<String>::new()
+                        .with_prompt("Path to Xcode.xip, Xcode.app, or darwin.xtoolsdk");
+                    if let Some(found) = find_xcode().into_iter().next() {
+                        prompt = prompt.default(found.display().to_string());
+                    }
+                    PathBuf::from(prompt.interact_text()?)
+                }
             };
             // Built inside SwiftPM's SDKs directory and moved into place at the
             // end, so the compiler never sees a half-written bundle.
@@ -971,11 +990,8 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
             } else {
                 // Validate the input before the existing SDK is removed.
                 let input = sdk::Input::detect(&path)?;
-                let mode = if slim {
-                    sdk::Mode::BuildSlim
-                } else {
-                    sdk::Mode::BuildNormal
-                };
+                // Only the files the SDK uses are kept; no copy of Xcode.
+                let mode = sdk::Mode::BuildSlim;
                 let overrides = sdk::Overrides::from_env();
                 sdk::Builder {
                     input,
@@ -987,6 +1003,11 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
                 .await?;
             }
             if let Some(existing) = sdk::DarwinSDK::current()? {
+                // What the pool imported stays: the new bundle takes it over.
+                let kept = sdk::carry_pool(&existing.bundle, &bundle.url)?;
+                if !kept.is_empty() {
+                    println!("Keeping imported SDKs: {}", kept.join(", "));
+                }
                 println!("Removing existing SDK...");
                 existing.remove()?;
             }
@@ -1108,7 +1129,7 @@ async fn manage_sdk(cmd: SdkCmd) -> Result<()> {
             );
             let work = paths::cache()?.join("ld64-build");
             let built = xkit::ld64::build(&work, |step| println!("[ld64] {step}"))?;
-            let _ = std::fs::remove_dir_all(work.join("cctools-port"));
+            let _ = std::fs::remove_dir_all(&work);
             println!("ld64-{} links {}", built.version, built.archs.join(" "));
         }
         SdkCmd::Status => match sdk::DarwinSDK::current()? {
@@ -2532,6 +2553,7 @@ async fn launch(
     capture: bool,
 ) -> Result<()> {
     let udid = conn.target()?;
+    ensure_developer_image(udid.clone()).await?;
     on_device(move || {
         let console = if capture {
             Some(console::Console::start(udid.clone())?)
@@ -2778,6 +2800,18 @@ async fn symbols(cmd: SymbolsCmd) -> Result<()> {
     match cmd {
         SymbolsCmd::Pull { conn } => {
             let udid = conn.target()?;
+            let done = {
+                let udid = udid.clone();
+                on_device(move || Ok(symbols_sysroot(udid.as_deref()))).await?
+            };
+            if let Some(sysroot) = done.filter(|s| s.join(SYSROOT_COMPLETE).is_file()) {
+                println!(
+                    "symbols: already pulled for this release, in {}",
+                    sysroot.display()
+                );
+                return Ok(());
+            }
+            ensure_developer_image(udid.clone()).await?;
             let dir = on_device(move || pull_symbols(udid.as_deref())).await?;
             on_device(move || explode_cache(&dir)).await
         }
@@ -3005,8 +3039,25 @@ fn explode_cache(dir: &Path) -> XResult<()> {
         std::fs::create_dir_all(sysroot.join("usr/lib"))?;
         std::fs::copy(&dyld, sysroot.join("usr/lib/dyld"))?;
     }
+    // The sysroot is what the debugger reads. The downloaded cache it came
+    // from is gigabytes the device can hand over again, so it goes.
+    std::fs::write(sysroot.join(SYSROOT_COMPLETE), b"")?;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        if entry.file_name() != "sysroot" {
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+    }
     Ok(())
 }
+
+/// Written into a sysroot once its cache is fully exploded: a later pull of
+/// the same release has nothing left to do.
+const SYSROOT_COMPLETE: &str = ".xtool-complete";
 
 /// Debugger subcommands, over the developer tunnel's debugproxy.
 #[derive(Subcommand)]
@@ -3070,6 +3121,7 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
             console: capture,
         } => {
             let udid = conn.target()?;
+            ensure_developer_image(udid.clone()).await?;
             on_device(move || {
                 // Fail on an occupied port before relaunching or stopping an app.
                 let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
@@ -3143,6 +3195,9 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
             lldb,
             conn,
         } => {
+            // Mount here, where the person sees it: the forwarder's own
+            // output goes to its log.
+            ensure_developer_image(conn.target()?).await?;
             // The forwarder runs as a child of this process; its diagnostics
             // go to a log file so they cannot interleave with LLDB's
             // terminal, and print after the session.
@@ -3216,6 +3271,7 @@ async fn debug(cmd: DebugCmd) -> Result<()> {
 
         DebugCmd::Attach { pid, conn } => {
             let udid = conn.target()?;
+            ensure_developer_image(udid.clone()).await?;
             on_device(move || {
                 with_services(udid.as_deref(), Reach::Developer, &mut |services| {
                     let mut server = mobdev::services::DebugServer::new(services.debugserver()?);
@@ -3478,11 +3534,6 @@ fn with_tunnel(
     task(&mut net, &Rsd { services })
 }
 
-/// Where `xtool ddi import` keeps classic developer images, per iOS release.
-fn classic_ddi_dir() -> XResult<PathBuf> {
-    Ok(paths::cache()?.join("ddi/classic"))
-}
-
 /// The crash-report copy service, by lockdownd's name.
 const SVC_CRASH_COPY_LOCKDOWN: &str = "com.apple.crashreportcopymobile";
 
@@ -3616,44 +3667,40 @@ async fn ddi(cmd: DdiCmd) -> Result<()> {
     use xkit::plistx::DictExt;
     match cmd {
         DdiCmd::MountPersonalized { directory, conn } => {
-            let udid = conn.target()?;
-            let (mut mounter, prepared) = on_device(move || {
-                let mut client = mobdev::Lockdown::connect(udid.as_deref())?;
-                let ecid = client
-                    .value(None, "UniqueChipID")?
-                    .as_unsigned_integer()
-                    .ok_or_else(|| Error::msg("device has no ECID"))?;
-                let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
-                if mounter
-                    .mounted_images()?
-                    .iter()
-                    .any(|d| d.str("DiskImageType") == Some("Personalized"))
-                {
-                    return Ok((mounter, None));
-                }
-                if !mounter.developer_mode()? {
-                    return Err(Error::msg("enable Developer Mode on the device first"));
-                }
-                let ids = mounter.personalization_identifiers()?;
-                let nonce = mounter.personalization_nonce()?;
-                let prepared = mobdev::ddi::prepare(&directory, &ids, ecid, nonce)?;
-                Ok((mounter, Some(prepared)))
-            })
-            .await?;
-            let Some(prepared) = prepared else {
-                println!("already mounted");
-                return Ok(());
-            };
-            println!("requesting developer image ticket from Apple");
-            let ticket = mobdev::ddi::ticket(prepared.request).await?;
-            on_device(move || {
-                mounter.mount_personalized(&prepared.image, &prepared.trust_cache, &ticket)?;
-                println!("personalized developer image mounted");
-                Ok(())
-            })
-            .await
+            let mounted = mount_developer_image(conn.target()?, Some(directory), None).await?;
+            println!("{}", mounted.describe());
+            Ok(())
+        }
+        DdiCmd::Mount {
+            image,
+            signature,
+            conn,
+        } => {
+            let mounted = mount_developer_image(conn.target()?, image, signature).await?;
+            println!("{}", mounted.describe());
+            Ok(())
+        }
+        DdiCmd::Import { path } => {
+            let found = xkit::ddistore::harvest(&path)?;
+            if found.is_empty() {
+                anyhow::bail!("{} carries no developer image", path.display());
+            }
+            println!(
+                "developer images: {} in {}",
+                found.describe(),
+                xkit::ddistore::dir()?.display()
+            );
+            Ok(())
         }
         DdiCmd::Status => {
+            match xkit::ddistore::stored() {
+                Ok(stored) => println!(
+                    "stored: {} in {}",
+                    stored.describe(),
+                    xkit::ddistore::dir()?.display()
+                ),
+                Err(e) => println!("stored: unknown: {e}"),
+            }
             on_device(|| {
                 let mut client = mobdev::Lockdown::connect(None)?;
                 let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
@@ -3673,58 +3720,6 @@ async fn ddi(cmd: DdiCmd) -> Result<()> {
             })
             .await
         }
-        DdiCmd::Import { path } => {
-            let input = sdk::Input::detect(&path)?;
-            let out = classic_ddi_dir()?;
-            let versions = sdk::import_device_support(&input, &out)?;
-            println!(
-                "developer images for iOS {} in {}",
-                versions.join(", "),
-                out.display()
-            );
-            Ok(())
-        }
-        DdiCmd::Mount { image, signature } => {
-            on_device(move || {
-                let image = match image {
-                    Some(image) => image,
-                    None => {
-                        let client = mobdev::Lockdown::connect(None)?;
-                        let version = client.product_version().to_owned();
-                        let dir = classic_ddi_dir()?;
-                        sdk::device_support_for(&dir, &version).ok_or_else(|| {
-                            Error::msg(format!(
-                                "no developer image for iOS {version} in {}; import an Xcode's \
-                                 with `xtool ddi import <Xcode .dmg/.xip/.app>`, or name one",
-                                dir.display()
-                            ))
-                        })?
-                    }
-                };
-                println!("mounting {}", image.display());
-                let bytes = std::fs::read(&image)
-                    .map_err(|e| Error::msg(format!("cannot read {}: {e}", image.display())))?;
-                let signature_path = signature.unwrap_or_else(|| {
-                    let mut name = image.file_name().unwrap_or_default().to_owned();
-                    name.push(".signature");
-                    image.with_file_name(name)
-                });
-                let signature = std::fs::read(&signature_path).map_err(|e| {
-                    Error::msg(format!(
-                        "cannot read the image signature {}: {e}",
-                        signature_path.display()
-                    ))
-                })?;
-                let mut client = mobdev::Lockdown::connect(None)?;
-                let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
-                match mounter.mount_developer_if_needed(&bytes, &signature)? {
-                    mobdev::services::MountOutcome::Mounted => println!("mounted"),
-                    _ => println!("already mounted"),
-                }
-                Ok(())
-            })
-            .await
-        }
         DdiCmd::Unmount { mount_path, conn } => {
             on_device(move || {
                 let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
@@ -3736,6 +3731,217 @@ async fn ddi(cmd: DdiCmd) -> Result<()> {
             .await
         }
     }
+}
+
+/// What [`mount_developer_image`] did.
+enum Mounted {
+    Already,
+    Personalized(String),
+    Classic(String),
+}
+
+impl Mounted {
+    fn describe(&self) -> String {
+        match self {
+            Mounted::Already => "a developer image is already mounted".to_owned(),
+            Mounted::Personalized(build) => {
+                format!("personalized developer image {build} mounted")
+            }
+            Mounted::Classic(release) => format!("developer image for iOS {release} mounted"),
+        }
+    }
+}
+
+/// Mount the developer image a device needs, unless one is mounted. With no
+/// path, the store's image for the device: the personalized one for its board
+/// and chip on iOS 17 and later, the classic one of its release before. A
+/// path names a `Restore` folder or a classic image (its signature beside it,
+/// or `signature`) instead.
+async fn mount_developer_image(
+    udid: Option<String>,
+    path: Option<PathBuf>,
+    signature: Option<PathBuf>,
+) -> Result<Mounted> {
+    use xkit::plistx::DictExt;
+    enum Plan {
+        Done,
+        Classic(PathBuf, PathBuf, String),
+        Personalized(
+            mobdev::services::ImageMounter,
+            mobdev::ddi::PersonalizedImage,
+            String,
+        ),
+    }
+    let plan = on_device(move || {
+        let mut client = mobdev::Lockdown::connect(udid.as_deref())?;
+        let version = client.product_version().to_owned();
+        let modern = client.os_version().0 >= 17;
+        let ecid = client
+            .value(None, "UniqueChipID")?
+            .as_unsigned_integer()
+            .ok_or_else(|| Error::msg("device has no ECID"))?;
+        let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
+        if mounter.mounted_images()?.iter().any(|image| {
+            matches!(
+                image.str("DiskImageType"),
+                Some("Personalized") | Some("Developer")
+            )
+        }) {
+            return Ok(Plan::Done);
+        }
+        let restore = match &path {
+            Some(dir) if dir.join("BuildManifest.plist").is_file() => Some(dir.clone()),
+            Some(_) => None,
+            None if modern => {
+                if !mounter.developer_mode()? {
+                    return Err(Error::msg(
+                        "Developer Mode is off: turn it on in Settings > Privacy & Security, \
+                         restart the device, and try again",
+                    ));
+                }
+                let ids = mounter.personalization_identifiers()?;
+                let id = |key: &str| {
+                    ids.get(key).and_then(|v| {
+                        v.as_unsigned_integer().or_else(|| {
+                            let text = v.as_string()?;
+                            u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+                        })
+                    })
+                };
+                let (board, chip) = (id("BoardId").unwrap_or(0), id("ChipID").unwrap_or(0));
+                Some(
+                    xkit::ddistore::personalized_for(board, chip)?.ok_or_else(|| {
+                        Error::msg(format!(
+                            "no developer image for this device (iOS {version}) is stored; xtool \
+                         takes it from Xcode 15 or later: `xtool ddi import <Xcode.xip>`"
+                        ))
+                    })?,
+                )
+            }
+            None => None,
+        };
+        if let Some(restore) = restore {
+            if !mounter.developer_mode()? {
+                return Err(Error::msg("Developer Mode is off on the device"));
+            }
+            let ids = mounter.personalization_identifiers()?;
+            let nonce = mounter.personalization_nonce()?;
+            let build = restore
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let prepared = mobdev::ddi::prepare(&restore, &ids, ecid, nonce)?;
+            return Ok(Plan::Personalized(mounter, prepared, build));
+        }
+        let image = match path {
+            Some(image) => image,
+            None => xkit::ddistore::classic_for(&version)?.ok_or_else(|| {
+                Error::msg(format!(
+                    "no developer image for iOS {version} is stored; xtool takes it from the \
+                     Xcode that supported it: `xtool ddi import <Xcode .dmg/.xip/.app>`"
+                ))
+            })?,
+        };
+        let signature = signature.unwrap_or_else(|| {
+            let mut name = image.file_name().unwrap_or_default().to_owned();
+            name.push(".signature");
+            image.with_file_name(name)
+        });
+        Ok(Plan::Classic(image, signature, version))
+    })
+    .await?;
+    match plan {
+        Plan::Done => Ok(Mounted::Already),
+        Plan::Personalized(mut mounter, prepared, build) => {
+            eprintln!("requesting a developer image ticket from Apple");
+            let ticket = mobdev::ddi::ticket(prepared.request).await?;
+            on_device(move || {
+                mounter.mount_personalized(&prepared.image, &prepared.trust_cache, &ticket)?;
+                Ok(Mounted::Personalized(build))
+            })
+            .await
+        }
+        Plan::Classic(image, signature, version) => {
+            on_device(move || {
+                let bytes = std::fs::read(&image)
+                    .map_err(|e| Error::msg(format!("cannot read {}: {e}", image.display())))?;
+                let signature = std::fs::read(&signature).map_err(|e| {
+                    Error::msg(format!(
+                        "cannot read the image signature {}: {e}",
+                        signature.display()
+                    ))
+                })?;
+                let mut client = mobdev::Lockdown::connect(None)?;
+                let mut mounter = mobdev::services::ImageMounter::start(&mut client)?;
+                match mounter.mount_developer_if_needed(&bytes, &signature)? {
+                    mobdev::services::MountOutcome::Mounted => Ok(Mounted::Classic(version)),
+                    _ => Ok(Mounted::Already),
+                }
+            })
+            .await
+        }
+    }
+}
+
+/// Mount the developer image before a command that needs the device's
+/// developer services, saying so when it does: after a restart none is
+/// mounted, and the command would otherwise find no debugger.
+async fn ensure_developer_image(udid: Option<String>) -> Result<()> {
+    let first = match mount_developer_image(udid.clone(), None, None).await {
+        Ok(done) => done,
+        // Nothing stored for this device yet: an Xcode xtool can find carries
+        // it, and is read for it once.
+        Err(e) if e.to_string().contains("is stored") => {
+            let Some(xcode) = find_xcode().into_iter().find(|xcode| {
+                eprintln!("no developer image stored; reading {}", xcode.display());
+                xkit::ddistore::harvest(xcode).is_ok_and(|found| !found.is_empty())
+            }) else {
+                return Err(e);
+            };
+            eprintln!("stored the developer images of {}", xcode.display());
+            mount_developer_image(udid, None, None).await?
+        }
+        Err(e) => return Err(e),
+    };
+    if !matches!(first, Mounted::Already) {
+        eprintln!("{}", first.describe());
+    }
+    Ok(())
+}
+
+/// Xcodes on this machine xtool can read, newest first: `$XTOOL_XCODE`, then
+/// `Xcode*.xip`, `Xcode*.dmg` and `Xcode*.app` in this folder and in
+/// `~/Downloads`.
+fn find_xcode() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if let Some(path) = std::env::var_os("XTOOL_XCODE") {
+        found.push(PathBuf::from(path));
+    }
+    let mut places = vec![PathBuf::from(".")];
+    if let Some(downloads) = paths::downloads_dir() {
+        places.push(downloads);
+    }
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for dir in places {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = std::path::Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if name.starts_with("Xcode") && matches!(kind.as_str(), "xip" | "dmg" | "app") {
+                let when = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((when, entry.path()));
+            }
+        }
+    }
+    candidates.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
+    found.extend(candidates.into_iter().map(|(_, path)| path));
+    found
 }
 
 async fn profile(cmd: ProfileCmd) -> Result<()> {
