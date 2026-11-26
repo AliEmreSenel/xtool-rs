@@ -1061,22 +1061,63 @@ impl<'a> Target<'a> {
     /// framework installs these into its bundle's `Headers`, where a
     /// dependent's `#include <Name/Name.h>` reads them.
     pub fn public_headers(&self, settings: &Settings) -> Vec<PathBuf> {
+        self.headers(settings, "Public", "publicHeaders")
+    }
+
+    /// The headers of the Headers phase with the visibility `attribute`, then
+    /// those Xcode 16's synchronized folders give it: a folder's exception
+    /// set for this target names them under `key`, relative to the folder.
+    /// Signal's SignalServiceKit publishes its umbrella `SignalServiceKit.h`
+    /// that way, with no Headers phase at all.
+    fn headers(&self, settings: &Settings, attribute: &str, key: &str) -> Vec<PathBuf> {
         let locator = self.project.locator(
             settings.sdk_root(),
             settings.built_products(),
             settings.developer_dir(),
         );
-        self.files(PhaseKind::Headers, &locator)
+        let mut headers: Vec<PathBuf> = self
+            .files(PhaseKind::Headers, &locator)
             .into_iter()
             .filter(|(_, build)| {
                 build
                     .dict
                     .dict("settings")
                     .and_then(|s| s.array("ATTRIBUTES"))
-                    .is_some_and(|a| a.iter().any(|v| v.as_string() == Some("Public")))
+                    .is_some_and(|a| a.iter().any(|v| v.as_string() == Some(attribute)))
             })
             .filter_map(|(file, _)| file.resolve(&locator))
-            .collect()
+            .collect();
+        for (id, value) in self.project.objects.iter() {
+            let Some(group) = value.as_dictionary() else {
+                continue;
+            };
+            if group.str("isa") != Some("PBXFileSystemSynchronizedRootGroup") {
+                continue;
+            }
+            let file = FileReference {
+                id: id.clone(),
+                dict: group,
+                project: self.project,
+            };
+            let Some(root) = file.resolve(&locator) else {
+                continue;
+            };
+            for ex_id in strings(group, "exceptions") {
+                let Some(exceptions) = self.project.object(&ex_id) else {
+                    continue;
+                };
+                if exceptions.str("target") != Some(self.id()) {
+                    continue;
+                }
+                for header in strings(exceptions, key) {
+                    let path = crate::paths::on_disk(&normalize(&root.join(header)));
+                    if !headers.contains(&path) {
+                        headers.push(path);
+                    }
+                }
+            }
+        }
+        headers
     }
 
     /// The private headers of the headers build phase. Xcode copies these
@@ -1084,22 +1125,7 @@ impl<'a> Target<'a> {
     /// for the headers a framework module map names: MediaRTC's map
     /// declares its RTCCore module on `rtccore.h`, a private header.
     pub fn private_headers(&self, settings: &Settings) -> Vec<PathBuf> {
-        let locator = self.project.locator(
-            settings.sdk_root(),
-            settings.built_products(),
-            settings.developer_dir(),
-        );
-        self.files(PhaseKind::Headers, &locator)
-            .into_iter()
-            .filter(|(_, build)| {
-                build
-                    .dict
-                    .dict("settings")
-                    .and_then(|s| s.array("ATTRIBUTES"))
-                    .is_some_and(|a| a.iter().any(|v| v.as_string() == Some("Private")))
-            })
-            .filter_map(|(file, _)| file.resolve(&locator))
-            .collect()
+        self.headers(settings, "Private", "privateHeaders")
     }
 
     /// The resource files of the resources phase.
@@ -3443,6 +3469,13 @@ mod tests {
 				Keep/Info.plist,
 				Gone.swift,
 			);
+			publicHeaders = (
+				App.h,
+				Keep/Shared.h,
+			);
+			privateHeaders = (
+				Inner.h,
+			);
 			target = AA02;
 		};
 		AA62 = {
@@ -3519,6 +3552,39 @@ mod tests {
         // set for it puts into its membership — compiled in its own module,
         // so its sources name the class with no import.
         assert_eq!(names("Extension"), ["Folder/Gift.swift", "Service.swift"]);
+    }
+
+    /// A synchronized folder's exception set publishes headers for its
+    /// target, in the case the disk spells them: the Headers phase of a
+    /// target built from folders alone.
+    #[test]
+    fn a_synchronized_folder_publishes_its_exception_sets_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Folder/keep")).unwrap();
+        for file in ["Folder/App.h", "Folder/keep/Shared.h", "Folder/Inner.h"] {
+            std::fs::write(root.join(file), "\n").unwrap();
+        }
+        let project =
+            Project::parse(SYNCED, &root.join("Sync.xcodeproj/project.pbxproj")).expect("parses");
+        let app = project.target("App").expect("target");
+        let settings = app
+            .settings_with(None, None, None, Some(Path::new("/dev")))
+            .expect("settings");
+        assert_eq!(
+            app.public_headers(&settings),
+            [root.join("Folder/App.h"), root.join("Folder/keep/Shared.h")]
+        );
+        assert_eq!(
+            app.private_headers(&settings),
+            [root.join("Folder/Inner.h")]
+        );
+        // Another target's exception set publishes nothing for it.
+        let extension = project.target("Extension").expect("target");
+        let settings = extension
+            .settings_with(None, None, None, Some(Path::new("/dev")))
+            .expect("settings");
+        assert!(extension.public_headers(&settings).is_empty());
     }
 
     #[test]
