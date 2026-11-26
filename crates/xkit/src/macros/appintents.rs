@@ -1,5 +1,7 @@
 //! `AppIntentsMacros`: the schema macros - `@AppIntent(schema:)`,
-//! `@AppEntity(schema:)`, `@AppEnum(schema:)` - and `@UnionValue`.
+//! `@AppEntity(schema:)`, `@AppEnum(schema:)` and the `@AssistantIntent`,
+//! `@AssistantEntity` and `@AssistantEnum` they replace - `@UnionValue`, and
+//! an entity's `@ComputedProperty` and `@DeferredProperty`.
 //!
 //! Apple's implementation ships with Xcode alone, as a macOS binary, and
 //! its output is not documented. These expansions are written from the
@@ -19,7 +21,21 @@ pub fn expand(req: &Request) -> Expansion {
         ("AppEntityMacro", "memberAttribute") => wrap_stored(req, "@Property", &["id"]),
         ("AppEntityMacro", "extension") => conform(req, &["AppEntity", "AssistantSchemaEntity"]),
         ("AppEnumMacro", "extension") => conform(req, &["AppEnum", "AssistantSchemaEnum"]),
+        ("AssistantIntentMacros", "memberAttribute") => wrap_stored(req, "@Parameter", &[]),
+        ("AssistantIntentMacros", "extension") => conform(req, &["AssistantSchemaIntent"]),
+        ("AssistantEntityMacros", "memberAttribute") => wrap_stored(req, "@Property", &["id"]),
+        ("AssistantEntityMacros", "extension") => {
+            conform(req, &["AppEntity", "AssistantSchemaEntity"])
+        }
+        ("AssistantEnumMacros", "extension") => conform(req, &["AssistantSchemaEnum"]),
         ("_UnionValueMacro", "extension") => union_value(req),
+        ("EntityPropertyMacro", "peer") => entity_property(req),
+        // The property keeps the accessors it is written with.
+        ("EntityPropertyMacro", "accessor") => entity_property_accessors(req),
+        ("ModelDelegationIntentMacro", _) => Expansion::error(
+            "xtool does not implement '_ModelDelegationIntent': the SDK marks it internal and \
+             does not state what its generated 'perform()' does",
+        ),
         _ => Expansion::unsupported(req),
     }
 }
@@ -159,4 +175,130 @@ fn union_value(req: &Request) -> Expansion {
         types = types.join(", "),
         values = values.join("\n"),
     )])
+}
+
+/// The type an attached macro's declaration sits in, from the compiler's
+/// lexical context: `LandmarkEntity` for `struct LandmarkEntity: AppEntity {}`.
+fn enclosing_type(req: &Request) -> Option<String> {
+    req.lexical.iter().find_map(|source| {
+        let t = Tokens::new(source);
+        let decl = syntax::type_decl(&t)?;
+        let name = decl.name.split('<').next().unwrap_or(&decl.name).trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    })
+}
+
+/// How a computed property's accessors read: whether its getter is `async`
+/// or `throws`, and whether it has a setter. A block of statements alone is
+/// a plain getter.
+fn accessor_effects(t: &Tokens, block: (usize, usize)) -> (bool, bool, bool) {
+    let (mut is_async, mut throws, mut set) = (false, false, false);
+    let mut depth = 0usize;
+    let mut i = block.0 + 1;
+    while i < block.1 {
+        match t.text(i) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "get" if depth == 0 => {
+                let mut j = i + 1;
+                while j < block.1 && !t.is(j, "{") {
+                    is_async |= t.is(j, "async");
+                    throws |= t.is(j, "throws");
+                    j += 1;
+                }
+            }
+            "set" if depth == 0 => set = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    (is_async, throws, set)
+}
+
+/// `@ComputedProperty` and `@DeferredProperty` show an entity's computed
+/// property to the system: beside the property stands the `EntityProperty`
+/// that reads it - through its key path, or through its asynchronous getter
+/// for a deferred one - as `_name`, where the system finds an entity's
+/// properties, and its projection `$name`. The attribute's arguments are the
+/// property's own: `title:`, `indexingKey:`, `customIndexingKey:`.
+fn entity_property(req: &Request) -> Expansion {
+    let tokens = Tokens::new(&req.decl);
+    let Some(var) = syntax::var(&tokens) else {
+        return Expansion::error("this attribute applies to a computed property of an entity");
+    };
+    let [binding] = var.bindings.as_slice() else {
+        return Expansion::error("this attribute applies to one property at a time");
+    };
+    let (Some(name), Some(ty), Some(block)) = (&binding.name, &binding.ty, binding.block) else {
+        return Expansion::error(
+            "this attribute applies to a computed property with an explicit type",
+        );
+    };
+    if binding.observed {
+        return Expansion::error("this attribute applies to a computed property");
+    }
+    let Some(entity) = enclosing_type(req) else {
+        return Expansion::error("this attribute applies to a property of an entity");
+    };
+    let attribute = Tokens::new(&req.attribute);
+    let mut arguments = syntax::prefix(&attribute, 0)
+        .attributes
+        .first()
+        .and_then(|a| a.args)
+        .map(|(from, to)| attribute.span(from, to).trim().to_owned())
+        .unwrap_or_default();
+    if !arguments.is_empty() {
+        arguments.push_str(", ");
+    }
+    let (is_async, throws, set) = accessor_effects(&tokens, block);
+    let reader = if is_async || throws {
+        format!(
+            "asyncGetter: {{ (entity: {entity}) async throws -> {ty} in {}{}entity.{name} }}",
+            if throws { "try " } else { "" },
+            if is_async { "await " } else { "" },
+        )
+    } else if set {
+        format!("getSetter: \\{entity}.{name}")
+    } else {
+        format!("getter: \\{entity}.{name}")
+    };
+    let access = var
+        .modifiers
+        .iter()
+        .find(|m| {
+            matches!(
+                m.as_str(),
+                "public" | "open" | "package" | "internal" | "fileprivate" | "private"
+            )
+        })
+        .map(|m| {
+            if m == "open" {
+                "public ".to_owned()
+            } else {
+                format!("{m} ")
+            }
+        })
+        .unwrap_or_default();
+    let stat = if var.has_modifier("static") {
+        "static "
+    } else {
+        ""
+    };
+    Expansion::of(vec![
+        format!(
+            "private {stat}let _{name} = AppIntents.EntityProperty<{ty}>(identifier: \"{name}\", {arguments}{reader})"
+        ),
+        format!("{access}{stat}var ${name}: AppIntents.EntityProperty<{ty}> {{\n    _{name}\n}}"),
+    ])
+}
+
+fn entity_property_accessors(req: &Request) -> Expansion {
+    let tokens = Tokens::new(&req.decl);
+    match syntax::var(&tokens)
+        .as_ref()
+        .and_then(|v| v.bindings.first())
+    {
+        Some(binding) if binding.block.is_some() && !binding.observed => Expansion::of(Vec::new()),
+        _ => Expansion::error("this attribute applies to a computed property of an entity"),
+    }
 }

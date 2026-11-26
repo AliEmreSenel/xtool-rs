@@ -445,3 +445,98 @@ fn a_model_actor_runs_on_its_containers_executor() {
     assert!(members.contains("nonisolated let modelExecutor: any SwiftData.ModelExecutor"));
     assert!(members.contains("init(modelContainer: SwiftData.ModelContainer) {"));
 }
+
+#[test]
+fn assistant_schema_macros_wrap_and_conform_like_their_successors() {
+    assert_eq!(
+        expand(
+            "AppIntentsMacros",
+            "AssistantIntentMacros",
+            "memberAttribute",
+            "@AssistantIntent(schema: .reader.rotateDocuments)",
+            "var target: [DocEntity]",
+        ),
+        "@Parameter"
+    );
+    assert_eq!(
+        expand(
+            "AppIntentsMacros",
+            "AssistantEntityMacros",
+            "memberAttribute",
+            "@AssistantEntity(schema: .reader.document)",
+            "let id: String",
+        ),
+        ""
+    );
+    assert_eq!(
+        extension(
+            "AssistantIntentMacros",
+            "struct RotateIntent {}",
+            "RotateIntent",
+            "struct Placeholder: AppIntents.AssistantSchemaIntent, AppIntents.ShowInAppSearchResultsIntent {}"
+        ),
+        "extension RotateIntent: AppIntents.AssistantSchemaIntent {\n}"
+    );
+}
+
+/// An entity property attached to a computed property of `Landmark`.
+fn entity_property(role: &str, attribute: &str, decl: &str) -> Value {
+    let mut message = attached(
+        "AppIntentsMacros",
+        "EntityPropertyMacro",
+        role,
+        attribute,
+        decl,
+    );
+    message["expandAttachedMacro"]["lexicalContext"] = json!([
+        {"kind": "declaration", "source": "\nstruct Landmark: AppEntity {}", "location": location()}
+    ]);
+    exchange(&[message]).remove(0)
+}
+
+#[test]
+fn a_computed_entity_property_stands_beside_its_property() {
+    assert_eq!(
+        expanded(&entity_property(
+            "peer",
+            "@ComputedProperty ",
+            "@ComputedProperty\n    var name: String { stored.uppercased() }",
+        )),
+        "private let _name = AppIntents.EntityProperty<String>(identifier: \"name\", getter: \\Landmark.name)\n\nvar $name: AppIntents.EntityProperty<String> {\n    _name\n}"
+    );
+    assert!(expanded(&entity_property(
+        "peer",
+        "@ComputedProperty(title: \"Editable\") ",
+        "@ComputedProperty(title: \"Editable\") public var editable: String { get { s } set { s = newValue } }",
+    ))
+    .contains("(identifier: \"editable\", title: \"Editable\", getSetter: \\Landmark.editable)"));
+    let deferred = expanded(&entity_property(
+        "peer",
+        "@DeferredProperty ",
+        "@DeferredProperty var crowd: Int { get async throws { 3 } }",
+    ))
+    .to_owned();
+    assert!(
+        deferred.contains(
+            "asyncGetter: { (entity: Landmark) async throws -> Int in try await entity.crowd }"
+        ),
+        "{deferred}"
+    );
+    // The property keeps its own accessors; a stored one is no computed
+    // property.
+    assert_eq!(
+        expanded(&entity_property(
+            "accessor",
+            "@ComputedProperty ",
+            "@ComputedProperty var name: String { stored }",
+        )),
+        ""
+    );
+    assert!(entity_property(
+        "peer",
+        "@ComputedProperty ",
+        "@ComputedProperty var name: String"
+    )["expandMacroResult"]["diagnostics"][0]["message"]
+        .as_str()
+        .is_some());
+}

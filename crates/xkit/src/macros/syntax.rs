@@ -401,6 +401,8 @@ pub struct Binding {
     /// The accessor block holds observers alone - `willSet`, `didSet` - so
     /// the binding keeps its storage.
     pub observed: bool,
+    /// The accessor block's braces, as token indices.
+    pub block: Option<(usize, usize)>,
 }
 
 /// A stored or computed property, as its source reads.
@@ -503,6 +505,7 @@ pub fn var(t: &Tokens) -> Option<Var> {
                 }
             }
             binding.observed = observed && named_any;
+            binding.block = Some((i, close));
             i = close + 1;
         }
         bindings.push(binding);
