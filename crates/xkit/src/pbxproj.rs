@@ -823,6 +823,11 @@ impl<'a> Target<'a> {
         };
         let project_xcconfig = file(project_config)?;
         let target_xcconfig = file(target_config)?;
+        // A project file's own conditional assignments -
+        // `EXCLUDED_SOURCE_FILE_NAMES[arch=*]` - read the way an xcconfig's
+        // do.
+        let project_settings = resolve_conditional_keys(&project_settings, &sdk_name);
+        let target_settings = resolve_conditional_keys(&target_settings, &sdk_name);
 
         // The layers a build reads from, lowest first: the project's file,
         // the project's settings, the target's file, the target's settings.
@@ -942,6 +947,7 @@ impl<'a> Target<'a> {
                 sources.push(source);
             }
         }
+        sources.retain(|file| !settings.excludes_source(&file.path));
         sources
     }
 
@@ -1149,6 +1155,7 @@ impl<'a> Target<'a> {
                 }
             }
         }
+        headers.retain(|path| !settings.excludes_source(path));
         headers
     }
 
@@ -1214,6 +1221,7 @@ impl<'a> Target<'a> {
                 locale,
             });
         }
+        resources.retain(|file| !settings.excludes_source(&file.path));
         resources
     }
 
@@ -1684,6 +1692,20 @@ impl Settings {
             .map(|w| self.expand(&w, 0))
             .filter(|w| !w.is_empty())
             .collect()
+    }
+
+    /// Whether Xcode leaves `path` out of the target's build phases: a
+    /// pattern of `EXCLUDED_SOURCE_FILE_NAMES` matches it, and none of
+    /// `INCLUDED_SOURCE_FILE_NAMES`, which is read after. Signal's app
+    /// target takes `SignalTests/Assets/input_video.mp4` from a folder's
+    /// exception and excludes it again here; the file is not in the tree.
+    pub fn excludes_source(&self, path: &Path) -> bool {
+        let matches = |key: &str| {
+            self.list(key)
+                .iter()
+                .any(|pattern| file_name_matches(pattern, path))
+        };
+        matches("EXCLUDED_SOURCE_FILE_NAMES") && !matches("INCLUDED_SOURCE_FILE_NAMES")
     }
 
     /// `YES`/`NO` settings; `default` when the key is absent.
@@ -2744,6 +2766,28 @@ fn split_conditions(key: &str) -> (&str, Vec<&str>) {
     }
 }
 
+/// One layer of settings with its conditional keys read: an assignment
+/// whose conditions name this build stands for its key, over the layer's
+/// unconditional one and over a less specific condition's, and one whose
+/// conditions name another build is gone.
+fn resolve_conditional_keys(layer: &Dictionary, sdk: &str) -> Dictionary {
+    let mut out = Dictionary::new();
+    let mut conditional: Vec<(usize, &str, &Value)> = Vec::new();
+    for (key, value) in layer {
+        let (base, conditions) = split_conditions(key);
+        if conditions.is_empty() {
+            out.insert(key.clone(), value.clone());
+        } else if conditions_apply(&conditions, sdk) {
+            conditional.push((conditions.len(), base, value));
+        }
+    }
+    conditional.sort_by_key(|(specificity, ..)| *specificity);
+    for (_, base, value) in conditional {
+        out.insert(base.to_owned(), value.clone());
+    }
+    out
+}
+
 /// Whether every condition of an assignment holds for this build. The SDK
 /// condition names the platform the build builds for, read as a glob; the
 /// architecture condition names the one architecture the build compiles. A
@@ -2761,6 +2805,61 @@ fn conditions_apply(conditions: &[&str], sdk: &str) -> bool {
                 .any(|pattern| glob_matches(pattern.trim(), "arm64")),
             _ => false,
         })
+}
+
+/// Whether an `fnmatch(3)` pattern of a source-file-names setting names
+/// `path`: its file name, the whole path, or the path's last few
+/// components - a pattern written relative to the project's folder,
+/// `SignalTests/Assets/input_video.mp4`, names the file wherever the
+/// project sits.
+fn file_name_matches(pattern: &str, path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if fnmatch(pattern, &text) {
+        return true;
+    }
+    text.match_indices('/')
+        .any(|(at, _)| fnmatch(pattern, &text[at + 1..]))
+}
+
+/// `fnmatch(3)` with `FNM_PATHNAME`: `*` and `?` stand for characters
+/// other than `/`, and `[...]` for one of a set.
+fn fnmatch(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn go(p: &[char], t: &[char]) -> bool {
+        match p.first() {
+            None => t.is_empty(),
+            Some('*') => (0..=t.len())
+                .take_while(|&n| n == 0 || t[n - 1] != '/')
+                .any(|n| go(&p[1..], &t[n..])),
+            Some('?') => t.first().is_some_and(|c| *c != '/') && go(&p[1..], &t[1..]),
+            Some('[') => {
+                let Some(close) = p.iter().skip(1).position(|c| *c == ']').map(|i| i + 1) else {
+                    return t.first() == Some(&'[') && go(&p[1..], &t[1..]);
+                };
+                let Some(c) = t.first() else { return false };
+                let set = &p[1..close];
+                let (negated, set) = match set.first() {
+                    Some('!' | '^') => (true, &set[1..]),
+                    _ => (false, set),
+                };
+                let mut found = false;
+                let mut i = 0;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == '-' {
+                        found |= set[i] <= *c && *c <= set[i + 2];
+                        i += 3;
+                    } else {
+                        found |= set[i] == *c;
+                        i += 1;
+                    }
+                }
+                found != negated && *c != '/' && go(&p[close + 1..], &t[1..])
+            }
+            Some(literal) => t.first() == Some(literal) && go(&p[1..], &t[1..]),
+        }
+    }
+    go(&p, &t)
 }
 
 /// Whether a glob from a condition — `iphoneos*` — names this SDK. The `*`
@@ -3584,6 +3683,92 @@ mod tests {
         // set for it puts into its membership — compiled in its own module,
         // so its sources name the class with no import.
         assert_eq!(names("Extension"), ["Folder/Gift.swift", "Service.swift"]);
+    }
+
+    /// Signal's app target excludes a folder file the tree does not carry,
+    /// with a conditional assignment in the project file:
+    /// `"EXCLUDED_SOURCE_FILE_NAMES[arch=*]" = SignalTests/Assets/…`. The
+    /// condition names this build, and the pattern, written from the
+    /// project's folder, names the file; an assignment for another SDK is
+    /// not read, and `INCLUDED_SOURCE_FILE_NAMES` takes a file back.
+    #[test]
+    fn a_conditional_exclusion_takes_files_out_of_the_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Folder/Keep")).unwrap();
+        for file in [
+            "Classic.swift",
+            "Service.swift",
+            "Folder/Here.swift",
+            "Folder/Deep.c",
+            "Folder/Gift.swift",
+        ] {
+            std::fs::write(root.join(file), "\n").unwrap();
+        }
+        let text = SYNCED.replacen(
+            "buildSettings = {PRODUCT_NAME = App; }",
+            "buildSettings = {PRODUCT_NAME = App; \"EXCLUDED_SOURCE_FILE_NAMES[arch=*]\" = \"Folder/Here.swift *.c Gift.swift\"; \"EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]\" = Classic.swift; INCLUDED_SOURCE_FILE_NAMES = \"Fo?der/G[a-i]ft.swift\"; }",
+            1,
+        );
+        let project = Project::parse(&text, &root.join("Sync.xcodeproj/project.pbxproj")).unwrap();
+        let target = project.target("App").unwrap();
+        let settings = target
+            .settings_with(None, None, None, Some(Path::new("/dev")))
+            .unwrap();
+        let mut names: Vec<String> = target
+            .sources(&settings)
+            .into_iter()
+            .map(|s| {
+                s.path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Classic.swift", "Folder/Gift.swift"]);
+    }
+
+    #[test]
+    fn source_file_name_patterns_read_as_fnmatch_does() {
+        let path = Path::new("/src/SignalTests/Assets/input_video.mp4");
+        for pattern in [
+            "SignalTests/Assets/input_video.mp4",
+            "input_video.mp4",
+            "*.mp4",
+            "Assets/*",
+            "/src/*/Assets/input_?ideo.mp4",
+            "[A-Z]*/Assets/*.mp4",
+        ] {
+            assert!(file_name_matches(pattern, path), "{pattern}");
+        }
+        for pattern in [
+            "Tests/Assets/input_video.mp4",
+            "*.mov",
+            "Assets",
+            "[!S]*/Assets/*.mp4",
+        ] {
+            assert!(!file_name_matches(pattern, path), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn the_most_specific_condition_that_names_the_build_wins() {
+        let mut layer = Dictionary::new();
+        for (key, value) in [
+            ("OTHER_LDFLAGS", "-plain"),
+            ("OTHER_LDFLAGS[sdk=iphoneos*]", "-device"),
+            ("OTHER_LDFLAGS[sdk=iphoneos*][arch=arm64]", "-arm64"),
+            ("OTHER_LDFLAGS[sdk=iphonesimulator*]", "-simulator"),
+            ("ONLY[sdk=macosx*]", "mac"),
+        ] {
+            layer.insert(key.to_owned(), Value::from(value));
+        }
+        let resolved = resolve_conditional_keys(&layer, "iphoneos");
+        assert_eq!(resolved.str("OTHER_LDFLAGS"), Some("-arm64"));
+        assert!(resolved.get("ONLY").is_none());
+        assert_eq!(resolved.len(), 1);
     }
 
     /// A synchronized folder's exception set publishes headers for its
