@@ -140,8 +140,12 @@ fn load_pins(project: &Project) -> BTreeMap<String, String> {
 /// The workspace's pins written over one package's resolved file: every
 /// identity the two files share takes the workspace's state, so the package
 /// resolves its dependencies to the versions the workspace resolved - the
-/// versions Xcode's one graph gave every package - and a pin the workspace
-/// has no answer for keeps its own. Whether any pin moved.
+/// versions Xcode's one graph gave every package. A pin the workspace has no
+/// answer for is dropped: Xcode reads no dependency's own resolved file, and
+/// a dependency missing from the workspace's is one no product of the app
+/// reaches - lottie-ios pins airbnb/swift 1.0.6 for its format plugin, a
+/// manifest that refuses to load on Linux - so it resolves afresh, as the
+/// package's own root build would. Whether any pin moved.
 fn merge_pin_states(
     value: &mut serde_json::Value,
     states: &BTreeMap<String, serde_json::Value>,
@@ -152,7 +156,13 @@ fn merge_pin_states(
     else {
         return false;
     };
-    let mut changed = false;
+    let before = pins.len();
+    pins.retain(|pin| {
+        pin.get("identity")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|identity| states.contains_key(identity))
+    });
+    let mut changed = pins.len() != before;
     for pin in pins {
         let Some(state) = pin
             .get("identity")
@@ -6964,8 +6974,10 @@ mod tests {
         // graph resolves every package to one version. The identities the
         // two files share take the workspace's state - the `version` that
         // answers the manifest's range and the `revision` the checkout
-        // moves to - and a pin the workspace has no answer for keeps its
-        // own.
+        // moves to - and a pin the workspace has no answer for is dropped:
+        // it is a dependency no product of the app reaches, and the
+        // package's own pin of it (lottie-ios's airbnb/swift 1.0.6, whose
+        // manifest refuses Linux) is not Xcode's to honor.
         let mut file: serde_json::Value = serde_json::from_str(
             r#"{"pins":[
                  {"identity":"swift-log","state":{"revision":"r152","version":"1.5.2"}},
@@ -6981,7 +6993,11 @@ mod tests {
         let pins = file["pins"].as_array().unwrap();
         assert_eq!(pins[0]["state"]["version"], "1.4.0");
         assert_eq!(pins[0]["state"]["revision"], "r140");
-        assert_eq!(pins[1]["state"]["version"], "1.1.0");
+        assert_eq!(
+            pins.len(),
+            1,
+            "the workspace does not resolve swift-collections"
+        );
         // The file answers the workspace already: a second merge moves
         // nothing.
         assert!(!merge_pin_states(&mut file, &states));
