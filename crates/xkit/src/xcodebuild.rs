@@ -465,6 +465,40 @@ fn native_targets_built(describe: &serde_json::Value, dir: &Path, product: &str)
         })
 }
 
+/// How `swift build` is asked for `product`, as a `swift package describe
+/// --type json` answer declares it: an automatic library product as each of
+/// its buildable targets (`--target`), anything else by name (`--product`).
+/// A product the answer does not name is asked for by name, and SwiftPM
+/// reports what it lacks.
+fn build_selectors(describe: &serde_json::Value, product: &str) -> Vec<(&'static str, String)> {
+    let entry = describe["products"]
+        .as_array()
+        .and_then(|list| list.iter().find(|p| p["name"] == product));
+    let automatic = entry.is_some_and(|p| {
+        p["type"]["library"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|k| k == "automatic"))
+    });
+    if !automatic {
+        return vec![("--product", product.to_owned())];
+    }
+    let targets = describe["targets"].as_array().cloned().unwrap_or_default();
+    entry
+        .and_then(|p| p["targets"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|name| targets.iter().find(|t| t["name"] == *name))
+        .filter(|target| {
+            !matches!(
+                target["type"].as_str(),
+                Some("binary" | "system-target" | "test" | "plugin")
+            )
+        })
+        .filter_map(|target| target["name"].as_str())
+        .map(|name| ("--target", name.to_owned()))
+        .collect()
+}
+
 /// Whether a `swift package describe --type json` answer declares targets,
 /// all of them binary: a package of prebuilt XCFrameworks, with no source a
 /// build compiles.
@@ -2762,7 +2796,17 @@ impl<'a> Context<'a> {
         // scratch, and a product's dependency targets come with it -
         // Collections brings OrderedCollections, the way Xcode builds the
         // closure of every product a target declares.
-        for name in &all {
+        // An automatic library product cannot be named to `--product`:
+        // SwiftPM then builds every target the package has, its plugins'
+        // host tools included - swift-docc-plugin's snippet-extract-tool,
+        // which links for Linux with the iOS toolset's flags and fails. Such
+        // a product is built as its own targets, each with its closure.
+        let describe = self.describe_json(&root);
+        let selectors: BTreeSet<(&'static str, String)> = all
+            .iter()
+            .flat_map(|name| build_selectors(&describe, name))
+            .collect();
+        for (flag, name) in &selectors {
             let mut cmd = Command::new(&swift);
             cmd.args(toolchain::build_args(
                 &root,
@@ -2770,10 +2814,7 @@ impl<'a> Context<'a> {
                 configuration,
                 &swift_package_args(),
             ));
-            cmd.arg("--scratch-path")
-                .arg(&scratch)
-                .arg("--product")
-                .arg(name);
+            cmd.arg("--scratch-path").arg(&scratch).arg(flag).arg(name);
             // SwiftBuild 6.4 registers one node for a target's objects at
             // two paths, so every build of a package's product stops at
             // "Multiple commands produce .../<Target>.build/Objects-normal/
@@ -6077,6 +6118,46 @@ mod tests {
     use super::*;
     use crate::pbxproj::copy_destination;
     use crate::plistx::dict_of;
+
+    #[test]
+    fn an_automatic_product_builds_as_its_own_targets() {
+        let describe = serde_json::json!({
+            "products": [
+                {"name": "LibSignalClient", "type": {"library": ["automatic"]},
+                 "targets": ["LibSignalClient"]},
+                {"name": "Dynamic", "type": {"library": ["dynamic"]}, "targets": ["Core"]},
+                {"name": "Tool", "type": {"executable": null}, "targets": ["Tool"]},
+                {"name": "Headers", "type": {"library": ["automatic"]}, "targets": ["SignalFfi"]},
+            ],
+            "targets": [
+                {"name": "LibSignalClient", "type": "library"},
+                {"name": "SignalFfi", "type": "system-target"},
+                {"name": "Core", "type": "library"},
+                {"name": "Tool", "type": "executable"},
+            ],
+        });
+        // The automatic product names its target, so SwiftPM builds that
+        // target's closure and not the package's plugins and their tools.
+        assert_eq!(
+            build_selectors(&describe, "LibSignalClient"),
+            [("--target", "LibSignalClient".to_owned())]
+        );
+        assert_eq!(
+            build_selectors(&describe, "Dynamic"),
+            [("--product", "Dynamic".to_owned())]
+        );
+        assert_eq!(
+            build_selectors(&describe, "Tool"),
+            [("--product", "Tool".to_owned())]
+        );
+        // A product of a system library alone has nothing to build.
+        assert!(build_selectors(&describe, "Headers").is_empty());
+        // An unknown product goes to SwiftPM by name, which reports it.
+        assert_eq!(
+            build_selectors(&serde_json::Value::Null, "X"),
+            [("--product", "X".to_owned())]
+        );
+    }
 
     #[test]
     fn an_automatic_product_is_its_targets_native_objects() {
