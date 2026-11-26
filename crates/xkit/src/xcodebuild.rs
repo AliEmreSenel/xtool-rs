@@ -427,6 +427,34 @@ fn public_header_dirs(map: &Path) -> Vec<PathBuf> {
 /// configuration, platform and architecture (`Release-iphoneos-arm64`), and
 /// mirrors them in a directory named for the configuration alone; a plain
 /// SwiftPM build names its directory by the SDK's triple.
+/// Whether `dir` holds the native build of `product`, as a `swift package
+/// describe --type json` answer names its targets: each source target's
+/// objects in `<name>.build` (or its C99 name's). A product of binary
+/// targets alone is answered by its artifacts, not here.
+fn native_targets_built(describe: &serde_json::Value, dir: &Path, product: &str) -> bool {
+    let Some(entry) = describe["products"]
+        .as_array()
+        .and_then(|list| list.iter().find(|p| p["name"] == product))
+    else {
+        return false;
+    };
+    let targets = describe["targets"].as_array().cloned().unwrap_or_default();
+    let sources: Vec<&serde_json::Value> = entry["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| targets.iter().find(|t| t["name"] == *name))
+        .filter(|target| target["type"] != "binary")
+        .collect();
+    !sources.is_empty()
+        && sources.iter().all(|target| {
+            [&target["name"], &target["c99name"]]
+                .into_iter()
+                .filter_map(|n| n.as_str())
+                .any(|n| dir.join(format!("{n}.build")).is_dir())
+        })
+}
+
 /// Whether a `swift package describe --type json` answer declares targets,
 /// all of them binary: a package of prebuilt XCFrameworks, with no source a
 /// build compiles.
@@ -2134,10 +2162,15 @@ impl<'a> Context<'a> {
                         find_xcframeworks(&done.scratch.join("artifacts"), name, &mut catalogs);
                         !catalogs.is_empty()
                     });
+                    // The native engine writes an automatic library product
+                    // as no file at all: its code is each source target's
+                    // objects under `<Target>.build`, which the link takes
+                    // loose below.
+                    let native = !artifact && self.native_product_built(&id, &dir, name);
                     // A declared product no package build produced
                     // leaves the app's link missing a dependency's code:
                     // the build stops naming the product.
-                    if !artifact {
+                    if !artifact && !native {
                         return Err(Error::msg(format!(
                             "the package build has no product named {name}"
                         )));
@@ -2762,6 +2795,24 @@ impl<'a> Context<'a> {
             },
         );
         Ok(dir)
+    }
+
+    /// Whether the native engine built `product` of package `id` into `dir`:
+    /// every source target the manifest names for it has its `<Target>.build`
+    /// directory of objects there. An automatic library product has no file
+    /// of its own in that layout.
+    fn native_product_built(&mut self, id: &str, dir: &Path, product: &str) -> bool {
+        let root = match self.workspace_roots.get(id) {
+            Some(root) => root.clone(),
+            None => match self.package_root(id) {
+                Ok(root) => root,
+                Err(_) => return false,
+            },
+        };
+        let Ok(root) = std::path::absolute(&root) else {
+            return false;
+        };
+        native_targets_built(&self.describe_json(&root), dir, product)
     }
 
     /// Whether every target the manifest at `root` declares is a binary
@@ -6016,6 +6067,32 @@ mod tests {
     use super::*;
     use crate::pbxproj::copy_destination;
     use crate::plistx::dict_of;
+
+    #[test]
+    fn an_automatic_product_is_its_targets_native_objects() {
+        let describe = serde_json::json!({
+            "products": [
+                {"name": "MarqueeLabel", "targets": ["MarqueeLabel"]},
+                {"name": "Kit", "targets": ["KitCore", "KitBinary"]},
+                {"name": "Blob", "targets": ["KitBinary"]},
+            ],
+            "targets": [
+                {"name": "MarqueeLabel", "c99name": "MarqueeLabel", "type": "library"},
+                {"name": "KitCore", "c99name": "KitCore", "type": "library"},
+                {"name": "KitBinary", "c99name": "KitBinary", "type": "binary"},
+            ],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!native_targets_built(&describe, dir.path(), "MarqueeLabel"));
+        std::fs::create_dir(dir.path().join("MarqueeLabel.build")).unwrap();
+        assert!(native_targets_built(&describe, dir.path(), "MarqueeLabel"));
+        // A product's binary targets are its artifacts' business: its source
+        // targets are what the native build writes.
+        std::fs::create_dir(dir.path().join("KitCore.build")).unwrap();
+        assert!(native_targets_built(&describe, dir.path(), "Kit"));
+        assert!(!native_targets_built(&describe, dir.path(), "Blob"));
+        assert!(!native_targets_built(&describe, dir.path(), "Missing"));
+    }
 
     #[test]
     fn a_package_of_binary_targets_only_has_nothing_to_build() {
