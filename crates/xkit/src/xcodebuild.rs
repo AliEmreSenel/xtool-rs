@@ -2238,7 +2238,7 @@ impl<'a> Context<'a> {
             // ids, so no object enters the link twice.
             if let Some(done) = self.package_builds.get(&id) {
                 let scratch = done.scratch.clone();
-                self.merge_objects(&scratch, &mut built, &mut flags.objects);
+                self.merge_objects(&id, Some(&names), &scratch, &mut built, &mut flags.objects);
             }
         }
         for (id, names) in &graph {
@@ -2345,7 +2345,7 @@ impl<'a> Context<'a> {
             // its link flags; here only the packages this target's phases do
             // not name, so no object enters the link twice.
             if !declared.contains(id) {
-                self.merge_objects(&scratch, &mut built, &mut flags.objects);
+                self.merge_objects(id, None, &scratch, &mut built, &mut flags.objects);
             }
         }
         // Linux reads module names case-sensitively: a source's
@@ -2664,8 +2664,18 @@ impl<'a> Context<'a> {
     /// takes the objects once. The unified pins give the merge its
     /// safety: a dependency's copy in two scratches is built from one
     /// source, so any scratch's answer is the same code.
+    ///
+    /// `products` names what the link wants of package `id`: its targets and
+    /// every target they depend on are the code a native build's scratch
+    /// gives the link, and nothing else in it - the executables, tests and
+    /// plugin tools a build of the package's other products left there.
+    /// swift-protobuf's scratch keeps the vendored `protoc` compiler's
+    /// objects, whose code needs an abseil no product carries. With no
+    /// products named, the package's library products are what it owes.
     fn merge_objects(
         &mut self,
+        id: &str,
+        products: Option<&BTreeSet<String>>,
         scratch: &Path,
         built: &mut BTreeSet<String>,
         out: &mut Vec<PathBuf>,
@@ -2678,12 +2688,32 @@ impl<'a> Context<'a> {
         );
         // The native build system's objects: the triple's directory, in the
         // configuration's, in each target's build directory.
-        collect_objects(&scratch.join(toolchain::IOS_TRIPLE), None, &mut targets);
+        let mut native: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        collect_objects(&scratch.join(toolchain::IOS_TRIPLE), None, &mut native);
+        let linked = self
+            .package_describe(id)
+            .and_then(|describe| linked_targets(scratch, &product_roots(&describe, products)));
+        for (target, objects) in native {
+            let name = target.strip_suffix(".build").unwrap_or(&target);
+            if linked.as_ref().is_none_or(|linked| linked.contains(name)) {
+                targets.entry(target).or_default().extend(objects);
+            }
+        }
         for (target, objects) in targets {
             if built.insert(target) {
                 out.extend(objects);
             }
         }
+    }
+
+    /// The `swift package describe` answer of package `id`'s manifest.
+    fn package_describe(&mut self, id: &str) -> Option<serde_json::Value> {
+        let root = match self.workspace_roots.get(id) {
+            Some(root) => root.clone(),
+            None => self.package_root(id).ok()?,
+        };
+        let root = std::path::absolute(&root).ok()?;
+        Some(self.describe_json(&root))
     }
 
     /// Build one package's products with `swift build` and the bundle's iOS
@@ -5871,6 +5901,80 @@ fn collect_module_maps(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The C99 names of the targets `products` name in a `swift package
+/// describe --type json` answer - the module names a native build gives its
+/// `<Target>.build` directories - or, with no products named, those of every
+/// library product.
+fn product_roots(
+    describe: &serde_json::Value,
+    products: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let targets = describe["targets"].as_array().cloned().unwrap_or_default();
+    describe["products"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|product| match products {
+            Some(wanted) => product["name"].as_str().is_some_and(|n| wanted.contains(n)),
+            None => product["type"].get("library").is_some(),
+        })
+        .flat_map(|product| product["targets"].as_array().cloned().unwrap_or_default())
+        .filter_map(|name| {
+            let target = targets.iter().find(|t| t["name"] == name)?;
+            target["c99name"]
+                .as_str()
+                .or(target["name"].as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The targets a link takes from a native build's scratch: `roots` and every
+/// target they depend on, by the dependency map the build's own
+/// `description.json` keeps for each configuration. `None` - every target -
+/// when the scratch keeps no map that names each root: a SwiftBuild scratch,
+/// or a manifest that did not describe itself.
+fn linked_targets(scratch: &Path, roots: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+    if roots.is_empty() {
+        return None;
+    }
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for config in std::fs::read_dir(scratch.join(toolchain::IOS_TRIPLE))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(text) = std::fs::read(config.path().join("description.json")) else {
+            continue;
+        };
+        let Ok(description) = serde_json::from_slice::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(dependencies) = description["targetDependencyMap"].as_object() else {
+            continue;
+        };
+        for (target, list) in dependencies {
+            map.entry(target.clone()).or_default().extend(
+                list.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned)),
+            );
+        }
+    }
+    if !roots.iter().all(|root| map.contains_key(root)) {
+        return None;
+    }
+    let mut linked = BTreeSet::new();
+    let mut pending: Vec<String> = roots.iter().cloned().collect();
+    while let Some(target) = pending.pop() {
+        if linked.insert(target.clone()) {
+            pending.extend(map.get(&target).into_iter().flatten().cloned());
+        }
+    }
+    Some(linked)
+}
+
 /// Let the same object built for two packages enter a link once. Its name
 /// is its source file, and two modules can name a file the same, so the
 /// module's build directory joins the key: a shared dependency leaves that
@@ -6716,6 +6820,53 @@ mod tests {
         // The tree carrying the umbrella answers the module.
         std::fs::write(root.path().join("MediaKit.h"), "").unwrap();
         assert!(!declares_missing_umbrella(&map));
+    }
+
+    /// A native scratch gives a link the wanted products' targets and their
+    /// dependencies: swift-protobuf's executables and tests stay out.
+    #[test]
+    fn a_native_scratch_links_its_products_closure() {
+        let root = tempfile::tempdir().unwrap();
+        let debug = root.path().join(toolchain::IOS_TRIPLE).join("debug");
+        std::fs::create_dir_all(&debug).unwrap();
+        std::fs::write(
+            debug.join("description.json"),
+            r#"{"targetDependencyMap": {
+                "SwiftProtobuf": [],
+                "SwiftProtobufPluginLibrary": ["SwiftProtobuf"],
+                "protoc_gen_swift": ["SwiftProtobufPluginLibrary", "SwiftProtobuf"],
+                "protoc": [],
+                "SwiftProtobufTests": ["SwiftProtobuf"]
+            }}"#,
+        )
+        .unwrap();
+        let describe = serde_json::json!({
+            "products": [
+                {"name": "SwiftProtobuf", "targets": ["SwiftProtobuf"], "type": {"library": ["automatic"]}},
+                {"name": "SwiftProtobufPluginLibrary", "targets": ["SwiftProtobufPluginLibrary"], "type": {"library": ["automatic"]}},
+                {"name": "protoc-gen-swift", "targets": ["protoc-gen-swift"], "type": {"executable": null}},
+            ],
+            "targets": [
+                {"name": "SwiftProtobuf", "c99name": "SwiftProtobuf"},
+                {"name": "SwiftProtobufPluginLibrary", "c99name": "SwiftProtobufPluginLibrary"},
+                {"name": "protoc-gen-swift", "c99name": "protoc_gen_swift"},
+            ],
+        });
+        let wanted: BTreeSet<String> = ["SwiftProtobuf".to_owned()].into();
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(
+            linked_targets(root.path(), &product_roots(&describe, Some(&wanted))),
+            Some(set(&["SwiftProtobuf"]))
+        );
+        // Unnamed, the library products: the plugin library and its
+        // dependency, and still no executable.
+        assert_eq!(
+            linked_targets(root.path(), &product_roots(&describe, None)),
+            Some(set(&["SwiftProtobuf", "SwiftProtobufPluginLibrary"]))
+        );
+        // A root the map does not know leaves the scratch whole.
+        let other: BTreeSet<String> = set(&["Lottie"]);
+        assert_eq!(linked_targets(root.path(), &other), None);
     }
 
     /// One module's object enters a link once, however many scratches built
