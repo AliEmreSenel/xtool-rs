@@ -102,6 +102,12 @@ fn builds_a_swift_app_for_the_device() {
     assert_eq!(d.str("CFBundleExecutable"), Some("BuildTest"));
     // The Info.plist is the project's, not a generated one.
     assert_eq!(d.str("CFBundleDevelopmentRegion"), Some("en"));
+
+    // A script's `swift` is this build's shim: the toolchain's driver,
+    // with the SDKROOT that poisons its host compiles dropped.
+    let swift = std::fs::read_to_string(out.path().join("bin/swift")).unwrap();
+    assert!(swift.starts_with("#!/bin/sh"), "{swift}");
+    assert!(swift.contains("unset SDKROOT"), "{swift}");
 }
 
 /// The Metal path end to end: the fixture's `.metal` source compiles to an

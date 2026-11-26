@@ -4,6 +4,11 @@ The device workflow was exercised on the paired iPhone 13 running iOS 27.0.
 Commands assume `xtool` is on your PATH; otherwise use the path of the
 binary you built.
 
+For the latest rerun, see [debugger validation, 2026-11-07](DEBUGGER_VALIDATION.md).
+That session confirmed source debugging and console capture, but Swift
+expressions failed on the fresh probe app. Earlier expression successes below
+should not be treated as a guarantee for the current setup.
+
 ## Build and install
 
 ```sh
@@ -129,8 +134,10 @@ xtool debug lldb --launch <installed-bundle-id> --executable <build>/Debug-iphon
 ```
 
 It starts the forwarder as a child, writes the setup above to a script, and
-opens LLDB at a ready prompt: target created, `main` broken, device
-connected. `Ctrl-D` ends LLDB and the forwarder with it; the forwarder's
+opens LLDB with the target created, a `main` breakpoint set and the device
+connected. A suspended launch initially stops in dyld; use `continue` to reach
+`main`, then wait for the breakpoint stop before inspecting variables or
+registers. `Ctrl-D` ends LLDB and the forwarder with it; the forwarder's
 diagnostics print after the session. The tool picks the LLDB that works on
 Linux: `--lldb`, `$XTOOL_LLDB`, the Swift toolchain's lldb beside the `swift`
 on `PATH` (with its Python runtime, overridable with

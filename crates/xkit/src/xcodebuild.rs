@@ -276,12 +276,22 @@ fn slice_archives(slice: &Path, stem: &str) -> Vec<PathBuf> {
 
 /// The workspace beside a project, when the build runs in one: Xcode opens
 /// the `NAME.xcworkspace` that shares a project's directory.
+/// The workspace that owns a project, when it has one. Xcode's workspace
+/// sits beside the `.xcodeproj` it lists, and an app's project can sit a
+/// directory deeper than the workspace: `App.xcworkspace` opens the
+/// project at `App/App.xcodeproj` from the repository's root,
+/// a directory above the project file. Xcode opens the workspace the user
+/// picks, and resolves the project from it; walking up from the project
+/// answers the same pairing, and one app's workspace beside its project is
+/// found at the first step, the way it always was.
 fn workspace_dir(project: &Project) -> Option<PathBuf> {
-    let dir = project
+    let name = format!("{}.xcworkspace", project.name());
+    project
         .project_dir()
         .parent()?
-        .join(format!("{}.xcworkspace", project.name()));
-    dir.is_dir().then_some(dir)
+        .ancestors()
+        .map(|dir| dir.join(&name))
+        .find(|dir| dir.is_dir())
 }
 
 fn module_maps(scratch: &Path) -> Vec<PathBuf> {
@@ -304,6 +314,25 @@ fn module_maps(scratch: &Path) -> Vec<PathBuf> {
                 if map.extension().is_some_and(|ext| ext == "modulemap") {
                     maps.push(map);
                 }
+            }
+        }
+    }
+    // The native build system writes one map per C target, and one for a
+    // Swift target's Objective-C interface, into the target's build
+    // directory under the triple's configuration.
+    for config in std::fs::read_dir(scratch.join(toolchain::IOS_TRIPLE))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for target in std::fs::read_dir(config.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let map = target.path().join("module.modulemap");
+            if map.is_file() {
+                maps.push(map);
             }
         }
     }
@@ -1135,6 +1164,10 @@ struct Context<'a> {
     /// The roots of the packages built by a name no reference owns, keyed by
     /// the synthetic id the build records them under.
     workspace_roots: BTreeMap<String, PathBuf>,
+    /// Each package root's `swift package describe --type json`, read once:
+    /// the graph's walks ask one manifest for products, dependencies and
+    /// names, and a manifest's load is a spawn.
+    describes: BTreeMap<PathBuf, serde_json::Value>,
     /// Packages this build has built: package id, its products and where.
     package_builds: BTreeMap<String, PackageBuild>,
     /// The package flags the current target's compiles and links read.
@@ -1225,6 +1258,7 @@ impl<'a> Context<'a> {
             pins_loaded: false,
             workspace_packages: Vec::new(),
             workspace_roots: BTreeMap::new(),
+            describes: BTreeMap::new(),
             package_builds: BTreeMap::new(),
             pkgs: PackageFlags::default(),
             warnings: Vec::new(),
@@ -1251,6 +1285,19 @@ impl<'a> Context<'a> {
                 } else if member.join("Package.swift").is_file() {
                     tracing::debug!("workspace: opening package {}", member.display());
                     context.workspace_packages.push(member);
+                }
+            }
+            // Xcode attaches the package whose manifest sits beside the
+            // workspace itself: it is no member of the member list, and the
+            // products its graph owns answer the names the targets declare.
+            // One app declares `XcodeTarget_App` under no reference,
+            // and the manifest the workspace opens with is `Package.swift`
+            // next to `App.xcworkspace`.
+            if let Some(dir) = workspace.parent() {
+                let manifest = dir.join("Package.swift");
+                if manifest.is_file() && !context.workspace_packages.iter().any(|p| p == dir) {
+                    tracing::debug!("workspace: opening root package {}", dir.display());
+                    context.workspace_packages.push(dir.to_path_buf());
                 }
             }
         }
@@ -1800,22 +1847,21 @@ impl<'a> Context<'a> {
                 }
             }
         }
-        // The workspace's member packages join the graph the way its
-        // references do: Xcode hands every target the workspace's whole
-        // package graph. One app's BinaryDependencies is such a member, and
-        // every link that carries libcore's objects reads the C archive
-        // its binary target downloads - the graph's slice scan below feeds
-        // it, spelled as the manifest spells the products.
-        for root in self.workspace_packages.clone() {
+        // The workspace's packages join the graph the way its references do:
+        // Xcode hands every target the workspace's whole package graph.
+        // One app's BinaryDependencies is such a member, and every link that
+        // carries libcore's objects reads the C archive its binary target
+        // downloads - the graph's slice scan below feeds it, spelled as the
+        // manifest spells the products. The graph's walk reaches beyond the
+        // members through the local packages each manifest declares:
+        // one app's `Modules` is a member of no list, and the app's names
+        // answer it only from there.
+        for root in self.package_graph() {
             let products = self.describe_products(&root);
             if products.is_empty() {
                 continue;
             }
-            let id = format!(
-                "workspace:{}",
-                root.file_name().unwrap_or_default().to_string_lossy()
-            );
-            self.workspace_roots.insert(id.clone(), root);
+            let id = self.graph_root_id(&root);
             graph.entry(id).or_default().extend(products);
         }
         // The unowned products join the graph under the package whose identity
@@ -1856,13 +1902,18 @@ impl<'a> Context<'a> {
                     break;
                 }
             }
-            // A workspace's own packages own products no project reference
-            // declares: one app imports LibCoreFfi, a product of the
-            // BinaryDependencies package, and that package is a workspace
-            // member, not a package reference of the project. The members
+            // A package the graph owns - a workspace member, the package
+            // beside the workspace, a local package reached from them -
+            // owns products no project reference declares: one app
+            // imports LibCoreFfi, a product of the BinaryDependencies
+            // package, and that package is a workspace member, not a
+            // package reference of the project. One app names
+            // `XcodeTarget_ShareExtension` with no reference and no member:
+            // the product is `Modules`', reached through the repo-root
+            // package's `.package(path: "Modules")`. The graph's manifests
             // are asked the way the references are.
             if owner.is_none() {
-                for root in self.workspace_packages.clone() {
+                for root in self.package_graph() {
                     let Some(real) = self
                         .describe_products(&root)
                         .into_iter()
@@ -1870,12 +1921,7 @@ impl<'a> Context<'a> {
                     else {
                         continue;
                     };
-                    let id = format!(
-                        "workspace:{}",
-                        root.file_name().unwrap_or_default().to_string_lossy()
-                    );
-                    self.workspace_roots.insert(id.clone(), root);
-                    owner = Some((id, real));
+                    owner = Some((self.graph_root_id(&root), real));
                     break;
                 }
             }
@@ -1908,8 +1954,23 @@ impl<'a> Context<'a> {
         // not: Xcode links its code into the target the way an owned entry
         // does. blurhash joins SSK's link as the UIImage extension its Swift
         // reads, and the declared loop below archives it.
+        // A declared product is asked the way Xcode asks it: the name is
+        // looked up in the reference's own manifest first, then in the
+        // local packages that manifest reaches. One app declares
+        // `XcodeTarget_App` under the repo-root package, whose manifest
+        // declares no products at all, and the product is `Modules`',
+        // reached through the root's `.package(path: "Modules")`. The
+        // build builds it from the package that declares it, spelling the
+        // product the way that manifest spells it.
+        let mut wanted_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (id, names) in std::mem::take(&mut wanted) {
+            for name in names {
+                let (owner, real) = self.product_owner(&id, &name).unwrap_or((id.clone(), name));
+                wanted_by_owner.entry(owner).or_default().insert(real);
+            }
+        }
         let mut declared: BTreeSet<String> = BTreeSet::new();
-        for (id, names) in wanted {
+        for (id, names) in wanted_by_owner {
             // A declared package is a dependency of this target's link.
             // Its build's failure is the build's failure, named by the
             // package and the reason - not a `no such module` in a
@@ -2334,34 +2395,164 @@ impl<'a> Context<'a> {
 
     /// The products the manifest at a package root declares.
     fn describe_products(&mut self, root: &Path) -> Vec<String> {
-        let Ok(swift) = toolchain::swift_binary() else {
-            return Vec::new();
-        };
-        let path = root.display().to_string();
-        let output = Command::new(&swift)
-            .args([
-                "package",
-                "--package-path",
-                &path,
-                "describe",
-                "--type",
-                "json",
-            ])
-            .env_remove("SDKROOT")
-            .output();
-        let Ok(output) = output else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<serde_json::Value>(&output.stdout)
-            .ok()
-            .and_then(|value| {
-                value["products"].as_array().map(|list| {
-                    list.iter()
-                        .filter_map(|p| p["name"].as_str().map(str::to_owned))
-                        .collect()
-                })
+        let value = self.describe_json(root);
+        value["products"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|product| product["name"].as_str().map(str::to_owned))
+                    .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// A package root's `swift package describe --type json`, read once.
+    /// The graph's walks ask one manifest for products, dependencies and
+    /// names, and every ask reads the same answer; a manifest that fails to
+    /// load is cached as the null it answered, so a broken manifest costs
+    /// the build one spawn, not one per walk.
+    fn describe_json(&mut self, root: &Path) -> serde_json::Value {
+        if let Some(known) = self.describes.get(root) {
+            return known.clone();
+        }
+        let value = toolchain::swift_binary()
+            .ok()
+            .and_then(|swift| {
+                Command::new(&swift)
+                    .args([
+                        "package",
+                        "--package-path",
+                        &root.display().to_string(),
+                        "describe",
+                        "--type",
+                        "json",
+                    ])
+                    .env_remove("SDKROOT")
+                    .output()
+                    .ok()
+            })
+            .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+            .unwrap_or(serde_json::Value::Null);
+        self.describes.insert(root.to_path_buf(), value.clone());
+        value
+    }
+
+    /// The local packages the manifest at a root depends on: the directories
+    /// `describe` answers for a `.package(path:)` dependency. A remote
+    /// dependency answers no path - SwiftPM resolves it under no directory
+    /// here, and the graph's walk never enters it.
+    fn describe_local_deps(&mut self, root: &Path) -> Vec<PathBuf> {
+        let value = self.describe_json(root);
+        value["dependencies"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|dependency| dependency["path"].as_str())
+                    .map(PathBuf::from)
+                    .filter(|dir| dir.join("Package.swift").is_file())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every package root the build's graph reaches: the workspace's member
+    /// packages and the package beside the workspace, the project's local
+    /// package references, and the local packages each of them declares.
+    /// Xcode's one graph sees them all - one app's `Modules` is reached by
+    /// no workspace member and no project reference, only by the repo-root
+    /// package's `.package(path: "Modules")`. Remote checkouts resolve their
+    /// dependencies under SwiftPM's own scratch, and the walk never enters.
+    fn package_graph(&mut self) -> Vec<PathBuf> {
+        let mut roots = self.workspace_packages.clone();
+        let locals: Vec<PathBuf> = self
+            .root
+            .package_references()
+            .iter()
+            .filter_map(|package| self.reference_dir(package))
+            .collect();
+        roots.extend(locals);
+        let mut seen: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+        let mut i = 0;
+        while i < roots.len() {
+            for dep in self.describe_local_deps(&roots[i]) {
+                if seen.insert(dep.clone()) {
+                    roots.push(dep);
+                }
+            }
+            i += 1;
+        }
+        roots
+    }
+
+    /// The package whose manifest declares a product, and the name it spells
+    /// there. A reference's own manifest answers first, then the local
+    /// packages it reaches: Xcode resolves a product name through the whole
+    /// graph, and `swift build --product` answers only the spelling the
+    /// declaring manifest gives.
+    fn product_owner(&mut self, id: &str, name: &str) -> Option<(String, String)> {
+        let root = self.package_root(id).ok()?;
+        let mut roots = vec![root];
+        let mut seen: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+        let mut i = 0;
+        while i < roots.len() {
+            for dep in self.describe_local_deps(&roots[i]) {
+                if seen.insert(dep.clone()) {
+                    roots.push(dep);
+                }
+            }
+            i += 1;
+        }
+        for root in &roots {
+            let real = self
+                .describe_products(root)
+                .into_iter()
+                .find(|product| product.eq_ignore_ascii_case(name));
+            if let Some(real) = real {
+                return Some((self.graph_root_id(root), real));
+            }
+        }
+        None
+    }
+
+    /// The id the build records one graph root's products under: the
+    /// reference whose directory it is answers its own id, so a package is
+    /// built once, under the key its declarations use; a package no
+    /// reference names takes the workspace's synthetic id, and its directory
+    /// joins the roots `build_package` reads.
+    fn graph_root_id(&mut self, root: &Path) -> String {
+        let references: Vec<(String, PathBuf)> = self
+            .root
+            .package_references()
+            .iter()
+            .filter_map(|package| Some((package.id().to_owned(), self.reference_dir(package)?)))
+            .collect();
+        if let Some((id, _)) = references.iter().find(|(_, dir)| dir == root) {
+            return id.clone();
+        }
+        let id = format!(
+            "workspace:{}",
+            root.file_name().unwrap_or_default().to_string_lossy()
+        );
+        self.workspace_roots
+            .entry(id.clone())
+            .or_insert_with(|| root.to_path_buf());
+        id
+    }
+
+    /// The directory one reference's code lives in, named without a clone:
+    /// a local reference spells its own path, a remote one lives under the
+    /// build's checkouts, named by its identity. `package_root` clones the
+    /// checkout a build needs; the graph's walks name the directory and
+    /// leave it where it is.
+    fn reference_dir(&self, package: &pbxproj::PackageReference) -> Option<PathBuf> {
+        match package.requirement() {
+            Requirement::Path(path) => Some(pbxproj::normalize(&self.root.src_root().join(path))),
+            _ => package.repository_url().map(|url| {
+                self.packages
+                    .join("checkouts")
+                    .join(pbxproj::package_identity(url))
+            }),
+        }
     }
 
     /// The objects of a package's build, minus the targets an earlier
@@ -2390,6 +2581,9 @@ impl<'a> Context<'a> {
             None,
             &mut targets,
         );
+        // The native build system's objects: the triple's directory, in the
+        // configuration's, in each target's build directory.
+        collect_objects(&scratch.join(toolchain::IOS_TRIPLE), None, &mut targets);
         for (target, objects) in targets {
             if built.insert(target) {
                 out.extend(objects);
@@ -2465,12 +2659,13 @@ impl<'a> Context<'a> {
             self.unify_pins(&root, &scratch);
         }
         // A package's dependencies are checked out under its scratch, and
-        // the package's build spawns the tools from those roots too.
-        if root.starts_with(&self.packages) {
-            if let Ok(nested) = std::fs::read_dir(scratch.join("checkouts")) {
-                for checkout in nested.flatten() {
-                    resourcetools::install(&checkout.path(), &exe)?;
-                }
+        // the package's build spawns the tools from those roots too. The
+        // scratch lives in the build's own tree, so it is armed for every
+        // root - a workspace's own package, with its dependencies checked
+        // out under its scratch, included.
+        if let Ok(nested) = std::fs::read_dir(scratch.join("checkouts")) {
+            for checkout in nested.flatten() {
+                resourcetools::install(&checkout.path(), &exe)?;
             }
         }
         let swift = toolchain::swift_binary()?;
@@ -2493,6 +2688,15 @@ impl<'a> Context<'a> {
                 .arg(&scratch)
                 .arg("--product")
                 .arg(name);
+            // SwiftBuild 6.4 registers one node for a target's objects at
+            // two paths, so every build of a package's product stops at
+            // "Multiple commands produce .../<Target>.build/Objects-normal/
+            // arm64/<File>.o" - for every package shape, with fresh scratch
+            // and with the caching, parallelism, and service knobs turned
+            // off. The native engine has no such duplicate: it writes the
+            // same objects under the triple's directory, whose layout the
+            // product, module map, and object scans read beside SwiftBuild's.
+            cmd.arg("--build-system").arg("native");
             cmd.current_dir(&root);
             // An inherited macOS SDKROOT makes the driver pick the wrong target.
             cmd.env_remove("SDKROOT");
@@ -3480,12 +3684,34 @@ impl<'a> Context<'a> {
             ("CPPFLAGS".to_owned(), cflags),
             ("LDFLAGS".to_owned(), ldflags),
             ("HOSTCC".to_owned(), "cc".to_owned()),
+            // A CMake a script configures cross-compiles for this build's
+            // device, the way a macOS host's CMake builds it natively. The
+            // script that isolates its host-tool build with `env -i` drops
+            // this name, and the clang shim answers it for the machine.
+            (
+                "CMAKE_TOOLCHAIN_FILE".to_owned(),
+                self.bin
+                    .join("ios.toolchain.cmake")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             (
                 "SWIFT_EXEC".to_owned(),
                 self.tools.swiftc.to_string_lossy().into_owned(),
             ),
         ] {
             env.insert(key, value);
+        }
+        // A script's tool that loads the toolchain's sourcekit - SwiftLint
+        // among them - asks for this name first. The host carries no
+        // swiftenv, the toolchain's libraries sit beside the driver rather
+        // than in /usr/lib, and the `swift` a script runs is this build's
+        // shim, so the library's own name is the one answer that holds.
+        if let Some(usr) = self.tools.toolchain_bin.parent() {
+            env.insert(
+                "LINUX_SOURCEKIT_LIB_PATH".to_owned(),
+                usr.join("lib").to_string_lossy().into_owned(),
+            );
         }
         env
     }
@@ -3502,6 +3728,14 @@ impl<'a> Context<'a> {
             &self.bin,
         );
         write_script(&self.bin.join("xcrun"), &xcrun)?;
+        // A script's `swift` runs the host compiles of a SwiftPM package's
+        // manifest and plugin tools, and this build's SDKROOT, handed to
+        // the driver, is a sysroot they die on. The driver answers for the
+        // host without it; see `swift_shim`.
+        write_script(
+            &self.bin.join("swift"),
+            &swift_shim(&self.tools.toolchain_bin),
+        )?;
         // genstrings scans code for NSLocalizedString keys and writes them
         // to a strings file. A project's script phase runs it to refresh the
         // strings file the repo keeps, and xtool carries the scan: the shim
@@ -3517,16 +3751,34 @@ impl<'a> Context<'a> {
         }
 
         // A build tool that runs a plain `clang` gets this build's compiler:
-        // the triple, the SDK and the linker.
+        // the triple, the SDK and the linker. The bundle's macOS SDK is the
+        // name a script's own `xcrun --sdk macosx` answers, and the ask the
+        // shim reads to compile for the machine; see `clang_shim`.
+        let mac_sdk = self
+            .sdk
+            .bundle
+            .join("Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
+        let mac_sdk = mac_sdk.is_dir().then_some(mac_sdk);
         for name in ["clang", "clang++"] {
             let script = clang_shim(
                 &self.tools.toolchain_bin.join(name),
                 &self.triple,
                 &self.sdk.sdk,
                 self.sdk.linker.as_deref(),
+                mac_sdk.as_deref(),
             );
             write_script(&self.bin.join(name), &script)?;
         }
+        // A CMake a script configures builds for this build's device, the
+        // way a macOS host's CMake builds it natively; see `cmake_toolchain`.
+        let toolchain = cmake_toolchain(
+            &self.arch,
+            &self.sdk.sdk,
+            &self.bin.join("clang"),
+            &self.bin.join("clang++"),
+        );
+        std::fs::write(self.bin.join("ios.toolchain.cmake"), toolchain)
+            .map_err(|e| Error::msg(format!("cannot write the CMake toolchain: {e}")))?;
         // The archiver and index builder under the names a cross file uses.
         for (name, real) in [("ar", "llvm-ar"), ("ranlib", "llvm-ranlib")] {
             let tool = self.tools.toolchain_bin.join(real);
@@ -5079,16 +5331,33 @@ fn host_tool_paths(script: &str, bin: &Path) -> String {
 
 /// The host linker cannot link Mach-O, so name the SDK linker on link jobs.
 /// Compile-only probes must not receive -fuse-ld under -Werror.
-fn clang_shim(compiler: &Path, triple: &str, sdk: &Path, linker: Option<&Path>) -> String {
+fn clang_shim(
+    compiler: &Path,
+    triple: &str,
+    sdk: &Path,
+    linker: Option<&Path>,
+    mac_sdk: Option<&Path>,
+) -> String {
     let base = format!(
         "{} -target {triple} -isysroot {}",
         quote(compiler),
         quote(sdk)
     );
+    // The host rule, first: a macOS `SDKROOT` with no toolchain file is the
+    // script's own host build - `env -i` drops the file the iOS build
+    // carries - so the arguments reach the toolchain's clang unchanged.
+    let host = match mac_sdk {
+        Some(mac) => format!(
+            "case \"${{SDKROOT:-}}\" in\n  {}*) if [ -z \"${{CMAKE_TOOLCHAIN_FILE:-}}\" ]; then exec {} \"$@\"; fi ;;\nesac\n",
+            quote(mac),
+            quote(compiler)
+        ),
+        None => String::new(),
+    };
     match linker {
         Some(linker) => format!(
             r#"#!/bin/sh
-for argument in "$@"; do
+{host}for argument in "$@"; do
   case "$argument" in
     -c|-E|-S|-M|-MM|-fsyntax-only|--print-search-dirs|'-###') compile=1; break;;
   esac
@@ -5101,8 +5370,48 @@ exec {base} -fuse-ld={linker} "$@"
             base = base,
             linker = quote(linker),
         ),
-        None => format!("#!/bin/sh\nexec {base} \"$@\"\n"),
+        None => format!("#!/bin/sh\n{host}exec {base} \"$@\"\n"),
     }
+}
+
+/// CMake's toolchain file for a script's iOS build. On macOS, CMake is
+/// native to the platform a script builds, so a project's Apple branches —
+/// hermes' Intl implementation, boost-context's asm selection — answer for
+/// the device. Here the host is Linux, and CMake configures for the host:
+/// it compiles boost's x86_64 sysv_elf asm for iOS and hermes' host ICU
+/// implementation, whose headers no Apple SDK carries. The file names the
+/// device, so CMake configures a cross build: the probes compile without
+/// running, and the SDK's own headers answer the compiles. A script that
+/// isolates its host-tool build with `env -i` — a JavaScript engine's pod
+/// script builds `hermesc` that way — drops this name and compiles for the
+/// machine, as Xcode's scripts build a host tool with the host's compiler.
+fn cmake_toolchain(arch: &str, sdk: &Path, clang: &Path, cxx: &Path) -> String {
+    format!(
+        "set(CMAKE_SYSTEM_NAME iOS)\n\
+         set(CMAKE_SYSTEM_PROCESSOR {arch})\n\
+         set(CMAKE_OSX_SYSROOT {})\n\
+         set(CMAKE_OSX_ARCHITECTURES {arch})\n\
+         set(CMAKE_C_COMPILER {})\n\
+         set(CMAKE_CXX_COMPILER {})\n\
+         set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)\n",
+        quote(sdk),
+        quote(clang),
+        quote(cxx)
+    )
+}
+
+/// The `swift` a script runs: the toolchain's driver, with the build's
+/// SDKROOT dropped. A script runs in the build's own environment, where
+/// SDKROOT names the SDK, and a `swift` under it hands that sysroot to
+/// the host compiles of a SwiftPM package's manifest and plugin tools:
+/// the iOS SDK's headers answer "architecture not supported" to an x86
+/// compile, and the manifest's C module dies with them (measured on a
+/// SwiftLint phase that pins SDKROOT to `xcrun --show-sdk-path` itself).
+/// The driver answers for the host without it, and SDKROOT stays with
+/// the scripts that read it.
+fn swift_shim(toolchain: &Path) -> String {
+    let swift = quote(&toolchain.join("swift"));
+    format!("#!/bin/sh\nunset SDKROOT\nexec {swift} \"$@\"\n")
 }
 
 /// Quote a path for a shell script written by this build.
@@ -5265,8 +5574,10 @@ fn collect_objects(dir: &Path, target: Option<&str>, out: &mut BTreeMap<String, 
             // targets share the `-t` suffix, so the suffix alone cannot
             // answer: StoreSwift's code reaches the app's link nowhere
             // else, and a directory left by a previous build's test run
-            // must not leak into this build's link.
-            if name.ends_with("Tests-t.build") {
+            // must not leak into this build's link. The native build
+            // system names a test target's directory by the target's name
+            // alone, so its suffix answers there.
+            if name.ends_with("Tests-t.build") || name.ends_with("Tests.build") {
                 continue;
             }
             // The directory that names a target owns the objects under it:
@@ -5591,6 +5902,17 @@ mod tests {
     use super::*;
     use crate::pbxproj::copy_destination;
     use crate::plistx::dict_of;
+
+    #[test]
+    fn the_swift_shim_keeps_the_sdkroot_away_from_the_driver() {
+        let shim = swift_shim(Path::new("/toolchain/bin"));
+        assert!(shim.starts_with("#!/bin/sh"), "{shim}");
+        assert!(shim.contains("unset SDKROOT"), "{shim}");
+        assert!(
+            shim.contains("exec '/toolchain/bin/swift' \"$@\""),
+            "{shim}"
+        );
+    }
 
     #[test]
     fn an_xcodebuild_command_plans_a_project_build() {
@@ -6239,6 +6561,7 @@ mod tests {
             "arm64-apple-ios11.0",
             Path::new("/sdk"),
             Some(Path::new("/toolset/bin/ld64.lld")),
+            None,
         );
         let base = "exec '/tc/bin/clang' -target arm64-apple-ios11.0 -isysroot '/sdk'";
         // Linking names the linker, compiling does not.
@@ -6248,8 +6571,76 @@ mod tests {
         );
         assert!(shim.contains(&format!("{base} \"$@\"")), "{shim}");
 
-        let plain = clang_shim(Path::new("/tc/bin/clang"), "t", Path::new("/sdk"), None);
+        let plain = clang_shim(
+            Path::new("/tc/bin/clang"),
+            "t",
+            Path::new("/sdk"),
+            None,
+            None,
+        );
         assert!(!plain.contains("-fuse-ld"), "{plain}");
+    }
+
+    #[test]
+    fn the_shim_builds_for_the_machine_when_the_script_asks_for_the_macos_sdk() {
+        let root = tempfile::tempdir().unwrap();
+        // The toolchain's clang, answering with the arguments it was given.
+        let host = root.path().join("clang");
+        write_script(&host, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        let file = root.path().join("clang-shim");
+        let script = clang_shim(
+            &host,
+            "arm64-apple-ios17.0",
+            Path::new("/iPhone.sdk"),
+            None,
+            Some(Path::new("/bundle/MacOSX.sdk")),
+        );
+        write_script(&file, &script).unwrap();
+        let run = |env: [(&str, &str); 2]| {
+            let mut cmd = Command::new(&file);
+            cmd.arg("-c").arg("x.c");
+            for (key, value) in env {
+                cmd.env(key, value);
+            }
+            String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned()
+        };
+        // A macOS SDKROOT with no toolchain file is the script's own host
+        // build: the toolchain's clang sees the arguments unchanged.
+        let native = run([
+            ("SDKROOT", "/bundle/MacOSX.sdk"),
+            ("CMAKE_TOOLCHAIN_FILE", ""),
+        ]);
+        assert_eq!(native, "-c\nx.c\n", "script:\n{script}\nout: {native}");
+        // The build's own SDKROOT, and the macOS name under the build's
+        // toolchain file, keep the target and sysroot baked in.
+        let target = run([("SDKROOT", "iphoneos"), ("CMAKE_TOOLCHAIN_FILE", "")]);
+        assert!(target.contains("-isysroot '/iPhone.sdk'"), "{target}");
+        let cross = run([
+            ("SDKROOT", "/bundle/MacOSX.sdk"),
+            ("CMAKE_TOOLCHAIN_FILE", "/bin/ios.toolchain.cmake"),
+        ]);
+        assert!(cross.contains("-target arm64-apple-ios17.0"), "{cross}");
+    }
+
+    #[test]
+    fn the_cmake_toolchain_names_the_device_for_a_script_s_cross_build() {
+        let file = cmake_toolchain(
+            "arm64",
+            Path::new("/iPhone.sdk"),
+            Path::new("/bin/clang"),
+            Path::new("/bin/clang++"),
+        );
+        for line in [
+            "set(CMAKE_SYSTEM_NAME iOS)",
+            "set(CMAKE_SYSTEM_PROCESSOR arm64)",
+            "set(CMAKE_OSX_SYSROOT '/iPhone.sdk')",
+            "set(CMAKE_OSX_ARCHITECTURES arm64)",
+            "set(CMAKE_C_COMPILER '/bin/clang')",
+            "set(CMAKE_CXX_COMPILER '/bin/clang++')",
+            "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)",
+        ] {
+            assert!(file.contains(line), "{file}");
+        }
     }
 
     #[test]
@@ -6268,6 +6659,7 @@ mod tests {
                 "arm64-apple-ios17.0",
                 Path::new("/iPhone SDK"),
                 Some(Path::new("/ios/ld")),
+                None,
             ),
         )
         .unwrap();

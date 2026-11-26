@@ -1,354 +1,290 @@
-# xtool
+# xtool (Rust)
 
-Build, sign, package and deploy iOS apps from Linux. No Xcode, no macOS, no Docker.
+An experimental, Linux-first toolkit for building, signing, packaging and deploying
+iOS apps. This repository contains the `xtool` CLI and the `xkit` Rust library,
+based on the Swift [xtool project](https://github.com/xtool-org/xtool).
 
-`xtool` is a command-line toolchain plus a Rust library (`xkit`). It compiles a
-SwiftPM package for `arm64-apple-ios`, assembles a `.app` bundle, writes an
-`.ipa`, talks to Apple's developer services for certificates, devices, bundle
-identifiers and provisioning profiles, and installs and launches apps on a
-physically attached iPhone over usbmuxd.
+The main target is `arm64-apple-ios` on a physical device. There are SwiftPM and
+Xcode-project build paths, Rust implementations of several Apple resource tools,
+and device communication through usbmuxd. This is a work in progress, with
+compatibility established for specific projects and devices rather than all of
+Xcode's behavior.
 
-It is a clean-room Rust port of [Xtool](https://github.com/xtool-org/xtool),
-which is written in Swift.
+## AI disclosure
 
-## What works today
+This project is developed with AI assistance, including code, tests and
+documentation. AI-generated output is part of the implementation. Passing tests
+and successful builds establish only the behavior they exercise; they do not
+establish complete compatibility with Apple's tools or protocols. The validation
+notes linked below describe the device checks and the gaps found so far.
 
-| Area | State |
+## Current state (2026-11-07)
+
+| Area | Implemented scope and evidence |
 | --- | --- |
-| `swift build` for iOS through a Swift SDK | works |
-| `Info.plist` generation, `.app` assembly, `.ipa` writing | works |
-| Apple ID sign-in (Grand Slam SRP-6a, 2FA by SMS or trusted device) | works |
-| App Store Connect API (ES256 JWT) and the legacy portal (anisette) | works |
-| Teams, certificates, devices, bundle ids, provisioning profiles | works |
-| Device enumeration, pairing, lockdown sessions over TLS | works |
-| File transfer (AFC), signed install/uninstall, CoreDevice launch | device verified |
-| Personalized developer image mounting, developer-mode status | device verified |
-| Debugger attach and local LLDB forwarding | works |
-| Mach-O code signing: SuperBlob, code directory, CMS, nested code | works |
-| Provisioning on sign: device, certificate, App ID, profile, `XTL-` ids | works |
-| App extensions: built, packed into `PlugIns/`, signed under their own ids | works |
-| Darwin SDK builder: toolset from the machine's tools, filtered Xcode tree, artifact bundle | works |
-| Unpacking Apple's `.xip` installers (`xar` → `pbzx` → LZMA → cpio) | works |
+| SwiftPM apps | Build with a Linux Swift toolchain and a Darwin Swift SDK; assemble `.app` bundles and `.ipa` archives, including resources, frameworks and app extensions. |
+| Xcode projects | Read `.xcodeproj` and `.xcworkspace` files, expand build settings and xcconfigs, build target dependencies, compile Swift/C-family sources, and run script phases. CocoaPods workspace support is present; compatibility depends on the project and its tools. |
+| Signing and provisioning | Mach-O signing, nested code, entitlements, development certificates, device registration, App IDs, capabilities and profiles. A personal-team build/sign/install workflow is recorded in [device validation](docs/DEVICE_WORKFLOW.md). Apple account and team restrictions still apply. |
+| Authentication | Apple Account login with trusted-device or SMS 2FA, plus App Store Connect API keys. Account login needs a separately configured anisette provider; see below. |
+| Physical devices | Enumeration, pairing, file transfer, app listing, installation, uninstall, launch, console capture, logs and crash-report commands. The recorded end-to-end validation used a USB iPhone 13 running iOS 27.0. |
+| Developer images and debugging | Classic and personalized image mounting, CoreDevice launch, register reads, LLDB forwarding and system-symbol downloads. Fresh [device checks](docs/DEBUGGER_VALIDATION.md) passed source breakpoints, stepping, variables, registers, backtraces and C expressions; Swift expressions failed on the tested setup. |
+| SDK management | Extract an Xcode `.xip` or use an unpacked `Xcode.app`, construct and install a Darwin Swift SDK using the host's tools, and import/select platform SDK versions. |
+| Asset catalogs | Write `Assets.car`, generate app icons and publish PNG resources as a runtime compatibility path. SpriteKit image loading was device-tested; file-backed catalog lookup remains incomplete. See [resource validation](docs/RESOURCE_VALIDATION.md). |
+| Storyboards and XIBs | Emit `.storyboardc` and `.nib` files with UIKit object graphs. Startup, layout, controls, segues and light/dark appearance were checked on one UIKit app. See [storyboard validation](docs/STORYBOARD_VALIDATION.md). |
+| Metal | Compile a subset of Metal Shading Language to AIR and package `.metallib` archives. Format tests and a build integration test exist; full compiler and GPU runtime compatibility are not established. |
+| Build-script tools | Compatibility commands for `xcodebuild`, `xcrun`, `xcode-select`, `sw_vers`, `plistbuddy`, `mig` and resource tools. These implement selected behavior, not the entire Apple command surface. |
+
+## Known limits
+
+- **Xcode compatibility is partial.** The `xcodebuild` frontend supports building,
+  cleaning, listing, showing settings and an `archive` action that writes an IPA.
+  It does not produce a full Xcode `.xcarchive` or implement Xcode's test/export
+  workflow. Command-line build-setting overrides such as `SETTING=value` are
+  rejected.
+- **No simulator runtime on Linux.** The Xcode-project frontend builds arm64
+  iPhoneOS targets. Importing a simulator or macOS SDK does not provide a runtime
+  or establish a supported build-and-run workflow for those platforms.
+- **SwiftPM app metadata has limits.** `dev build` generates the main app's
+  Info.plist; the schema's `infoPath` is currently used for generated editor
+  projects, not to replace that build output. Extensions read their own plist,
+  and the Xcode-project build path reads the project's plist.
+- **Resource compiler coverage is limited.** Asset catalogs currently export
+  default-appearance PNGs because UIKit's file-backed lookup of the generated
+  catalog still has interoperability problems. Dynamic image appearances,
+  texture atlases, non-PNG image formats and other rendition types are not
+  established by the existing validation. Storyboard validation covers the
+  classes and properties exercised by the documented app.
+- **Metal is experimental.** Unsupported language constructs fail compilation.
+  The archive writer still uses SHA-256 in place of Apple's unresolved module
+  hash and does not implement the complete name-pool serialization or fat
+  per-GPU-family archives. Producing a file is not evidence that a device's GPU
+  accepts every generated shader.
+- **Apple services are external dependencies.** Login, provisioning and device
+  services use behavior that can change independently of this repository.
+  Anisette setup is separate, and free-team capabilities and installation limits
+  are enforced by Apple.
+- **Debugging depends on the host LLDB and device state.** Developer Mode, profile
+  trust and a matching mounted developer image are prerequisites. The documented
+  Linux LLDB setup has version-specific workarounds; downloading system symbols
+  requires many gigabytes. In the latest check, Swift expressions failed with
+  SDK/standard-library errors, although source debugging and C expressions
+  worked. `profile list` also failed with a `misagent` rejection. See the
+  [latest results](docs/DEBUGGER_VALIDATION.md) and [device guide](docs/DEVICE_WORKFLOW.md).
 
 ## Requirements
 
-- Linux. Built and tested on Arch Linux.
-- A Rust toolchain (workspace edition 2021, `rust-version = 1.85`).
-- A Swift toolchain with Swift SDK support (`swift --version`, `swift sdk list`)
-  to compile iOS binaries. `xkit` shells out to `swift`; it does not embed a
-  compiler.
-- `lld` that links Mach-O, found as `ld64.lld` on `PATH`, for the SDK's
-  links. The `ld64.lld` beside a Swift toolchain is built for ELF and refuses
-  an Apple link; your distribution's is not (Arch, Fedora: `lld`).
-  `XTOOL_LLD_MACHO` names a linker directly. `xtool sdk build` assembles its
-  toolset from these tools and downloads nothing.
-- `usbmuxd` running, listening on `/var/run/usbmuxd`, and your user in the
-  group that may open the socket (usually `usbmux`).
-- Network access to `gsa.apple.com`, for sign-in and for the built-in anisette
-  provider: it provisions this machine once — anonymously, no Apple ID — and
-  mints the one-time passwords Grand Slam and the legacy portal ask for. It
-  runs Apple's own attestation code (`libstoreservicescore.so` +
-  `libCoreADI.so`, from Apple's public download) in-process, fetched on first
-  use. `XTOOL_ANISETTE_URL` hands the job to an anisette server instead;
-  `XTOOL_ANISETTE_LIBS` names a directory that already holds both libraries.
-  Grand Slam's certificate chain is signed with SHA-1, which rustls refuses,
-  so it is verified through the system OpenSSL with Apple's public roots added;
-  every other connection stays on rustls.
+For building the Rust CLI:
 
-For current Apple ID login on Linux, configure the
-[local macOS ADI helper](docs/LOCAL_ANISETTE.md). Apple's service currently
-rejects the in-process Android provider during login even though it can still
-provision and generate OTPs. The saved helper configuration is shared by login
-and signing requests. Accounts without a trusted Apple device use
-`xtool auth login --sms`.
+- Linux; development and device validation have been done on Arch Linux.
+- Rust and Cargo. The workspace declares edition 2021 and `rust-version = 1.85`;
+  a current stable toolchain is recommended.
+- A host C build toolchain, OpenSSL development libraries and `pkg-config` for
+  the Rust OpenSSL dependency.
 
-No libimobiledevice, no libimobiledevice-glue: the usbmuxd, lockdownd, AFC,
-installation_proxy, mobile_image_mounter, misagent and debugserver protocols are
-implemented in Rust in `crates/xkit/src/mobdev/`. The only FFI in the port is
-the built-in anisette provider, which is Apple's attestation code and exists in
-Apple's binaries alone.
+For compiling iOS apps:
 
-## Quick start
+- A Linux Swift toolchain with Swift SDK support (`swift sdk list`), including
+  `swiftc`, clang and LLVM archive tools. xtool invokes these compilers.
+- A Mach-O-capable `ld64.lld`, normally supplied by your distribution's `lld`
+  package. The SDK builder probes the linker; set `XTOOL_LLD_MACHO` to choose one
+  explicitly if the toolchain's bundled linker is unsuitable.
+- Your own Apple Xcode `.xip` or unpacked `Xcode.app`, providing the SDK headers,
+  frameworks and runtime libraries. SDK construction uses local inputs and
+  host tools; it does not download Xcode or a compiler toolchain. Allow ample
+  disk space for extraction and the SDK bundle.
+
+For signing and device work:
+
+- An Apple Account or an appropriate App Store Connect API key. API-key mode
+  requires paid Developer Program access and suitable permissions.
+- For Apple Account authentication, an anisette provider configured as described
+  in [local anisette setup](docs/LOCAL_ANISETTE.md). The local option requires
+  Python 3.11+, Bubblewrap, a separately built ADI server, the supported
+  Apple-signed `adid` binary and an already provisioned identity. xtool does
+  **not** include an automatic in-process anisette provider. External servers
+  and command providers are also supported.
+- `usbmuxd`, permission to access its socket and pairing-record directory, and a
+  paired device. Launch/debugging on modern iOS additionally needs Developer
+  Mode, developer-profile trust and a personalized developer image. The Rust
+  device protocol implementation uses usbmuxd without linking libimobiledevice.
+
+## Build and setup
 
 ```sh
-cargo build --release
-target/release/xtool --help
+cargo build --release --locked
+./target/release/xtool --help
 
-# Check the toolchain, SDK, usbmuxd and credentials
-target/release/xtool setup
+# Optional: install the CLI from this checkout so the commands below are on PATH.
+cargo install --path crates/xtool --locked
 
-# Sign in (Apple ID with 2FA, or an App Store Connect API key)
-target/release/xtool auth login
-target/release/xtool auth login --sms  # accounts with SMS verification only
-target/release/xtool auth login --key AuthKey_XXXXXXXXXX.p8 --issuer <issuer> --key-id <key-id>
+# Check the host toolchain, SDK, usbmuxd and saved credentials.
+xtool setup
 
-# Build and install the Darwin Swift SDK from an Xcode installer
-# (an unpacked Xcode.app works too, and --slim uses less disk space)
-target/release/xtool sdk install /path/to/Xcode_26.xip
+# Build and install the Darwin Swift SDK from your Xcode archive.
+xtool sdk install /path/to/Xcode.xip
+# Alternatively: xtool sdk install /path/to/Xcode.app
+# --slim reduces disk use, but slim SDKs cannot be updated in place.
 
-# New project, build, install, launch
-target/release/xtool new Hello
+# Configure anisette first for Apple Account login; see docs/LOCAL_ANISETTE.md.
+xtool auth login
+# For SMS-only verification: xtool auth login --sms
+
+# Or use an App Store Connect API key instead of an account login:
+# xtool auth login --key /path/to/AuthKey.p8 --issuer ISSUER_ID --key-id KEY_ID
+
+xtool devices --no-wait
+xtool ddi status
+```
+
+A setup diagnostic is not a complete device readiness check. If no developer
+image is mounted, follow [the developer-image instructions](docs/DEVICE_WORKFLOW.md#developer-image)
+before launch or debugging. The image assets are separate from the SDK install.
+
+## Build an app
+
+For a new SwiftPM project:
+
+```sh
+xtool new Hello
 cd Hello
-target/release/xtool dev build --ipa
-target/release/xtool devices
-target/release/xtool install xtool/Hello.ipa
-target/release/xtool launch com.example.Hello
+xtool dev build --ipa        # Build and package; no development signing requested.
+xtool dev run                # Build, sign as needed, and install on a device.
 ```
 
-## Commands
+`dev run` installs the app; launch it separately. SwiftPM app scaffolds declare a
+library product, which xtool links into a generated executable package.
+`dev build` writes `xtool/Hello.app`; `--ipa` also writes `xtool/Hello.ipa`.
+Use `xtool dev build --sign --ipa` to request a development-signed archive.
 
-```
-xtool setup                       check toolchain, SDK, usbmuxd, credentials
-xtool install-links [--remove]    put the Xcode tool names on PATH beside xtool
-xtool auth login|logout|status    Apple ID, or an App Store Connect API key
-xtool sdk install|update|remove|build|status|list
-                                  build and manage the Darwin Swift SDK
-xtool new [name]                  create a SwiftPM iOS project
-xtool dev build|run|build-server  build (and package) / build+install / editor build server
-xtool dev generate-xcode-project  write the Xcode project an editor opens
-xtool project list|info|build [path]   read and build a real .xcodeproj
-xtool xcodebuild -project <proj> [-scheme <s>] <action>
-                                  build an .xcodeproj, as xcodebuild
-xtool xcrun [-sdk <sdk>] [--find <tool>] <tool> [args…]
-                                  run an Xcode tool by name, as xcrun
-xtool devices [--usb|--network] [--no-wait]
-xtool install <path.ipa|.app>     upload through AFC and install
-xtool uninstall <bundleID>
-xtool launch <bundleID> [args…]   launch through CoreDevice on iOS 17+
-xtool debug attach <pid>         read ARM64 registers and detach
-xtool debug server --launch <bundleID> [--port 12345]
-xtool debug server --attach <pid> [--port 12345]
-xtool ds teams|certificates|identifiers|devices|register|profiles|anisette
-xtool ddi status|mount|mount-personalized|unmount
-xtool profile list|install|remove provisioning profiles on the device
-xtool unpair [--udid <udid>]      forget this computer's pairing record
+For an existing Xcode project or workspace:
+
+```sh
+xtool project list /path/to/App.xcodeproj
+xtool project info /path/to/App.xcodeproj
+xtool project build /path/to/App.xcodeproj --configuration Debug --sign --ipa --install
+
+# Workspace selection follows the named scheme.
+xtool xcodebuild -workspace /path/to/App.xcworkspace -scheme App build
 ```
 
-Like upstream, `xtool auth`, `xtool sdk` and `xtool dev` run `login`, `install`
-and `run` when the subcommand is left off.
+Inspect the installed bundle identifier before launching:
 
-`cargo install` installs the single `xtool` binary, and `xtool install-links`
-puts the Xcode tools xtool implements on `PATH` as links beside it —
-`xcodebuild`, `actool`, `metal`, `metallib`, `ibtool`, `mig`, `xcstringstool`,
-`xcrun`, `xcode-select`, `sw_vers`, `plistbuddy` — each answering the way
-`xtool <tool>` does, so a build script that runs
-`xcodebuild -project App.xcodeproj` runs xtool's build.
-`xcrun` carries `-sdk`, `--find`, the SDK answers and the tool run: `xcrun
--sdk iphoneos actool …` compiles, `xcrun --find xcodebuild` answers the link
-beside it — a path a script can run — and a tool xtool does not implement —
-`clang`, `swiftc`,
-`libtool` — is resolved beside the Swift driver and run there, so a script that
-builds with `xcrun clang` and `$(xcrun --show-sdk-path --sdk iphoneos)` builds
-here too. clang runs carry the toolchain's defaults: the `-sdk` named becomes
-clang's `-target` and `-isysroot`, with the SDK's own linker at the link, so
-`xcrun clang -dynamiclib` writes a Mach-O slice, not a host binary.
+```sh
+xtool apps
+xtool launch INSTALLED_BUNDLE_ID
+# Capture startup stdout/stderr instead:
+xtool launch --console INSTALLED_BUNDLE_ID
+```
 
-`xcode-select` is available both as a standalone command and as
-`xtool xcode-select`. It accepts `-p`/`--print-path`, `-s`/`--switch <path>`,
-`-r`/`--reset`, and help/version queries. A path may name an `Xcode.app`,
-a Darwin SDK bundle, or its developer directory. Selection is saved per user
-in `$XTOOL_HOME/developer-directory.json`; `DEVELOPER_DIR` takes precedence.
-Reset removes that saved selection, restoring the installed Darwin SDK default.
-`--install` directs callers to `xtool sdk install <Xcode.xip>`.
+Personal-team provisioning can rewrite the identifier to
+`XTL-<team>.<original-id>`. Use the identifier reported by `xtool apps`, including
+that prefix. To install an existing bundle/archive, use `xtool install App.app`
+or `xtool install App.ipa`; it must already have a valid device signature and
+profile. Packaging an IPA alone does not make it installable.
 
-The selected tree supplies SDK roots for `xcrun` and Xcode-project builds;
-build scripts receive the same `DEVELOPER_DIR` and `xcode-select` command.
-The Linux cross-toolset and runtime overlays still come from the installed
-Darwin Swift SDK. SwiftPM's SDK registration and SDK version pool remain
-managed by `xtool sdk`.
+## Commands and editor integration
 
-`sw_vers` and `xtool sw_vers` report the host's product name, version and
-build using the familiar no-argument output or `-productName`,
-`-productVersion`, `-buildVersion` and `-productVersionExtra`. On macOS these
-come from the system's `SystemVersion.plist`. On Linux, the name/version come
-from `os-release`, with `BUILD_ID` or the kernel release providing the build.
-Rolling releases can use `BUILD_ID` as their version. Set
-`XTOOL_SYSTEM_VERSION_PLIST=/path/to/SystemVersion.plist` to explicitly provide
-Apple-style metadata to compatibility scripts. Target SDK versions are not
-reported as host OS versions. Both host commands are available on build-script
-`PATH` and through `xcrun`.
+Use `xtool --help` and `xtool <command> --help` for the current command surface.
+The main groups are `auth`, `sdk`, `dev`, `project`, `ds`, `ddi`, `debug`,
+`profile`, `crash` and `symbols`. Device commands also include `devices`, `apps`,
+`install`, `uninstall`, `launch`, `logs`, `tunnel`, `rsd` and `unpair`.
+`auth`, `sdk` and `dev` default to `login`, `install` and `run` respectively.
 
-`dev build` writes `./xtool/<Product>.app`, and `--ipa` writes
-`./xtool/<Product>.ipa` beside it, matching upstream's layout. `dev run` zips to
-a scratch file that the install consumes, so nothing extra lands in the project.
-`dev generate-xcode-project` writes the project an editor opens: the plan's
-products get one target each, with the schema's `xtool:` ids, under
-`xtool/.xtool-tmp`, and the `.xcworkspace` lands beside the package. Object ids
-come from XcodeProj's reference generator, so the same plan writes the same
-bytes. It is an editor's view of the plan, not a build recipe: the build stays
-SwiftPM's.
+The installation produces one binary. `xtool install-links` adds these tool-name
+symlinks beside it:
 
-`project` reads the other direction: a `.xcodeproj` written by Xcode, from its
-OpenStep-format `project.pbxproj`. `project list` prints the project's targets,
-configurations and schemes; `project info` prints one target's build settings
-as a build would see them — the project settings, the configuration's xcconfig
-and the target's own settings merged in that order, `$(inherited)` pulling each
-layer into the one above it, `$(VAR)` expanded against the result. Targets,
-phases, build files and file references are walked the way Xcode walks them, so
-`SOURCE_ROOT`, `SDKROOT` and group-relative paths resolve to real files.
+```text
+actool  cc  ibtool  metal  metallib  mig  plistbuddy
+xcodebuild  xcstringstool  xcrun  xcode-select  sw_vers
+```
 
-`project build` compiles and links the app target and assembles its `.app`:
-clang compiles the C-family sources, swiftc compiles every Swift source as one
-module and links the binary together with those objects and the target's
-frameworks, and the bundle carries the project's own Info.plist (its `$(VAR)`
-settings expanded), its resources and its entitlements. `--sign` provisions and
-signs the bundle and `--install` puts it on a device, as `dev` does for SwiftPM
-projects.
+Each link runs the corresponding `xtool <tool>` command. `xtool install-links
+--remove` removes links to this binary. `xcrun` can also resolve tools in the
+Swift toolchain and supplies SDK defaults for supported compiler invocations.
 
-A CocoaPods project opens as the workspace it is built as: `project build
-App.xcworkspace`, and `xcodebuild -workspace App.xcworkspace -scheme App`,
-build the app project the scheme names, and the `Pods` project the workspace
-lists beside it opens with the build — its pods compile as the app's
-dependencies, and the app's `Pods-App` xcconfig reaches the build as the
-project's own settings.
+`xcode-select` persists a per-user developer-directory selection;
+`DEVELOPER_DIR` overrides it. `sw_vers` reports the host OS, so Linux reports
+Linux metadata unless `XTOOL_SYSTEM_VERSION_PLIST` supplies an explicit plist.
 
-See [device signing and debugging](docs/DEVICE_WORKFLOW.md) for the verified
-iOS device workflow, developer profile trust, personalized image assets and
-LLDB connection commands.
-
-Three Xcode build tools have no Linux equivalent, so a bundle that needs them
-hears it as a build warning, never as a silent gap: an asset catalog is not
-compiled (there is no `actool`; the app icon is extracted as a PNG), a
-storyboard or XIB is not compiled (there is no `ibtool`), and `.metal` sources
-are not compiled.
-
-Project settings come from `xtool.yml` in the working directory (`version`,
-`orgID`/`orgId`, `bundleID`/`bundleId`, `product`, `iconPath`, `resources`,
-`extensions`, `skipLSP`); the bundle id defaults to `<orgID>.<product>`.
-Each `extensions` entry names a SwiftPM product, its own Info.plist and entitlements file;
-the extension is built, packed as `PlugIns/<name>.appex`, and signed with its own id.
-
-SwiftPM has no iOS app product type, so a project declares its app as a
-*library* product — that is what `xtool new` scaffolds. `dev build` generates a
-throwaway package at `xtool/.xtool-tmp` whose single executable target links the
-app library (its only source is an empty C file; the `@main` struct comes from
-the library), builds it with `--scratch-path .build`, and packs the resulting
-`<Product>-App` binary as `<Product>`.
-
-Device commands select a device with `-u/--udid`, or by connection type with
-`--usb` / `--network` / `--all`.
-
-## Editors
-
-`dev build` writes the config sourcekit-lsp needs to resolve an iOS build, and
-removes the one it does not: `.bsp/xtool.json`, which launches
-`xtool dev build-server`, on Swift 6.4 and later, or `.sourcekit-lsp/config.json`
-naming the Swift SDK on older toolchains. A file you wrote yourself is never
-touched, and `skipLSP: true` in `xtool.yml` turns this off.
+SwiftPM project settings live in `xtool.yml`: product/bundle identifiers,
+entitlement paths, resources, icons, extensions and `skipLSP`.
+`dev build` configures sourcekit-lsp using a build-server file on Swift 6.4+ or
+a Swift SDK configuration on older toolchains, preserving user-owned config.
+`dev generate-xcode-project` generates an editor view of the SwiftPM plan;
+SwiftPM remains responsible for that project's build.
 
 ## Configuration
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `XTOOL_HOME` | `$XDG_CONFIG_HOME/xtool` | auth token, signing identities |
-| `XTOOL_CACHE` | `$XDG_CACHE_HOME/xtool` | downloads and build artefacts |
-| `XTOOL_LOCKDOWN_DIR` | `/var/lib/lockdown` | pairing records (`<UDID>.plist`) |
-| `XTOOL_USBMUXD_SOCKET` | `/var/run/usbmuxd` | usbmuxd control socket |
-| `XTOOL_ANISETTE_URL` | unset: minted in-process | anisette server to delegate to |
-| `XTOOL_ANISETTE_COMMAND` | `$XTOOL_HOME/anisette.json`, then built-in | absolute executable providing local header JSON |
-| `XTOOL_ANISETTE_LIBS` | cached from Apple | directory already holding both attestation natives |
-| `XTOOL_CLIENT_INFO` / `XTOOL_USER_AGENT` / `XTOOL_DEVICE_ID` | the built-in machine identity | `X-MMe-Client-Info` / `User-Agent` / `X-Mme-Device-Id` |
-| `XTOOL_SWIFT` | `swift` on `PATH` | the Swift driver to run |
-| `XTOOL_LLD_MACHO` | `ld64.lld` on `PATH`, probed | the Mach-O linker the SDK's toolset links with |
-| `RUST_LOG` | `warn,xtool=info` | log filter |
+| Variable | Purpose |
+| --- | --- |
+| `XTOOL_HOME` | Persistent state, credentials and signing identities; defaults to `$XDG_CONFIG_HOME/xtool` or `~/.config/xtool` on Linux. |
+| `XTOOL_CACHE` | SDKs, cached downloads and device symbols; defaults to `$XDG_CACHE_HOME/xtool` or `~/.cache/xtool` on Linux. |
+| `XTOOL_USBMUXD_SOCKET` | usbmuxd socket; default `/var/run/usbmuxd`. |
+| `XTOOL_LOCKDOWN_DIR` | Pairing records; default `/var/lib/lockdown`. |
+| `XTOOL_ANISETTE_URL` | External anisette server; takes precedence over local providers. |
+| `XTOOL_ANISETTE_COMMAND` | Absolute provider executable; overrides the saved command/local configuration. |
+| `XTOOL_SWIFT` | Swift driver; defaults to `swift` on `PATH`. |
+| `XTOOL_LLD_MACHO` | Explicit Mach-O linker for SDK construction. |
+| `XTOOL_LLDB` | LLDB executable override; see the device guide for toolchain/runtime selection. |
+| `DEVELOPER_DIR` | Override the saved developer-directory selection. |
+| `XTOOL_SYSTEM_VERSION_PLIST` | Explicit host-version metadata for `sw_vers`. |
+| `RUST_LOG` | Logging filter; default `warn,xtool=info`. |
 
-Pairing records are written in the format usbmuxd and libimobiledevice use, so
-a device paired by `xtool` is usable by other tools and vice versa.
+Anisette's persistent local configuration is `$XTOOL_HOME/anisette.json`.
+See [the provider guide](docs/LOCAL_ANISETTE.md) for binary pins, provisioning
+state and command-provider requirements. The removed `XTOOL_ANISETTE_LIBS`
+configuration is not supported.
 
-## Status: what is not implemented
-
-- **Provisioning on an Xcode session.** Signing provisions (certificate, App ID,
-  capabilities, profile) when an App Store Connect API key is in use. The legacy
-  `developerservices2` endpoint that an Xcode session authenticates to answers
-  reads only, so provisioning there reports that a key is required.
-- **App-group entities.** The capabilities an app's entitlements ask for are
-  registered on its App ID, as upstream does. Creating the app-group *entities*
-  themselves and attaching them to the App ID goes through the legacy
-  `addApplicationGroup`/`assignApplicationGroupToAppId` actions, which upstream
-  only reaches with an Xcode session and which this port's session client cannot
-  write to. App groups are signed as the project declares them, and a personal
-  team is held to one group, as upstream requires.
-- **Personalized developer disk images (iOS 17+)**. Only the classic
-  `LookupImage`/`ReceiveBytes`/`MountImage` flow is implemented; the
-  request-based TSS personalised flow is not — and it is not in the original
-  either. Upstream's `DDIMounter` is wrapped whole in `#if false`, is
-  referenced by no other file, and its Linux branch is
-  `fatalError("DDIMounter does not yet work on Linux")`, so upstream mounts no
-  disk image on Linux at all; the flow implemented here is the one upstream
-  never ships working.
-- No simulator support (upstream's simulator path is macOS-only). The syslog and
-  notification relays upstream declares as services are never used by its code,
-  and its heartbeat runs only when the *host* is iOS, so a Linux host has no
-  parity gap in any of the three.
-
-Upstream's groups take `list` as a default subcommand (`ds devices list`), and
-`auth login` takes `--mode key|password`; both work here, with `--key` selecting
-key mode when `--mode` is absent.
-
-Commands upstream has that this port does not: none. Commands this port has that
-upstream does not: `ddi status|mount|unmount`, `profile
-list|install|remove`, `unpair`, `ds register` — the device work upstream does
-internally during an install is exposed as commands here.
-
-## Layout
-
-```
-crates/xkit/   the library
-  gs/          Grand Slam (Apple ID): SRP-6a, 2FA, app tokens
-  gs/anisette/ the built-in provider: an ELF loader for Apple's attestation
-               natives, the ADI entry points, the provisioning handshake
-  ds/          developer services: ES256 JWT, modern + legacy portals
-  model.rs     certificates, keypairs, .mobileprovision
-  pack.rs      xtool.yml, Info.plist, .app assembly, .ipa, builder package
-  xcodeproject.rs  the .xcodeproj/.xcworkspace an editor opens
-  openstep.rs    the plain-text plist format pbxproj files are written in
-  pbxproj.rs     reading a real .xcodeproj: targets, phases, files, settings
-  toolchain.rs Swift toolchain discovery and cross-compilation
-  sdk.rs       the Darwin Swift SDK: toolset, Xcode layout, artifact bundle
-  macho.rs     Mach-O images: load commands, code signatures
-
-  lsp.rs       the build-server config editors read
-  sign.rs      profile/identity selection, signing a bundle
-  provision.rs issuing the certificate, App ID and profile a bundle needs
-  mobdev/      usbmuxd, lockdownd, pairing, AFC, installation, DDI, misagent,
-               debugserver (GDB remote serial protocol)
-crates/xtool/  the CLI
-```
-
-`mobdev` is fully synchronous; the CLI runs it inside
-`tokio::task::spawn_blocking`, so the library has no async dependency.
-
-## Development
+## Development and validation
 
 ```sh
-cargo build
-cargo clippy --workspace --all-targets
-cargo test
+cargo build --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked
 ```
 
-The tests need no device, no network and no Apple account: they cover the
-SRP-6a handshake against a reference server built from the same primitives, JWT
-signing and verification, the lockdownd plist framing, the pairing certificate
-chain, `.app`/`.ipa` assembly, Mach-O signature detection, provisioning
-serial-number matching, the project layout the build depends on — which
-product is the app, its deployment target, the generated builder package and the
-editor's build-server config — and a whole SDK build over a fake Xcode tree,
-its toolset assembled from the machine's own tools. The anisette
-provider has `#[ignore]`d tests that go further: they load Apple's real
-attestation library, recognise a provisioning record the reference tool made,
-and — against Apple — provision a machine and mint rotating passwords.
+The suite includes tests for authentication primitives, signing, protocol
+framing, project parsing, packaging, SDK construction and resource formats.
+Many use synthetic fixtures. Some integration tests run real cross-compilation
+when a Swift toolchain and installed Darwin SDK are available, and return early
+when they are absent. Real Xcode archive and catalog-corpus tests require
+`XTL_XCODE_XIP`/`XTL_XCODE_XIP_OUT` and `XTL_CAR_CORPUS`, respectively. Use
+`-- --nocapture` to see skip diagnostics; a passing suite alone does not imply
+those integrations ran.
 
-## Acknowledgements
+Real Apple authentication, provisioning, installation and UI/debugger behavior
+require separate checks with an account and device. The recorded evidence and
+its limits are in:
 
-- [xtool-org/xtool](https://github.com/xtool-org/xtool) — the Swift original,
-  MIT licensed, which this project ports.
-- The [libimobiledevice](https://libimobiledevice.org) project, whose C sources
-  document the usbmuxd, lockdownd, AFC, installation_proxy,
-  mobile_image_mounter, misagent and debugserver wire protocols implemented
-  here.
-- RFC 5054 (SRP-6a) and Apple's Grand Slam protocol as documented in public
-  reverse-engineering work.
+- [Device signing, installation, console and debugging](docs/DEVICE_WORKFLOW.md)
+- [Live debugger and console checks, 2026-11-07](docs/DEBUGGER_VALIDATION.md)
+- [Resource discovery and SpriteKit images](docs/RESOURCE_VALIDATION.md)
+- [Storyboard startup, layout and navigation](docs/STORYBOARD_VALIDATION.md)
+- [Local anisette setup](docs/LOCAL_ANISETTE.md)
 
-## License
+Live USB validation on 2026-11-07 repeated personalized-image mounting, probe
+app compilation, provisioning, signing, installation, launch, console capture,
+LLDB launch/attach, source breakpoints, stepping, variable/register/memory reads
+and detach. Existing cached system symbols resolved system-function names;
+symbol downloading was not repeated. Swift expressions and device profile
+listing failed. The temporary probe app was uninstalled after testing. See the
+[dated report](docs/DEBUGGER_VALIDATION.md) for commands, evidence and limits.
 
-GPL-3.0-or-later — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+The captures, device logs, Apple SDKs, credentials and private provisioning
+state behind these notes are not bundled with the repository.
+
+## Repository and credits
+
+`crates/xtool` contains the CLI; `crates/xkit` contains the build, signing,
+SDK, developer-service, resource-format and device-protocol implementations.
+
+This project builds on the MIT-licensed
+[Swift xtool](https://github.com/xtool-org/xtool). The
+[libimobiledevice](https://libimobiledevice.org) project and public Apple
+protocol reverse-engineering work informed the device implementation. The
+local anisette backend is a separate executable with its own license; see
+[its setup notes](docs/LOCAL_ANISETTE.md).
+
+The Rust project is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE)
+and [NOTICE.md](NOTICE.md). Apple SDKs,
+binaries and third-party tools are separate inputs with their own licenses.
