@@ -1164,7 +1164,7 @@ if [ -n "$relocatable" ]; then
     # archive, which the librarian downstream flattens back into objects.
     if ! find_argument_value -o "$@"; then
         echo "ld64.lld trampoline: -r needs an output." >&2
-        echo "Please file an issue at https://github.com/xtool-org/xtool/issues" >&2
+        echo "Please file an issue at https://github.com/AliEmreSenel/xtool-rs/issues" >&2
         echo "  Arguments: $@" >&2
         exit 2
     fi
