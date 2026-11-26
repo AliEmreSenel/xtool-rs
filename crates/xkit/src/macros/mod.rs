@@ -18,7 +18,9 @@
 mod animatable;
 mod appintents;
 mod foundation;
+mod foundationmodels;
 mod predicate;
+mod statereporting;
 mod swiftdata;
 mod swiftui;
 pub mod syntax;
@@ -47,10 +49,12 @@ pub fn server_script(exe: &std::path::Path, swift: Option<&std::path::Path>) -> 
 }
 
 /// The macro modules this server answers.
-pub const MODULES: [&str; 6] = [
+pub const MODULES: [&str; 8] = [
     "AppIntentsMacros",
     "FoundationMacros",
+    "FoundationModelsMacros",
     "PreviewsMacros",
+    "StateReportingMacros",
     "SwiftDataMacros",
     "SwiftUIMacros",
     "TipKitMacros",
@@ -232,6 +236,8 @@ fn expand(req: Request) -> Value {
         "AppIntentsMacros" => appintents::expand(&req),
         "SwiftDataMacros" => swiftdata::expand(&req),
         "TipKitMacros" => tipkit::expand(&req),
+        "FoundationModelsMacros" => foundationmodels::expand(&req),
+        "StateReportingMacros" => statereporting::expand(&req),
         // Previews show in Xcode's canvas alone: `#Preview` and
         // `@Previewable` contribute nothing to a build, and their
         // arguments are type-checked all the same.

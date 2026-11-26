@@ -658,3 +658,149 @@ fn the_server_script_names_the_toolchain() {
         "#!/bin/sh\nexec '/home/me/it'\\''s/xtool' __swift-plugin-server \"$@\"\n"
     );
 }
+
+fn generable(role: &str, decl: &str) -> String {
+    expand(
+        "FoundationModelsMacros",
+        "GenerableMacro",
+        role,
+        "@Generable(description: \"A recipe\")",
+        decl,
+    )
+}
+
+#[test]
+fn a_generable_struct_is_an_object_of_its_stored_properties() {
+    let decl = "@Generable(description: \"A recipe\")\nstruct Recipe {\n    @Guide(description: \"Name\")\n    var name: String\n    @Guide(.range(1...12))\n    var servings: Int\n    var note: String?\n    var total: Int { servings }\n    static let kind = 1\n}";
+    let members = generable("member", decl);
+    for line in [
+        "description: \"A recipe\"",
+        "FoundationModels.GenerationSchema.Property(name: \"name\", description: \"Name\", type: String.self)",
+        "FoundationModels.GenerationSchema.Property(name: \"servings\", type: Int.self, guides: [.range(1...12)])",
+        "FoundationModels.GenerationSchema.Property(name: \"note\", type: String?.self)",
+        "addProperty(name: \"note\", value: self.note)",
+        "struct PartiallyGenerated: Identifiable, nonisolated FoundationModels.ConvertibleFromGeneratedContent {",
+        "var servings: Int.PartiallyGenerated?",
+        "self.id = content.id ?? FoundationModels.GenerationID()",
+    ] {
+        assert!(members.contains(line), "{line}\n{members}");
+    }
+    assert!(!members.contains("total"), "{members}");
+    assert!(!members.contains("kind"), "{members}");
+    let mut message = attached(
+        "FoundationModelsMacros",
+        "GenerableMacro",
+        "extension",
+        "@Generable",
+        decl,
+    );
+    message["expandAttachedMacro"]["extendedTypeSyntax"] =
+        json!({"kind": "type", "source": "Recipe", "location": location()});
+    message["expandAttachedMacro"]["conformanceListSyntax"] = json!({
+        "kind": "type",
+        "source": "struct Placeholder: FoundationModels.Generable {}",
+        "location": location(),
+    });
+    let conformance = expanded(&exchange(&[message])[0]).to_owned();
+    assert!(conformance.starts_with("extension Recipe: nonisolated FoundationModels.Generable {"));
+    assert!(conformance.contains("self.servings = try content.value(forProperty: \"servings\")"));
+}
+
+#[test]
+fn a_generable_structs_conditional_properties_keep_their_conditions() {
+    let members = generable(
+        "member",
+        "struct R {\n    var a: Int\n    #if DEBUG\n    var b: Int\n    #endif\n}",
+    );
+    assert!(
+        members.contains("var properties = [FoundationModels.GenerationSchema.Property]()"),
+        "{members}"
+    );
+    assert!(
+        members.contains("    #if DEBUG\n    properties.append(FoundationModels.GenerationSchema.Property(name: \"b\", type: Int.self))\n    #endif"),
+        "{members}"
+    );
+}
+
+#[test]
+fn a_generable_enum_is_one_of_its_cases() {
+    let plain = generable("member", "enum Size { case small, medium\n case large }");
+    assert!(
+        plain.contains("anyOf: [\"small\", \"medium\", \"large\"]"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("case .medium:\n        \"medium\".generatedContent"),
+        "{plain}"
+    );
+    let raw = generable("member", "enum Diet: String { case vegan, omnivore }");
+    assert!(
+        raw.contains("anyOf: [vegan.rawValue, omnivore.rawValue]"),
+        "{raw}"
+    );
+    assert!(raw.contains("rawValue.generatedContent"), "{raw}");
+    let payload = generable(
+        "member",
+        "enum Step {\n    case wait(minutes: Int)\n    case mix(String, _ second: String)\n    case serve\n}",
+    );
+    for line in [
+        "case wait(minutes: Int.PartiallyGenerated?)",
+        "DiscriminatedWait.self",
+        "private nonisolated struct DiscriminatedMix: nonisolated FoundationModels.Generable {",
+        "let value: String",
+        "let second: String",
+        "guides: [.constant(\"mix\")]",
+        "case .mix(let value, let second):\n        FoundationModels.GeneratedContent(properties: [\"type\": \"mix\", \"value\": value, \"second\": second])",
+        "self = .wait(minutes: try content.value(forProperty: \"minutes\"))",
+    ] {
+        assert!(payload.contains(line), "{line}\n{payload}");
+    }
+}
+
+#[test]
+fn a_type_that_conforms_already_is_no_generable_of_the_macros() {
+    let reply = exchange(&[attached(
+        "FoundationModelsMacros",
+        "GenerableMacro",
+        "member",
+        "@Generable",
+        "struct R: Generable { var a: Int }",
+    )]);
+    assert!(reply[0]["expandMacroResult"]["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("already conforms"));
+}
+
+#[test]
+fn a_session_property_entry_is_stored_under_its_key() {
+    let mut message = attached(
+        "FoundationModelsMacros",
+        "SessionPropertyEntryMacro",
+        "peer",
+        "@SessionPropertyEntry ",
+        "@SessionPropertyEntry var topic: String = \"food\"",
+    );
+    message["expandAttachedMacro"]["lexicalContext"] = json!([
+        {"kind": "declaration", "source": "extension SessionPropertyValues {}", "location": location()}
+    ]);
+    assert_eq!(
+        expanded(&exchange(&[message])[0]),
+        "private struct __Key_topic: FoundationModels.SessionPropertyKey {\n    @FoundationModels.__SessionPropertyEntryDefaultValue\n    static var defaultValue: String = \"food\"\n}"
+    );
+}
+
+#[test]
+fn reportable_metadata_reports_its_stored_properties() {
+    let members = expand(
+        "StateReportingMacros",
+        "ReportableMetadata",
+        "member",
+        "@ReportableMetadata",
+        "public struct Playback {\n    var track: String\n    @ReportableMetadataKey(\"position_s\")\n    var position: Double\n    var started: Date?\n    @ReportableMetadataIgnored\n    var secret: String\n    static let shared = 0\n    var label: String { track }\n}",
+    );
+    assert_eq!(
+        members,
+        "public var metadataDictionary: [Swift.String: StateReporting.ReportableMetadataValue] {\n    var metadata: [Swift.String: StateReporting.ReportableMetadataValue] = [:]\n    metadata[\"track\"] = StateReporting.ReportableMetadataValue(self.track)\n    metadata[\"position_s\"] = StateReporting.ReportableMetadataValue(self.position)\n    if let value = self.started {\n        metadata[\"started\"] = StateReporting.ReportableMetadataValue(value)\n    }\n    return metadata\n}"
+    );
+}
