@@ -21,6 +21,13 @@ fn stdout(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Whether this host can compile for the device: a Swift toolchain to run
+/// and an installed Darwin SDK to compile against. CI hosts have neither.
+fn toolchain_and_sdk() -> bool {
+    xkit::toolchain::which("swift").is_some()
+        && xkit::sdk::DarwinSDK::current().ok().flatten().is_some()
+}
+
 /// The links `--find` answers stand beside this binary; `install-links`
 /// makes them, it is idempotent, and no test here removes them for good.
 fn tool_links() {
@@ -59,6 +66,11 @@ fn the_tools_answer_under_their_own_names() {
         ("cc", "clang version"),
         ("xcstringstool", "xcstringstool version xtool-"),
     ] {
+        // `cc` is clang with the SDK's defaults, so it needs both.
+        if name == "cc" && !toolchain_and_sdk() {
+            eprintln!("no toolchain and SDK on this host; skipping cc");
+            continue;
+        }
         let out = stdout(&[name, "--version"]);
         assert!(out.starts_with(version), "{out}");
     }
@@ -77,15 +89,24 @@ fn a_link_answers_the_tool_it_is_named_for() {
         Path::new(XTOOL).canonicalize().unwrap()
     );
     // Invoked under the link's name, the binary answers xcode-select —
-    // the very path `xcrun --find` names above runs as that tool.
+    // the very path `xcrun --find` names above runs as that tool. The
+    // developer directory comes from the environment, so the answer needs
+    // no installed SDK: a directory with `Platforms` is a valid one.
+    let developer = tempfile::tempdir().unwrap();
+    std::fs::create_dir(developer.path().join("Platforms")).unwrap();
     let out = Command::new(&link)
         .args(["-p"])
+        .env("DEVELOPER_DIR", developer.path())
         .output()
         .expect("the link runs");
     assert!(
         out.status.success(),
         "xcode-select link: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        Path::new(String::from_utf8_lossy(&out.stdout).trim_end()),
+        developer.path().canonicalize().unwrap()
     );
 }
 
@@ -165,8 +186,8 @@ fn xcrun_fails_a_tool_xtool_does_not_carry() {
 
 #[test]
 fn xcrun_runs_the_toolchain_tools_it_does_not_implement() {
-    if xkit::toolchain::which("swift").is_none() {
-        eprintln!("no Swift toolchain on this host; nothing to forward to");
+    if !toolchain_and_sdk() {
+        eprintln!("no toolchain and SDK on this host; nothing to forward to");
         return;
     }
     // clang is the toolchain's: --find names it beside the swift driver,
@@ -179,9 +200,7 @@ fn xcrun_runs_the_toolchain_tools_it_does_not_implement() {
 
 #[test]
 fn xcrun_gives_clang_the_apple_defaults() {
-    if xkit::toolchain::which("swift").is_none()
-        || xkit::sdk::DarwinSDK::current().ok().flatten().is_none()
-    {
+    if !toolchain_and_sdk() {
         eprintln!("no toolchain and SDK on this host; nothing to build with");
         return;
     }
