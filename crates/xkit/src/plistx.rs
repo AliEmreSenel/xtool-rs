@@ -19,6 +19,80 @@ pub fn encode_xml(value: &Value) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// XML the way CoreFoundation writes it, as macOS's `PlistBuddy` and
+/// `plutil` save a file: dictionary keys sorted, one tab per level, only
+/// `&`, `<` and `>` escaped, and a newline after the closing tag. A file
+/// a Mac saved this way reads back to the same bytes once edited back.
+pub fn encode_xml_cf(value: &Value) -> Vec<u8> {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n",
+    );
+    write_cf(&mut out, value, 0);
+    out.push_str("</plist>\n");
+    out.into_bytes()
+}
+
+fn escape_cf(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn write_cf(out: &mut String, value: &Value, depth: usize) {
+    let pad = "\t".repeat(depth);
+    match value {
+        Value::Dictionary(dict) if dict.is_empty() => out.push_str(&format!("{pad}<dict/>\n")),
+        Value::Dictionary(dict) => {
+            out.push_str(&format!("{pad}<dict>\n"));
+            let mut keys: Vec<&String> = dict.keys().collect();
+            keys.sort();
+            for key in keys {
+                out.push_str(&format!("{pad}\t<key>{}</key>\n", escape_cf(key)));
+                if let Some(value) = dict.get(key) {
+                    write_cf(out, value, depth + 1);
+                }
+            }
+            out.push_str(&format!("{pad}</dict>\n"));
+        }
+        Value::Array(items) if items.is_empty() => out.push_str(&format!("{pad}<array/>\n")),
+        Value::Array(items) => {
+            out.push_str(&format!("{pad}<array>\n"));
+            for item in items {
+                write_cf(out, item, depth + 1);
+            }
+            out.push_str(&format!("{pad}</array>\n"));
+        }
+        Value::Boolean(true) => out.push_str(&format!("{pad}<true/>\n")),
+        Value::Boolean(false) => out.push_str(&format!("{pad}<false/>\n")),
+        Value::Integer(n) => out.push_str(&format!("{pad}<integer>{n}</integer>\n")),
+        Value::Real(r) => out.push_str(&format!("{pad}<real>{r}</real>\n")),
+        Value::String(text) => {
+            out.push_str(&format!("{pad}<string>{}</string>\n", escape_cf(text)))
+        }
+        Value::Date(date) => {
+            let time: std::time::SystemTime = (*date).into();
+            let stamp = chrono::DateTime::<chrono::Utc>::from(time).format("%Y-%m-%dT%H:%M:%SZ");
+            out.push_str(&format!("{pad}<date>{stamp}</date>\n"));
+        }
+        Value::Data(bytes) => {
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            out.push_str(&format!("{pad}<data>\n"));
+            for line in encoded.as_bytes().chunks(76) {
+                out.push_str(&format!("{pad}{}\n", String::from_utf8_lossy(line)));
+            }
+            out.push_str(&format!("{pad}</data>\n"));
+        }
+        Value::Uid(uid) => out.push_str(&format!(
+            "{pad}<dict>\n{pad}\t<key>CF$UID</key>\n{pad}\t<integer>{}</integer>\n{pad}</dict>\n",
+            uid.get()
+        )),
+        _ => {}
+    }
+}
+
 pub fn encode_binary(value: &Value) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     value.to_writer_binary(&mut out)?;

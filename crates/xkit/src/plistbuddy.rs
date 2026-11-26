@@ -88,23 +88,24 @@ pub fn run(args: &[String]) -> Result<String> {
         let words = crate::pbxproj::shell_words(command);
         let Some(name) = words.first() else { continue };
         let tail = &words[1..];
-        match name.as_str() {
-            "Print" => {
+        // Commands answer in any case: Signal's build script says `add`.
+        match name.to_ascii_lowercase().as_str() {
+            "print" => {
                 let value = entry(&mut value, token_path(tail))?;
                 out.push_str(&print(value));
                 out.push('\n');
             }
-            "List" => {
+            "list" => {
                 let value = entry(&mut value, token_path(tail))?;
                 out.push_str(&crate::plistx::summarize(value));
                 out.push('\n');
             }
-            "Set" => {
+            "set" => {
                 let (path, text) = pair(tail, name)?;
                 set(entry(&mut value, tokens(path))?, text)?;
                 edited = true;
             }
-            "Add" => {
+            "add" => {
                 add(
                     &mut value,
                     &token_path(tail),
@@ -112,21 +113,22 @@ pub fn run(args: &[String]) -> Result<String> {
                 )?;
                 edited = true;
             }
-            "Delete" => {
+            "delete" => {
                 remove(&mut value, token_path(tail))?;
                 edited = true;
             }
-            "Clear" => clear(entry(&mut value, token_path(tail))?),
+            "clear" => clear(entry(&mut value, token_path(tail))?),
             // The file is written when the commands are done; an explicit
             // save, and the quit that ends an interactive session, are here.
-            "Save" | "Save_All" | "Quit" | "Exit" => {}
+            "save" | "save_all" | "quit" | "exit" => {}
             other => return Err(Error::msg(format!("PlistBuddy: {other}\n{USAGE}"))),
         }
     }
     if edited {
         let data = match encoding {
             Encoding::Binary => crate::plistx::encode_binary(&value)?,
-            Encoding::Xml | Encoding::Text => crate::plistx::encode_xml(&value)?,
+            // Saved the way macOS's PlistBuddy saves: CoreFoundation's XML.
+            Encoding::Xml | Encoding::Text => crate::plistx::encode_xml_cf(&value),
         };
         std::fs::write(path, data)
             .map_err(|e| Error::msg(format!("PlistBuddy: cannot write {name}: {e}")))?;
@@ -368,6 +370,37 @@ mod tests {
         }
         args.push(file.to_string_lossy().into_owned());
         args
+    }
+
+    /// Signal's build script deletes and re-adds a dictionary, in lower
+    /// case, in a file a Mac saved: macOS's PlistBuddy leaves the file as
+    /// it was, byte for byte, and so does this one.
+    #[test]
+    fn a_mac_saved_file_reads_back_to_its_own_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("Info.plist");
+        let saved = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                     <plist version=\"1.0\">\n\
+                     <dict>\n\
+                     \t<key>BuildDetails</key>\n\
+                     \t<dict/>\n\
+                     \t<key>CFBundleName</key>\n\
+                     \t<string>It's &amp; &lt;it&gt;</string>\n\
+                     \t<key>Modes</key>\n\
+                     \t<array>\n\
+                     \t\t<string>audio</string>\n\
+                     \t</array>\n\
+                     \t<key>Scale</key>\n\
+                     \t<real>1.5</real>\n\
+                     \t<key>Zoom</key>\n\
+                     \t<true/>\n\
+                     </dict>\n\
+                     </plist>\n";
+        std::fs::write(&file, saved).unwrap();
+        run(&args(&["Delete BuildDetails"], &file)).unwrap();
+        run(&args(&["add BuildDetails dict"], &file)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
     }
 
     /// The phase a project's script runs: read the version, add one, and
