@@ -2438,7 +2438,9 @@ impl<'a> Context<'a> {
     /// The graph's walks ask one manifest for products, dependencies and
     /// names, and every ask reads the same answer; a manifest that fails to
     /// load is cached as the null it answered, so a broken manifest costs
-    /// the build one spawn, not one per walk.
+    /// the build one spawn, not one per walk. A root that is not checked out
+    /// yet is not cached: resolution clones it later in the build, and its
+    /// manifest then answers.
     fn describe_json(&mut self, root: &Path) -> serde_json::Value {
         if let Some(known) = self.describes.get(root) {
             return known.clone();
@@ -2461,7 +2463,9 @@ impl<'a> Context<'a> {
             })
             .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
             .unwrap_or(serde_json::Value::Null);
-        self.describes.insert(root.to_path_buf(), value.clone());
+        if !value.is_null() || root.join("Package.swift").is_file() {
+            self.describes.insert(root.to_path_buf(), value.clone());
+        }
         value
     }
 
