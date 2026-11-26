@@ -278,7 +278,39 @@ impl Project {
             .filter_map(|file| file.resolve(&locator))
             .filter(|path| path.is_file())
             .collect();
+        // Xcode 16's synchronized folders reference their files by being
+        // folders: every header under one is the project's, and the headermap
+        // answers it the same - SignalServiceKit's TSQuotedMessage.m imports
+        // `OWSPaymentMessage.h` from another folder of its tree.
+        for (id, value) in self.objects.iter() {
+            let Some(group) = value.as_dictionary() else {
+                continue;
+            };
+            if group.str("isa") != Some("PBXFileSystemSynchronizedRootGroup") {
+                continue;
+            }
+            let folder = FileReference {
+                id: id.clone(),
+                dict: group,
+                project: self,
+            };
+            let Some(root) = folder.resolve(&locator) else {
+                continue;
+            };
+            let explicit: Vec<PathBuf> = strings(group, "explicitFolders")
+                .into_iter()
+                .map(|path| root.join(path))
+                .collect();
+            headers.extend(
+                synchronized_paths(&root, &[], &explicit)
+                    .into_iter()
+                    .filter(|path| {
+                        FileType::from_pbx(None, &path.to_string_lossy()) == FileType::Header
+                    }),
+            );
+        }
         headers.sort();
+        headers.dedup();
         headers
     }
 
@@ -3578,6 +3610,16 @@ mod tests {
         assert_eq!(
             app.private_headers(&settings),
             [root.join("Folder/Inner.h")]
+        );
+        // Every header under the folder answers a bare include, member of a
+        // target or not.
+        assert_eq!(
+            project.headers(),
+            [
+                root.join("Folder/App.h"),
+                root.join("Folder/Inner.h"),
+                root.join("Folder/keep/Shared.h"),
+            ]
         );
         // Another target's exception set publishes nothing for it.
         let extension = project.target("Extension").expect("target");
