@@ -1688,16 +1688,16 @@ mod tests {
         let intermediates = dir
             .join("out")
             .join("Intermediates.noindex")
-            .join("TLPhotoPicker.build");
+            .join("Picker.build");
         let code = intermediates
             .join("Release-iphoneos-arm64")
-            .join("TLPhotoPicker-t.build");
+            .join("Picker-t.build");
         // The code target's dir stands empty of DerivedSources: the store
         // job runs before its compile job creates the tree, and the copy
         // must land for the compile to read it.
         let bundle = intermediates
             .join("Release-iphoneos-arm64")
-            .join("TLPhotoPicker_TLPhotoPicker-b.build");
+            .join("Picker_Picker-b.build");
         std::fs::create_dir_all(bundle.join("DerivedSources")).expect("the bundle target's dir");
         let catalog = dir.join("Assets.xcassets");
         let set = catalog.join("arrow.imageset");
@@ -1716,14 +1716,11 @@ mod tests {
         std::fs::create_dir_all(&products).expect("products");
         // Swift Build's job pre-creates the thinned bundle directory and
         // hands it to --compile; the store lands inside it.
-        std::fs::create_dir_all(products.join("TLPhotoPicker_TLPhotoPicker.bundle"))
+        std::fs::create_dir_all(products.join("Picker_Picker.bundle"))
             .expect("the thinned bundle dir");
         run(&[
             "--compile".to_owned(),
-            products
-                .join("TLPhotoPicker_TLPhotoPicker.bundle")
-                .display()
-                .to_string(),
+            products.join("Picker_Picker.bundle").display().to_string(),
             catalog.display().to_string(),
             "--generate-swift-asset-symbols".to_owned(),
             bundle

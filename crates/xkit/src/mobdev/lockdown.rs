@@ -6,8 +6,8 @@
 //! the pairing's root certificate.
 //!
 //! The pairing record is Xtool's own: generated from the device's public key
-//! and kept at `<lockdown dir>/<UDID>.plist`, which is where usbmuxd and
-//! the reference library keep theirs, so records are interchangeable.
+//! and kept at `<lockdown dir>/<UDID>.plist`, which is where usbmuxd keeps
+//! its own, so records are interchangeable.
 
 use plist::Value;
 
@@ -214,7 +214,7 @@ impl Lockdown {
 
         // iOS 27 kills the connection on `ValidatePair` (measured: the socket
         // dies on the request, public-view and full-record forms alike).
-        // The reference library validates by *sending* the record: StartSession is
+        // Validation is done by *sending* the record: StartSession is
         // the check. A record the device does not know answers with an error,
         // and pairing runs from scratch.
         match PairRecord::load(&self.udid)? {

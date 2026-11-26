@@ -3,7 +3,7 @@
 //! A message is a wrapper header (magic `0x29B00B92`, flags, the payload's
 //! byte size, a message id), then a payload header (magic `0x42133742`,
 //! protocol 5) and one XPC object. An object is a `u32` type and a body; the
-//! layout is verified from `the reference client/remote/xpc_message.py:150-235`.
+//! layout is verified against the device.
 //!
 //! The rule that bites: padding is **relative to each value's start**, not to
 //! the enclosing container. Dictionary keys are NUL-terminated C strings
@@ -437,8 +437,7 @@ mod tests {
 
     #[test]
     fn a_container_is_a_size_a_count_then_the_objects() {
-        // The daemon's own builder (the reference client `xpc_message.py:186-188`)
-        // encodes a dictionary as type, u32 size, u32 count, then padded
+        // The daemon encodes a dictionary as type, u32 size, u32 count, then padded
         // key/value pairs back to back. The init request's empty dictionary is
         // the smallest case, and the daemon rejects anything without the count.
         assert_eq!(

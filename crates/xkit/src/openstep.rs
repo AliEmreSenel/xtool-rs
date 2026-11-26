@@ -390,7 +390,7 @@ mod tests {
         let d = dict(
             r#"{
             files = (
-                504642E53053488800601248 /* BannerHidingStore.swift in Sources */,
+                504642E53053488800601248 /* BannerStore.swift in Sources */,
             );
             }"#,
         );

@@ -3,8 +3,7 @@
 //! After the CDTunnel handshake the stream stops carrying bytes and starts
 //! carrying *IPv6 packets*: a 40-byte header, then the payload length bytes 4
 //! and 5 name. A kernel tunnel would need root, which this host does not give,
-//! so the TCP/IP stack runs in this process (smoltcp) -- what the reference client
-//! calls its userspace tunnel.
+//! so the TCP/IP stack runs in this process (smoltcp): a userspace tunnel.
 //!
 //! Measured on iPhone 13 / iOS 27.0: the handshake hands the device `fd..::1`,
 //! the host `fd..::2`, mtu 16000, and RSD on 62022.

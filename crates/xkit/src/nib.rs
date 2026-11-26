@@ -5,7 +5,7 @@
 //! (class index, first value, value count). A value is a key index, a raw
 //! type byte and its payload. Strings are NSString objects, not key indices.
 //! Varints store the least significant seven bits first; bit 7 marks the
-//! final byte. See https://github.com/matsmattsson/nibsqueeze/blob/master/NibArchive.md.
+//! final byte.
 
 use crate::{Error, Result};
 

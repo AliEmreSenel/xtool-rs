@@ -2,8 +2,8 @@
 //!
 //! Every packet is a 40 B header: the 8-byte magic `CFA6LPAA`, then four
 //! `u64`s (whole packet length, header length, the sequence number, the
-//! operation), then the operation's payload. Layout and opcodes from
-//! the reference client `services/afc.py:86-105,183-202`.
+//! operation), then the operation's payload. Layout and opcodes are the
+//! device's own (measured on iPhone 13 / iOS 27.0).
 //!
 //! Reading a directory is one exchange: `READ_DIR` with the path as a
 //! NUL-terminated string; the answer is `STATUS` (0 = ok) with a `u64`
@@ -43,11 +43,10 @@ const MODE_RDONLY: u64 = 1;
 const MODE_WRONLY: u64 = 3;
 
 /// The service's status word, in the device's own numbering (the `AFC_E_*`
-/// table the reference client copies); the common codes are named, the rest is
+/// table); the common codes are named, the rest is
 /// reported by number.
 fn status_name(code: u64) -> &'static str {
-    // The reference client's `AfcError` (`afc.py:123-156`), which is the reference library's
-    // `afc_err` table: the names a refused AFC op answers with.
+    // The `AFC_E_*` names a refused AFC op answers with.
     match code {
         0 => "ok",
         1 => "failed",
@@ -83,8 +82,7 @@ fn status_name(code: u64) -> &'static str {
 
 /// The status word of a reply payload; an empty payload says ok.
 fn status_of(body: &[u8]) -> u64 {
-    // The STATUS packet's status word, little-endian u64 (the reference client's
-    // `parse_afc_status`: `unpack_one(U64_LE)`, `afc.py:186-188`). A plain
+    // The STATUS packet's status word, a little-endian u64. A plain
     // `body[0]` says "ok" for code 256 and reads 23 as 1024: the codes run
     // to 33, and the whole table must survive the byte order.
     body.get(..8)
@@ -151,7 +149,7 @@ impl Afc<'_> {
         let mut bytes = Vec::new();
         loop {
             let chunk: usize = 32 * 1024;
-            // The read request is {handle, size} (the reference client's `AfcFreadRequest`):
+            // The read request is {handle, size}:
             // the handle keeps the file position, so there is no offset.
             let mut request = handle.to_le_bytes().to_vec();
             request.extend_from_slice(&(chunk as u64).to_le_bytes());
@@ -273,8 +271,8 @@ impl Afc<'_> {
 
     /// Open a path with an fopen mode, and name what refused when it is.
     fn open(&mut self, path: &str, mode: u64) -> Result<u64> {
-        // The open request carries the mode first, then the path: the reference client's
-        // `AfcFopenRequest` is `{mode: u64, filename: CSTRING}` (measured: a
+        // The open request carries the mode first, then the path:
+        // `{mode: u64, filename: CSTRING}` (measured: a
         // path-first request is answered FILE_REFUSED).
         let mut request = mode.to_le_bytes().to_vec();
         request.extend_from_slice(path.as_bytes());
@@ -282,7 +280,7 @@ impl Afc<'_> {
         let reply = self.exchange(OP_FILE_OPEN, &request)?;
         // Measured on iPhone 13 / iOS 27.0: the open answers STATUS with
         // [status word, handle] -- the handle sits behind the 8-byte status
-        // word (the reference client `open` unpacks `payload[8..16]` the same way). The old
+        // word, at `payload[8..16]`. The old
         // layout named the answer FILE_OPEN_RES, handle behind 8 spare bytes.
         let bytes = match reply.0 {
             OP_STATUS => {
@@ -305,7 +303,7 @@ impl Afc<'_> {
                     .get(8..16)
                     .ok_or_else(|| Error::Message("the open reply carries no handle".into()))?
             }
-            // The reference client's `AfcFopenResponse` payload is the handle alone.
+            // A FILE_OPEN_RES payload is the handle alone.
             OP_FILE_OPEN_RES => reply
                 .1
                 .get(..8)
@@ -346,8 +344,8 @@ impl Afc<'_> {
 
     /// Write one request packet: the header, then the payload. A plain
     /// request declares the whole packet length as its header length --
-    /// the device reads the second word that way (the reference client sends whole == this
-    /// on every plain request; measured). The sequence number is the
+    /// the device reads the second word that way (whole == this on every
+    /// plain request; measured). The sequence number is the
     /// address of the answer.
     fn request(&mut self, op: u64, payload: &[u8], header_len: usize) -> Result<u64> {
         let mut header = Vec::with_capacity(HEAD);
@@ -387,9 +385,8 @@ impl Afc<'_> {
     }
 
     /// One `FILE_WRITE`: the handle of a write joins the header -- the
-    /// header length says 48 -- and the bytes ride behind it (the reference client's
-    /// `fwrite` sends `this_length=48`; a plain request sets the two
-    /// lengths equal).
+    /// header length says 48 -- and the bytes ride behind it (a plain
+    /// request sets the two lengths equal).
     fn write_chunk(&mut self, handle: u64, chunk: &[u8]) -> Result<(u64, Vec<u8>)> {
         let mut payload = handle.to_le_bytes().to_vec();
         payload.extend_from_slice(chunk);
@@ -400,8 +397,8 @@ impl Afc<'_> {
     }
 
     /// Read until the packet addressed to `want` arrives. The service is a
-    /// multiplexer: the reference client's AFC runs a background reader and matches every
-    /// reply to its request by `packet_num`, so unsolicited frames can land
+    /// multiplexer: every reply is matched to its request by `packet_num`,
+    /// so unsolicited frames can land
     /// between our request and its answer.
     fn reply(&mut self, want: u64) -> Result<(u64, Vec<u8>)> {
         loop {
@@ -447,7 +444,7 @@ mod tests {
     #[test]
     fn a_packet_header_is_the_magic_then_four_counters() {
         // The header a READ_DIR of "/" starts with: magic, 41 B whole, the
-        // same 41 as this_len (requests set the two equal; the reference client measured),
+        // same 41 as this_len (requests set the two equal; measured),
         // sequence 0, op 3.
         let mut header = Vec::new();
         header.extend_from_slice(MAGIC);

@@ -6,7 +6,7 @@
 //! root private key (PEM), a `HostID` uuid, the host `SystemBUID`, and the
 //! device's `EscrowBag`.
 //!
-//! Certificates are generated exactly the way the reference library does: RSA-2048
+//! Certificates are generated the way the device's other hosts make them: RSA-2048
 //! for the root and host keys, a self-signed root CA, a host certificate
 //! signed by the root, and a device certificate built from the device's
 //! public key and signed by the root. Serial numbers are 0, validity is ten
@@ -28,7 +28,7 @@ use crate::paths;
 use crate::plistx::{self, DictExt};
 use crate::{Error, Result};
 
-/// Ten years, like the reference library.
+/// Ten years.
 const VALID_DAYS: u32 = 3650;
 
 pub const KEY_DEVICE_CERT: &str = "DeviceCertificate";

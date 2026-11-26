@@ -145,7 +145,7 @@ fn pairing_record_is_a_verifiable_chain() {
     assert_eq!(
         root.serial_number().to_bn().unwrap(),
         openssl::bn::BigNum::from_u32(0).unwrap(),
-        "libimobiledevice writes serial 0"
+        "pairing certificates carry serial 0"
     );
 
     // What goes to the device carries no private key.

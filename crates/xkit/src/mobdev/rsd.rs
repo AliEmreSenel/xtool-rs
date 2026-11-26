@@ -1,8 +1,8 @@
 //! The RemoteXPC handshake on the RSD port, the manifest behind it, and the
 //! endpoint request the RemoteXPC services open on.
 //!
-//! Frame order, from the reference client's `_do_handshake` (which matches what
-//! devicectl emits -- the daemon checks it and drops connections that skip
+//! Frame order, as devicectl emits it (the daemon checks it and drops
+//! connections that skip
 //! the reply-channel HEADERS): the preface, SETTINGS, WINDOW_UPDATE(0),
 //! HEADERS on stream 1, the empty init request, HEADERS on stream 3 (the
 //! reply channel), a `0x201` marker frame on stream 1, `INIT_HANDSHAKE` on
@@ -35,8 +35,8 @@ use super::xpc::{handshake_dict, Wrapper, Xpc, FLAG_ALWAYS_SET, FLAG_FILE_TX_STR
 use crate::{Error, Result};
 
 /// The label the check-in carries. Measured on iPhone 13 / iOS 27.0: the
-/// crash-copy service lists its files under any label, and the reference client
-/// opens them with its own; the label is a whitelist, "xtool" is not on it.
+/// crash-copy service lists its files under any label but opens them only
+/// for labels on its allow list. "xtool" is not on it; this one is.
 const LABEL: &str = "pymobiledevice3";
 
 /// The control stream RSD speaks on.
@@ -109,8 +109,8 @@ fn control_open<S: Read + Write>(stream: &mut S, peer_uuid: [u8; 16]) -> Result<
 }
 
 fn remote_open<S: Read + Write>(stream: &mut S) -> Result<Vec<u8>> {
-    // The window numbers are the daemon's own: the reference client opens with a 16 MiB
-    // stream window and a matching connection grant (`remotexpc.py:50-53`). The
+    // The window numbers are the daemon's own: a 16 MiB stream window and a
+    // matching connection grant. The
     // manifest is 100 KB+ of DATA on one stream and the client never sends a
     // per-stream WINDOW_UPDATE, so a 64 KiB advertised window strands the burst
     // mid-stream: the daemon blocks, times out and cancels.
@@ -118,7 +118,7 @@ fn remote_open<S: Read + Write>(stream: &mut S) -> Result<Vec<u8>> {
         0, 3, 0, 0, 0, 100, // MAX_CONCURRENT_STREAMS 100
         0, 4, 1, 0, 0, 0, // INITIAL_WINDOW_SIZE 16777216
     ];
-    // The reference client's `create_xpc_wrapper` sets DATA_PRESENT only for a non-empty dict,
+    // DATA_PRESENT is set only for a non-empty dict,
     // so the init rides flags 0x1 *with* the empty-dict payload. The daemon
     // rejects the flag on this frame (measured: the manifest burst goes
     // silent when the init carries 0x100).
@@ -255,7 +255,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a file stream may go silent before the transfer is given up on.
 const FILE_IDLE: Duration = Duration::from_secs(120);
 /// The grant that keeps the daemon's file DATA flowing without one window
-/// update per 16 KiB (the reference client's `WINDOW_UPDATE_THRESHOLD`).
+/// update per 16 KiB.
 const WINDOW_UPDATE_THRESHOLD: u32 = 1024 * 1024;
 
 impl<S: Read + Write> XpcSession<S> {
@@ -397,7 +397,7 @@ impl<S: Read + Write> XpcSession<S> {
                 idle = Instant::now();
             }
         }
-        // The reference client's transfer ends with a forced grant: the daemon's own
+        // A transfer ends with a forced grant: the daemon's own
         // bookkeeping wants the last partial batch.
         if window > 0 {
             self.grant(id, window)?;

@@ -6054,12 +6054,12 @@ mod tests {
 
     #[test]
     fn swift_imports_read_modules() {
-        let text = "import AppIntents\n@_exported import MediaIntents\n\
+        let text = "import AppIntents\n@_exported import PlayerIntents\n\
                     // import Nope\nimport struct Foundation.URL\n\
                     public import CoreGraphics\nimported = true\n";
         assert_eq!(
             swift_imports(text),
-            ["AppIntents", "MediaIntents", "Foundation", "CoreGraphics"]
+            ["AppIntents", "PlayerIntents", "Foundation", "CoreGraphics"]
         );
     }
 
@@ -6187,16 +6187,16 @@ mod tests {
     #[test]
     fn umbrellas_name_the_header_search_path() {
         let root = tempfile::tempdir().unwrap();
-        let header = root.path().join("Public/FirebaseCore/FirebaseCore.h");
+        let header = root.path().join("Public/KitCore/KitCore.h");
         std::fs::create_dir_all(header.parent().unwrap()).unwrap();
-        std::fs::write(&header, "#import <FirebaseCore/FIRApp.h>\n").unwrap();
+        std::fs::write(&header, "#import <KitCore/KITApp.h>\n").unwrap();
         let flat = root.path().join("include");
         std::fs::create_dir_all(&flat).unwrap();
-        let map = root.path().join("FirebaseCore.modulemap");
+        let map = root.path().join("KitCore.modulemap");
         std::fs::write(
             &map,
             format!(
-                "module FirebaseCore {{\numbrella header \"{}\"\numbrella \"{}\"\n}}\n",
+                "module KitCore {{\numbrella header \"{}\"\numbrella \"{}\"\n}}\n",
                 header.display(),
                 flat.display()
             ),
@@ -6214,21 +6214,21 @@ mod tests {
     fn a_bare_slice_archive_is_linked_under_the_name_it_carries() {
         let root = tempfile::tempdir().unwrap();
         // A slice named for its catalog is that archive, and only it.
-        std::fs::write(root.path().join("VLCKit.a"), b"x").unwrap();
+        std::fs::write(root.path().join("MediaKit.a"), b"x").unwrap();
         assert_eq!(
-            slice_archives(root.path(), "VLCKit"),
-            [root.path().join("VLCKit.a")]
+            slice_archives(root.path(), "MediaKit"),
+            [root.path().join("MediaKit.a")]
         );
         // libcore's slice carries the C library's archive, named for
         // nothing like the product, beside the slice's metadata: the link
         // reads the archive by the name on disk.
-        std::fs::remove_file(root.path().join("VLCKit.a")).unwrap();
-        std::fs::write(root.path().join("libsignal_ffi.a"), b"x").unwrap();
+        std::fs::remove_file(root.path().join("MediaKit.a")).unwrap();
+        std::fs::write(root.path().join("libcore_ffi.a"), b"x").unwrap();
         std::fs::write(root.path().join("info.plist"), b"x").unwrap();
         std::fs::create_dir(root.path().join("swift")).unwrap();
         assert_eq!(
-            slice_archives(root.path(), "LibSignalFfi"),
-            [root.path().join("libsignal_ffi.a")]
+            slice_archives(root.path(), "LibCoreFfi"),
+            [root.path().join("libcore_ffi.a")]
         );
     }
 
@@ -6241,7 +6241,7 @@ mod tests {
         let map = root.path().join("module.modulemap");
         std::fs::write(
             &map,
-            "module GRDBSQLite [system] {\n    header \"shim.h\"\n    export *\n}\n",
+            "module DBSQLite [system] {\n    header \"shim.h\"\n    export *\n}\n",
         )
         .unwrap();
         assert!(!declares_missing_umbrella(&map));
@@ -6249,12 +6249,12 @@ mod tests {
         // beside a binary xcframework - names no module a compile can build.
         std::fs::write(
             &map,
-            "module VLCKit {\n    umbrella header \"VLCKit.h\"\n}\n",
+            "module MediaKit {\n    umbrella header \"MediaKit.h\"\n}\n",
         )
         .unwrap();
         assert!(declares_missing_umbrella(&map));
         // The tree carrying the umbrella answers the module.
-        std::fs::write(root.path().join("VLCKit.h"), "").unwrap();
+        std::fs::write(root.path().join("MediaKit.h"), "").unwrap();
         assert!(!declares_missing_umbrella(&map));
     }
 
@@ -6503,13 +6503,13 @@ mod tests {
     #[test]
     fn a_bundle_layout_names_the_paths_a_script_reads() {
         let layout = Layout::bundle(
-            Path::new("/out/Release-iphoneos/iSH.app"),
-            "iSH",
+            Path::new("/out/Release-iphoneos/Shell.app"),
+            "Shell",
             Some(Path::new("/src/app/Info.plist")),
         );
-        assert_eq!(layout.contents_folder, "iSH.app");
-        assert_eq!(layout.full_product_name, "iSH.app");
-        assert_eq!(layout.executable_path, "iSH.app/iSH");
+        assert_eq!(layout.contents_folder, "Shell.app");
+        assert_eq!(layout.full_product_name, "Shell.app");
+        assert_eq!(layout.executable_path, "Shell.app/Shell");
         assert_eq!(layout.product_settings_path, "/src/app/Info.plist");
 
         let plain = Layout::outside_bundle();
@@ -6839,16 +6839,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let build = root.path().join("out/Intermediates.noindex");
         let module = build
-            .join("Realm.build/Release-iphoneos-arm64/RealmSwift-t.build/Objects-normal/arm64");
+            .join("Store.build/Release-iphoneos-arm64/StoreSwift-t.build/Objects-normal/arm64");
         let tests = build
-            .join("Realm.build/Release-iphoneos-arm64/RealmTests-t.build/Objects-normal/arm64");
+            .join("Store.build/Release-iphoneos-arm64/StoreTests-t.build/Objects-normal/arm64");
         let support = build
-            .join("Realm.build/Release-iphoneos-arm64/TestUtilities-t.build/Objects-normal/arm64");
+            .join("Store.build/Release-iphoneos-arm64/TestUtilities-t.build/Objects-normal/arm64");
         for dir in [&module, &tests, &support] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(module.join("RealmSwift.o"), b"realm code, no test runtime").unwrap();
-        std::fs::write(tests.join("RealmTests.o"), b"import XCTest").unwrap();
+        std::fs::write(module.join("StoreSwift.o"), b"store code, no test runtime").unwrap();
+        std::fs::write(tests.join("StoreTests.o"), b"import XCTest").unwrap();
         std::fs::write(
             support.join("TestUtilities.o"),
             b"links XCTest for its helpers",
@@ -6857,6 +6857,6 @@ mod tests {
         let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         collect_objects(&build, None, &mut targets);
         let keys: Vec<&str> = targets.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["RealmSwift-t.build"]);
+        assert_eq!(keys, ["StoreSwift-t.build"]);
     }
 }

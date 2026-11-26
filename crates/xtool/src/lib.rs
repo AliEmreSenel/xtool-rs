@@ -2579,7 +2579,7 @@ async fn rsd(conn: Connection) -> Result<()> {
         let mut proxy = mobdev::services::Tunnel::start(&mut client)?;
         let params = proxy.handshake()?;
         let mut net = mobdev::tunnel::Net::open(&params, proxy.into_stream())?;
-        // The peer id: the reference client keeps one host-wide on disk, and every
+        // The peer id: one host-wide id, and every
         // connection to one tunnel has to share it.
         let peer_uuid = [
             0x78, 0x74, 0x6f, 0x6f, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2a,
@@ -2636,7 +2636,7 @@ const SVC_DEBUGPROXY: &str = "com.apple.internal.dt.remote.debugproxy";
 /// RemoteXPC service, which speaks XPC on the wire.
 const SVC_FETCH_SYMBOLS: &str = "com.apple.dt.remoteFetchSymbols";
 /// The side-channel id the list request carries. Any uuid works: the
-/// service does not read it back (the reference client sends a fresh one).
+/// service does not read it back.
 const SIDE_CHANNEL: [u8; 16] = [
     0x78, 0x74, 0x6f, 0x6f, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2a,
 ];
@@ -2662,8 +2662,8 @@ async fn crash(cmd: CrashCmd) -> Result<()> {
         CrashCmd::Get { name } => {
             on_device(move || {
                 with_crash_service(&mut |afc| {
-                    // The service opens by full path from its root: the reference client
-                    // lists "/name" and opens exactly that (measured).
+                    // The service opens by full path from its root: a listing
+                    // names "/name", and that is what opens (measured).
                     let path = if name.starts_with('/') {
                         name.clone()
                     } else {

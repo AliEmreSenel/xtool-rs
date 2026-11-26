@@ -471,7 +471,7 @@ mod tests {
             r#"
 NSString *a = NSLocalizedString(@"greeting", @"A greeting");
 NSString *b = NSLocalizedStringFromTable(@"bye", @"Chat", @"A farewell");
-NSString *c = NSLocalizedStringWithDefaultValue(@"title", @"Chat", bundle, @"Signal", @"A name");
+NSString *c = NSLocalizedStringWithDefaultValue(@"title", @"Chat", bundle, @"Example", @"A name");
 NSString *d = [[NSBundle mainBundle] localizedStringForKey:@"seed" value:@"Seed me" table:@"Settings"];
 "#,
         )
@@ -489,7 +489,7 @@ NSString *d = [[NSBundle mainBundle] localizedStringForKey:@"seed" value:@"Seed 
         assert!(chat.contains("\"bye\" = \"bye\";"), "{chat}");
         // The default value wins for a WithDefaultValue key, and the
         // message send's own value for a localizedStringForKey one.
-        assert!(chat.contains("\"title\" = \"Signal\";"), "{chat}");
+        assert!(chat.contains("\"title\" = \"Example\";"), "{chat}");
         let settings = std::fs::read_to_string(dir.join("out/Settings.strings")).expect("settings");
         assert!(settings.contains("\"seed\" = \"Seed me\";"), "{settings}");
     }

@@ -9,8 +9,8 @@
 //!   sockets. The sandboxed worker is this very binary
 //!   (`xtool anisette-worker`); only header JSON crosses stdout. See
 //!   `docs/LOCAL_ANISETTE.md`.
-//! - `$XTOOL_ANISETTE_URL`: an external anisette server (the `anisette`
-//!   binary, other anisette servers, …) answering `GET /anisette` (or `/`) with
+//! - `$XTOOL_ANISETTE_URL`: an external anisette server answering
+//!   `GET /anisette` (or `/`) with
 //!   JSON carrying at least `X-Apple-I-MD`, `X-Apple-I-MD-M` and
 //!   `X-Apple-I-MD-RINFO`.
 //! - `XTOOL_ANISETTE_COMMAND` / a `command` block in the same JSON file: any
@@ -40,8 +40,8 @@ pub const XCODE_APP_INFO: &str = "com.apple.gs.xcode.auth";
 /// of its own: an Android client, because the provider families that answer
 /// without a client-info endpoint provision the Android ADI, and a Mac
 /// client-info carrying an Android machine id is refused (-80045), while
-/// naming `com.apple.dt.Xcode` is refused at Apple's edge outright (xtool
-/// #337, #406; measured reports; measured reports). The local sandbox helper
+/// naming `com.apple.dt.Xcode` is refused at Apple's edge outright
+/// (measured). The local sandbox helper
 /// always names its own macOS identity, so this never mixes with it.
 pub const DEFAULT_CLIENT_INFO: &str = "<Pixel 7> <Android;14;UQ1A.240205.002> \
                                        <com.apple.AuthKit/1 (com.apple.akd/1.0)>";

@@ -1681,7 +1681,7 @@ impl Settings {
             let name = parts.next().unwrap_or_default();
             let modifiers: Vec<_> = parts.collect();
             // A name built out of a setting names a setting of its own. One app
-            // chooses the kernel's log handler with
+            // chooses its log handler with
             // `APP_LOGGER = $(APP_LOGGER_$(PLATFORM_NAME))`, and the name
             // exists only once the inner reference is read: looking the
             // unexpanded name up finds nothing, and the setting is empty.
@@ -2874,15 +2874,15 @@ mod tests {
 			isa = PBXAggregateTarget;
 			buildPhases = ();
 			dependencies = ();
-			name = "iSH pre";
-			productName = "iSH pre";
+			name = "Shell pre";
+			productName = "Shell pre";
 		};
 		AA04 = {
 			isa = PBXNativeTarget;
 			buildPhases = ();
 			dependencies = (AA05, AA07);
-			name = iSH;
-			productName = iSH;
+			name = Shell;
+			productName = Shell;
 			productType = "com.apple.product-type.application";
 		};
 		AA05 = {
@@ -2899,14 +2899,14 @@ mod tests {
 		};
 		AA07 = {
 			isa = PBXTargetDependency;
-			target = AA03 /* iSH pre */;
+			target = AA03 /* Shell pre */;
 			targetProxy = AA08;
 		};
 		AA08 = {
 			isa = PBXContainerItemProxy;
 			containerPortal = AA01 /* Project object */;
 			proxyType = 1;
-			remoteInfo = "iSH pre";
+			remoteInfo = "Shell pre";
 		};
 		AA09 = {
 			isa = PBXFileReference;
@@ -2925,7 +2925,7 @@ mod tests {
 			buildSettings = {
 				MESON_BUILD_DIR = "$(CONFIGURATION_BUILD_DIR)/meson";
 				NINJA_STYLE = "${MESON_BUILD_DIR}/p";
-				NINJA_TARGETS = ("libish.a", libfakefs.a, libish_emu.a);
+				NINJA_TARGETS = ("libcore.a", libfs.a, libcore_emu.a);
 			};
 			name = Release;
 		};
@@ -3251,10 +3251,13 @@ mod tests {
         let ninja = project.target("Ninja").expect("Ninja");
         assert_eq!(ninja.kind(), TargetKind::Legacy);
         assert_eq!(
-            project.target("iSH pre").expect("aggregate").kind(),
+            project.target("Shell pre").expect("aggregate").kind(),
             TargetKind::Aggregate
         );
-        assert_eq!(project.target("iSH").expect("iSH").kind(), TargetKind::App);
+        assert_eq!(
+            project.target("Shell").expect("Shell").kind(),
+            TargetKind::App
+        );
 
         let settings = ninja
             .settings_with(
@@ -3266,7 +3269,7 @@ mod tests {
             .expect("settings");
         let tool = ninja.build_tool(&settings).expect("tool");
         assert_eq!(tool.program, Path::new("/p/app/xcode-ninja.sh"));
-        assert_eq!(tool.arguments, ["libish.a", "libfakefs.a", "libish_emu.a"]);
+        assert_eq!(tool.arguments, ["libcore.a", "libfs.a", "libcore_emu.a"]);
         assert_eq!(
             tool.working_directory,
             Path::new("/out/Release-iphoneos/meson"),
@@ -3288,7 +3291,7 @@ mod tests {
     fn dependencies_name_targets_and_nested_projects() {
         let project = Project::parse(SUBPROJECT, Path::new("/p/T.xcodeproj/project.pbxproj"))
             .expect("parses");
-        let app = project.target("iSH").expect("iSH");
+        let app = project.target("Shell").expect("Shell");
         assert_eq!(
             app.dependencies(),
             [
@@ -3299,7 +3302,7 @@ mod tests {
                 Dependency::Target("AA03".to_owned()),
             ]
         );
-        assert_eq!(app.dependency_names(), ["libarchive", "iSH pre"]);
+        assert_eq!(app.dependency_names(), ["libarchive", "Shell pre"]);
     }
 
     #[test]
@@ -3632,7 +3635,7 @@ mod tests {
             );
             d.insert(
                 "ROOT_BUNDLE_IDENTIFIER".to_owned(),
-                Value::from("app.ish.iSH"),
+                Value::from("com.example.Shell"),
             );
         });
         let app = dict_of(|d| {
@@ -3649,12 +3652,12 @@ mod tests {
         });
         assert_eq!(
             settings(merge_layers([&project, &app])).bundle_id(),
-            Some("app.ish.iSH".to_owned()),
+            Some("com.example.Shell".to_owned()),
             "a layer that repeats its own name inherits the layer below"
         );
         assert_eq!(
             settings(merge_layers([&project, &provider])).bundle_id(),
-            Some("app.ish.iSH.FileProvider".to_owned()),
+            Some("com.example.Shell.FileProvider".to_owned()),
             "the suffix written beside the reference survives"
         );
     }
@@ -3742,7 +3745,7 @@ mod tests {
 
     #[test]
     fn a_name_built_from_a_setting_names_a_setting() {
-        // One app chooses the kernel's log handler per platform with
+        // One app chooses its log handler per platform with
         // `APP_LOGGER = $(APP_LOGGER_$(PLATFORM_NAME))`. The name of the
         // setting exists only once the inner reference has been read, so an
         // expansion that looks the raw name up finds nothing and leaves the
@@ -3751,13 +3754,13 @@ mod tests {
         let map = dict_of(|d| {
             d.insert("PLATFORM".to_owned(), Value::from("iphoneos"));
             d.insert(
-                "ISH_LOGGER".to_owned(),
-                Value::from("$(ISH_LOGGER_$(PLATFORM))"),
+                "APP_LOGGER".to_owned(),
+                Value::from("$(APP_LOGGER_$(PLATFORM))"),
             );
-            d.insert("ISH_LOGGER_iphoneos".to_owned(), Value::from("nslog"));
+            d.insert("APP_LOGGER_iphoneos".to_owned(), Value::from("nslog"));
         });
         assert_eq!(
-            settings(map).get("ISH_LOGGER"),
+            settings(map).get("APP_LOGGER"),
             Some("nslog".to_owned()),
             "the name is expanded before it is looked up"
         );

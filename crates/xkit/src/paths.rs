@@ -51,8 +51,8 @@ pub fn usbmuxd_socket() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/var/run/usbmuxd"))
 }
 
-/// Base URL of an external anisette (Apple device attestation) server:
-/// `anisette`, other anisette servers, … Unset — the default — xtool mints the
+/// Base URL of an external anisette (Apple device attestation) server.
+/// Unset — the default — xtool mints the
 /// headers through the local sandbox helper configured in
 /// `$XTOOL_HOME/anisette.json` (see `docs/LOCAL_ANISETTE.md`).
 pub fn anisette_url() -> Option<String> {

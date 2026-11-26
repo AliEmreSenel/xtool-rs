@@ -206,8 +206,8 @@ impl GrandSlamClient {
         let anisette = AnisetteData::fetch(self.http()).await?;
         let mut headers = vec![
             ("Accept".to_owned(), "application/x-buddyml".to_owned()),
-            // The 2FA endpoints are plain-plist RPC; measured reports types
-            // their body `application/x-plist`.
+            // The 2FA endpoints are plain-plist RPC with an
+            // `application/x-plist` body.
             ("Content-Type".to_owned(), "application/x-plist".to_owned()),
             ("X-Apple-App-Info".to_owned(), XCODE_APP_INFO.to_owned()),
             (XCODE_VERSION_KEY.to_owned(), XCODE_VERSION.to_owned()),
@@ -450,13 +450,13 @@ mod tests {
     /// The rule Apple's edge runs on the Grand Slam service, measured live
     /// with this crate's own client. Client-info naming `com.apple.dt.Xcode`
     /// is refused with a 190-byte HTML 503 before anything is evaluated —
-    /// the 503 that breaks every login reporting that identity (measured reports,
-    /// #404; measured reports; measured reports) — while the akd identities reach
+    /// the 503 that breaks every login reporting that identity — while the
+    /// akd identities reach
     /// the service and get the ordinary 401.
     ///
     /// Requests are paced: several unauthenticated POSTs a few seconds apart
     /// earn the whole IP a blanket 503 for a while — the throttle
-    /// anisette servers tells clients to ride out with 5–15 s
+    /// anisette servers ask clients to ride out with 5–15 s
     /// retries — which measures nothing. Needs network, takes two minutes.
     ///
     /// ```text

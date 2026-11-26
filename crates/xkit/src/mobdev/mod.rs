@@ -13,7 +13,7 @@
 //! calls in `tokio::task::spawn_blocking` so the device work never blocks the
 //! async runtime, and the module has no tokio dependency at all.
 //!
-//! Wire protocols implemented from the the reference library sources:
+//! Wire protocols:
 //! usbmuxd's 16-byte little-endian header + XML plist, lockdownd's 4-byte
 //! big-endian length + XML plist, AFC's `CFA6LPAA` 40-byte header, the raw
 //! GDB remote serial protocol of debugserver.
@@ -206,7 +206,7 @@ pub fn tls_context(
             | SslOptions::IGNORE_UNEXPECTED_EOF,
     );
     builder.set_security_level(0);
-    // The reference library's chain: the root certificate in the leaf slot
+    // The chain the device expects: the root certificate in the leaf slot
     // (matching the root private key), the host certificate after it.
     let root = X509::from_pem(root_cert_pem)?;
     let host = X509::from_pem(host_cert_pem)?;

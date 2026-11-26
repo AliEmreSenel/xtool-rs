@@ -304,8 +304,7 @@ impl<S: Read + Write> InstallationProxy<S> {
     }
 
     fn send(&mut self, command: &Dictionary) -> Result<()> {
-        // The command as binary plist: the reference client's `send_plist` writes
-        // `plist.dumps(data)`, which defaults to FMT.BINARY, and the tunnel
+        // The command as binary plist: the tunnel
         // shim's daemon closes the stream unread on an XML command
         // (measured: Install as XML gets no reply at all). The framing --
         // the big-endian length, then the payload -- is the same.
@@ -486,8 +485,7 @@ impl<S: Read + Write> InstallationProxy<S> {
 
 /// Where an `.ipa` is staged on the device before installation. Xtool uses
 /// `/PublicStaging` (AFC's root), which installation_proxy can read; the
-/// staged file keeps the `.ipa` suffix of the reference client's own staging names
-/// (`/PublicStaging/the reference client/<uuid>.ipa`).
+/// staged file keeps its `.ipa` suffix (`/PublicStaging/<uuid>.ipa`).
 pub const STAGING_DIR: &str = "/PublicStaging";
 
 /// mobile_image_mounter: developer disk images and the developer mode flag.

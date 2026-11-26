@@ -2828,12 +2828,12 @@ mod tests {
         let products = dir.join("products");
         std::fs::create_dir_all(&products).unwrap();
         std::fs::write(
-            products.join("signal_ffi.c"),
-            "int signal_ffi(void) { return 42; }\n",
+            products.join("core_ffi.c"),
+            "int core_ffi(void) { return 42; }\n",
         )
         .unwrap();
         let built = std::process::Command::new("ar")
-            .args(["rcs", "libsignal_ffi.a", "signal_ffi.c"])
+            .args(["rcs", "libcore_ffi.a", "core_ffi.c"])
             .current_dir(&products)
             .status()
             .unwrap();
@@ -2842,7 +2842,7 @@ mod tests {
         let llvm_lib = librarian(&dir.join("bin"));
         let filelist = dir.join("list");
         std::fs::write(&filelist, "").unwrap();
-        let output = dir.join("libLibSignalFfi.a");
+        let output = dir.join("libLibCoreFfi.a");
         let dependency_info = dir.join("dep");
         let run = spawn_fresh(
             &llvm_lib,
@@ -2857,7 +2857,7 @@ mod tests {
                 "-filelist",
                 &filelist.to_string_lossy(),
                 "-no_warning_for_no_symbols",
-                "-lsignal_ffi",
+                "-lcore_ffi",
                 "-dependency_info",
                 &dependency_info.to_string_lossy(),
                 "-o",
