@@ -15,6 +15,7 @@ cbc.workspace = true
 cipher.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+flatbuffers.workspace = true
 flate2.workspace = true
 hex.workspace = true
 hmac.workspace = true

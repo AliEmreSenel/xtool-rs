@@ -3456,6 +3456,22 @@ impl<'a> Context<'a> {
         let plist = self.bundle_plist(settings, work, package)?;
         Value::Dictionary(plist).to_file_xml(dir.join("Info.plist"))?;
 
+        // Xcode's App Intents training step, after the extraction: the
+        // phrase models Siri and Spotlight recognise the bundle's App
+        // Shortcuts by, named for the app its Info.plist names.
+        if const_values.is_some() {
+            match crate::appintents::write_shortcut_models(&dir) {
+                Ok(warnings) => {
+                    for warning in warnings {
+                        tracing::warn!("{product}: {warning}");
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    "{product} carries no App Shortcuts phrase models, so Siri will not recognise its shortcut phrases: {e}"
+                ),
+            }
+        }
+
         // Signing reads the entitlements from the bundle, under the name Xcode uses.
         if let Some(path) = settings.entitlements() {
             std::fs::copy(&path, dir.join(format!("{executable}.entitlements"))).map_err(|e| {

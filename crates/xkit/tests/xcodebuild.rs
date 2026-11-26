@@ -117,6 +117,15 @@ fn builds_a_swift_app_for_the_device() {
         "name"
     );
     assert!(app.dir.join("Metadata.appintents/version.json").is_file());
+    assert_eq!(metadata["autoShortcuts"][0]["actionIdentifier"], "Greet");
+    // The shortcut's phrases, in the model Siri reads: one LZFSE block
+    // around the model, which names the app's bundle.
+    let model = std::fs::read(app.dir.join("Metadata.appintents/nlu/nlu.lzfse"))
+        .expect("the shortcut phrase model");
+    assert!(model.starts_with(b"bvx-") && model.ends_with(b"bvx$"));
+    assert!(model
+        .windows(b"dev.xtool.buildtest".len())
+        .any(|w| w == b"dev.xtool.buildtest"));
 
     // A script's `swift` is this build's shim: the toolchain's driver,
     // with the SDKROOT that poisons its host compiles dropped.

@@ -10,4 +10,16 @@ struct Greet: AppIntent {
     }
 }
 
+// The shortcut the build's phrase model recognises.
+struct Shortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: Greet(),
+            phrases: ["Greet in \(.applicationName)"],
+            shortTitle: "Greet",
+            systemImageName: "hand.wave"
+        )
+    }
+}
+
 print("hello from BuildTest")

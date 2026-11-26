@@ -88,10 +88,12 @@ implementation is included in or distributed with this project.
 
 ## sweetpad
 
-xtool's App Intents metadata extraction (`crates/xkit/src/appintents/`) is
-derived from [sweetpad](https://github.com/sweetpad-dev/sweetpad), and its
-test fixtures (`crates/xkit/tests/fixtures/appintents/`) are sweetpad's
-captures of Xcode's output for sweetpad's own probe sources. sweetpad is
+xtool's App Intents metadata extraction and App Shortcuts phrase models
+(`crates/xkit/src/appintents/`) are derived from
+[sweetpad](https://github.com/sweetpad-dev/sweetpad). The English negative
+phrases (`crates/xkit/src/appintents/negatives.json`) and the test fixtures
+(`crates/xkit/tests/fixtures/appintents/`) are sweetpad's captures of
+Xcode's output for sweetpad's own probe sources. sweetpad is
 distributed under the following license:
 
 ```text

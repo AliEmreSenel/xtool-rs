@@ -29,6 +29,8 @@ plist = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+# App Shortcuts phrase models are FlatBuffers.
+flatbuffers = "25.12.19"
 
 # Apple / crypto formats
 aes = "0.9"
