@@ -300,6 +300,7 @@ impl<'a> Graph<'a> {
                 | "collectionViewCell"
                 | "collectionViewCellContentView"
                 | "stepper"
+                | "webView"
         );
         if view {
             if let Some(rect) = el

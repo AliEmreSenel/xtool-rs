@@ -409,6 +409,9 @@ fn class_of(el: &El) -> String {
         "visualEffectView" => "UIVisualEffectView",
         "blurEffect" => "UIBlurEffect",
         "wkWebView" => "WKWebView",
+        // Deprecated, but UIKit still has it, and a pod's storyboard - ADAL's
+        // sign-in, in VLC - still names it.
+        "webView" => "UIWebView",
         "wkWebViewConfiguration" => "WKWebViewConfiguration",
         "wkPreferences" => "WKPreferences",
         "viewController" | "viewControllerPlaceholder" => "UIViewController",
@@ -762,6 +765,7 @@ mod tests {
                 <button id="Tab-00-001"/>
                 <button id="Esc-00-002"/>
                 <stepper id="Stp-00-004"/>
+                <webView id="Web-00-007"/>
                 <collectionViewCell id="Cel-00-005">
                     <collectionViewCellContentView key="contentView" id="Cnt-00-006"/>
                 </collectionViewCell>
@@ -785,16 +789,18 @@ mod tests {
         .expect("compiles");
         let archive = nib::Archive::read(&std::fs::read(&out).expect("nib")).expect("reads");
         let records = archive.records().unwrap();
-        // Every class is one UIKit has: a stepper is a `UIStepper`, a
-        // cell's content view a plain view.
+        // Every class is one UIKit has: a stepper is a `UIStepper`, a web
+        // view a `UIWebView`, a cell's content view a plain view.
         for missing in [
             "OutletCollection",
             "Stepper",
             "CollectionViewCellContentView",
+            "WebView",
         ] {
             assert!(!records.iter().any(|r| r.class == missing), "{missing}");
         }
         assert!(records.iter().any(|r| r.class == "UIStepper"));
+        assert!(records.iter().any(|r| r.class == "UIWebView"));
         let get = |record: &nib::Object, key: &str| {
             record
                 .properties
