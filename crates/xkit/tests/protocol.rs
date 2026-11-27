@@ -1226,6 +1226,16 @@ fn test_profile(cert_der: &[u8], key_pem: &str) -> Vec<u8> {
                     "com.apple.developer.team-identifier".into(),
                     Value::from("TEAMID1234"),
                 );
+                // Every development profile grants the team's keychain.
+                e.insert(
+                    "keychain-access-groups".into(),
+                    Value::Array(vec![Value::from("TEAMID1234.*")]),
+                );
+                // The group provisioning registered for `group.com.example.shared`.
+                e.insert(
+                    "com.apple.security.application-groups".into(),
+                    Value::Array(vec![Value::from("group.XTL-TEAMID1234.com.example.shared")]),
+                );
             }),
         );
     });
@@ -1474,8 +1484,10 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("Hello.app");
     write_bundle(&app, "com.example.Hello", "Hello");
-    // A grant the profile never mentions, and a get-task-allow that is wrong for
-    // a debug build: the file supplies the capability, signing fixes the rest.
+    // A keychain group for another team, a get-task-allow that is wrong for a
+    // debug build, and a grant the profile leaves out - iSH's fonts - which
+    // iOS would refuse to install: signing fixes the first two and drops the
+    // third.
     std::fs::write(
         app.join("Hello.entitlements"),
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1483,6 +1495,7 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
 <plist version="1.0"><dict>
 <key>keychain-access-groups</key><array><string>OLDTEAM.shared</string></array>
 <key>get-task-allow</key><false/>
+<key>com.apple.developer.user-fonts</key><array><string>app-usage</string></array>
 </dict></plist>"#,
     )
     .unwrap();
@@ -1532,6 +1545,77 @@ fn a_bundle_with_its_own_entitlements_file_is_signed_with_them() {
         dict.get("get-task-allow").and_then(|v| v.as_boolean()),
         Some(true),
         "a debug build is debuggable whatever the file says"
+    );
+    assert!(
+        !dict.contains_key("com.apple.developer.user-fonts"),
+        "a grant the profile leaves out is not signed: {xml}"
+    );
+}
+
+/// A bundle that names its app group as the project does is signed with the
+/// group provisioning issued for it, which is the one its profile grants, and
+/// its Info.plist - a File Provider's document group - names that group too.
+/// A group the profile does not grant is left out of the signature.
+#[test]
+fn an_app_group_is_signed_as_the_group_provisioning_issued() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("Hello.app");
+    write_bundle(&app, "com.example.Hello", "Hello");
+    let mut info = plist::Value::from_file(app.join("Info.plist"))
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
+    info.insert(
+        "NSExtension".into(),
+        plistx::dict_with(|d| {
+            d.insert(
+                "NSExtensionFileProviderDocumentGroup".into(),
+                Value::from("group.com.example.shared"),
+            );
+        }),
+    );
+    plist::Value::Dictionary(info)
+        .to_file_xml(app.join("Info.plist"))
+        .unwrap();
+    std::fs::write(
+        app.join("Hello.entitlements"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.application-groups</key>
+<array><string>group.com.example.shared</string><string>group.com.example.other</string></array>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let profile = Mobileprovision::from_der(&test_profile(certificate.der(), &key_pem)).unwrap();
+    let selection = sign::Selection {
+        profile,
+        identity: sign::Identity {
+            team_id: "TEAMID1234".to_owned(),
+            certificate,
+            key_pem,
+        },
+    };
+    sign::sign_app(&app, &selection, true).unwrap();
+
+    let signed = plist::Value::from_file(app.join("Hello.entitlements"))
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
+    assert_eq!(
+        signed["com.apple.security.application-groups"],
+        Value::Array(vec![Value::from("group.XTL-TEAMID1234.com.example.shared")])
+    );
+    let info = plist::Value::from_file(app.join("Info.plist")).unwrap();
+    assert_eq!(
+        info.as_dictionary().unwrap()["NSExtension"]
+            .as_dictionary()
+            .unwrap()
+            .str("NSExtensionFileProviderDocumentGroup"),
+        Some("group.XTL-TEAMID1234.com.example.shared")
     );
 }
 

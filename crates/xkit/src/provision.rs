@@ -21,7 +21,7 @@ pub const GROUP_PREFIX: &str = "group.";
 pub const NAME_PREFIX: &str = "XTool ";
 
 /// The entitlement that asks for the app-groups capability.
-const APP_GROUPS: &str = "com.apple.security.application-groups";
+pub const APP_GROUPS: &str = "com.apple.security.application-groups";
 
 /// The part of a bundle id that survives a rewrite. An id that already carries
 /// the prefix loses its first component, so provisioning an already provisioned

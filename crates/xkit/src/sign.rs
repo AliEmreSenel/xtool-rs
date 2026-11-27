@@ -275,11 +275,116 @@ fn bundle_entitlements(
 ) -> Result<Vec<u8>> {
     if let Some(dict) = entitlements_file(dir, executable)? {
         let dict = retarget(dict, bundle_id, recipe.team, recipe.debug);
+        let profile = bundle_profile(dir, recipe.profile);
+        let dict = granted(dict, &profile.entitlements(), bundle_id);
         return crate::plistx::encode_xml(&Value::Dictionary(dict));
     }
     // No file: the profile issued for this bundle carries its grants. Signing
     // writes one per bundle, so an extension is signed under its own ID.
     recipe.entitlements(dir, bundle_id)
+}
+
+/// The entitlements of `wanted` the profile grants. iOS installs nothing
+/// whose signature asks for an entitlement its profile leaves out, and a
+/// file may name one no capability registers - iSH's
+/// `com.apple.developer.user-fonts` - or one a free team cannot have; that
+/// one is dropped, and said so, rather than failing the install.
+///
+/// An app group is granted under the id provisioning issued it -
+/// `group.app.ish.iSH` as `group.XTL-<team>.app.ish.iSH` - so a group the
+/// file names is signed as the issued group it stands for.
+fn granted(mut wanted: Dictionary, profile: &Dictionary, bundle_id: &str) -> Dictionary {
+    wanted.retain(|key, _| {
+        let grants = profile.contains_key(key);
+        if !grants {
+            tracing::warn!(
+                "{bundle_id}: signed without `{key}`, which its provisioning profile does not grant"
+            );
+        }
+        grants
+    });
+    let issued = string_array(profile.get(crate::provision::APP_GROUPS));
+    if let Some(Value::Array(groups)) = wanted.get_mut(crate::provision::APP_GROUPS) {
+        groups.retain_mut(|group| {
+            let Some(id) = group.as_string().map(str::to_owned) else {
+                return false;
+            };
+            match issued_group(&issued, &id) {
+                Some(granted) => {
+                    *group = Value::from(granted);
+                    true
+                }
+                None => {
+                    tracing::warn!(
+                        "{bundle_id}: signed without app group `{id}`, which its provisioning profile does not grant"
+                    );
+                    false
+                }
+            }
+        });
+    }
+    wanted
+}
+
+/// The group of `issued` that `id` stands for: itself, or the group
+/// provisioning registered for it under the account's prefix.
+fn issued_group<'a>(issued: &[&'a str], id: &str) -> Option<&'a str> {
+    if let Some(same) = issued.iter().find(|group| **group == id) {
+        return Some(same);
+    }
+    let sanitized = crate::provision::sanitize_group(id);
+    issued
+        .iter()
+        .find(|group| crate::provision::sanitize_group(group) == sanitized)
+        .copied()
+}
+
+fn string_array(value: Option<&Value>) -> Vec<&str> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_string).collect())
+        .unwrap_or_default()
+}
+
+/// Point the group ids a bundle's Info.plist names - a File Provider's
+/// `NSExtensionFileProviderDocumentGroup` - at the groups its signature
+/// carries: the extension finds its files in the group the app was issued,
+/// not in the one the project named.
+fn retarget_info_groups(dir: &Path, entitlements: &[u8]) -> Result<()> {
+    let signed = plist::Value::from_reader_xml(entitlements)
+        .ok()
+        .and_then(Value::into_dictionary)
+        .unwrap_or_default();
+    let groups = string_array(signed.get(crate::provision::APP_GROUPS));
+    if groups.is_empty() {
+        return Ok(());
+    }
+    fn walk(value: &mut Value, groups: &[&str]) -> bool {
+        match value {
+            Value::String(text) if text.starts_with(crate::provision::GROUP_PREFIX) => {
+                match issued_group(groups, text) {
+                    Some(group) if group != text => {
+                        *text = group.to_owned();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |changed, item| walk(item, groups) | changed),
+            Value::Dictionary(dict) => dict
+                .iter_mut()
+                .fold(false, |changed, (_, item)| walk(item, groups) | changed),
+            _ => false,
+        }
+    }
+    let path = dir.join("Info.plist");
+    let mut info = Value::from_file(&path)?;
+    if walk(&mut info, &groups) {
+        info.to_file_xml(&path)?;
+    }
+    Ok(())
 }
 
 /// Sign a built `.app` bundle in place: nested code, then the app's executable,
@@ -384,6 +489,7 @@ fn sign_bundle(dir: &Path, recipe: &Recipe) -> Result<()> {
     let executable = executable_of(dir)?;
     let xml = bundle_entitlements(dir, recipe, &bundle_id, &executable)?;
     std::fs::write(dir.join(format!("{executable}.entitlements")), &xml)?;
+    retarget_info_groups(dir, &xml)?;
     sign_nested(dir, &bundle_id, recipe, None)?;
     let resources = seal_resources(dir, &executable)?;
     let info = std::fs::read(dir.join("Info.plist"))?;
