@@ -2097,8 +2097,52 @@ fn apple_clang_args(args: &[String], sdk_name: Option<&str>) -> Result<Vec<Strin
             ]);
         }
     }
-    out.extend(args.iter().cloned());
+    out.extend(caller_args(args));
+    // A link ends with the platform's clang runtime, as Apple's driver
+    // ends it: an `@available` check calls `__isPlatformVersionAtLeast`
+    // from it, and this clang's own resource directory has no Darwin one.
+    if !compile {
+        if let Some(runtime) = &paths.runtime {
+            out.push(runtime.display().to_string());
+        }
+    }
     Ok(out)
+}
+
+/// The caller's own arguments, less what names an Xcode this machine does
+/// not have: `-ld_classic` and `-ld_new` choose between Apple's two
+/// linkers, and ld64.lld would read them as libraries to link; a
+/// `-isysroot` that does not exist - Xcode's default path, which .NET's
+/// native AOT link names off a Mac - gives way to the SDK this clang was
+/// handed first.
+fn caller_args(args: &[String]) -> Vec<String> {
+    let linker_choice = |arg: &str| {
+        matches!(
+            arg,
+            "-ld_classic" | "-ld_new" | "-Wl,-ld_classic" | "-Wl,-ld_new"
+        )
+    };
+    let mut out = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let next = args.get(index + 1).map(String::as_str);
+        if linker_choice(arg) {
+            index += 1;
+            continue;
+        }
+        if arg == "-Xlinker" && next.is_some_and(linker_choice) {
+            index += 2;
+            continue;
+        }
+        if arg == "-isysroot" && next.is_some_and(|path| !Path::new(path).exists()) {
+            index += 2;
+            continue;
+        }
+        out.push(args[index].clone());
+        index += 1;
+    }
+    out
 }
 
 /// The installed Darwin SDK, named for xcrun's SDK answers.
