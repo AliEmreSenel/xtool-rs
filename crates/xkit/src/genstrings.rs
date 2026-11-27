@@ -52,7 +52,11 @@ pub fn run(args: &[String]) -> Result<()> {
         let Ok(text) = std::fs::read_to_string(input) else {
             continue;
         };
-        for call in scan(&text) {
+        // Apple's scanner reads a C-family source's comments as code: a
+        // call left in a commented-out line - one of VLC's Google Drive
+        // alerts - still names its key in the table.
+        let swift = input.extension().is_some_and(|ext| ext == "swift");
+        for call in scan(&text, swift) {
             if call.key.is_empty() {
                 continue;
             }
@@ -63,8 +67,16 @@ pub fn run(args: &[String]) -> Result<()> {
                     found.last_mut().unwrap()
                 }
             };
-            if !entries.iter().any(|(key, _, _)| *key == call.key) {
-                entries.push((call.key, call.value, call.comment));
+            match entries.iter_mut().find(|(key, _, _)| *key == call.key) {
+                // A key used again keeps the comment one of its uses gave:
+                // VLC names one key with an empty comment and again with
+                // the note its translators read.
+                Some((_, _, comment)) => {
+                    if comment.as_deref().is_none_or(str::is_empty) {
+                        *comment = call.comment;
+                    }
+                }
+                None => entries.push((call.key, call.value, call.comment)),
             }
         }
     }
@@ -111,7 +123,7 @@ type Entry = (String, String, Option<String>);
 /// string literal, a literal behind a Swift label, or an expression to
 /// skip - a bundle, a nil, anything the scan has no use for. A literal
 /// arrives quoted-stripped and escape-resolved.
-fn scan(text: &str) -> Vec<Call> {
+fn scan(text: &str, skip_comments: bool) -> Vec<Call> {
     let bytes = text.as_bytes();
     let mut calls = Vec::new();
     let mut at = 0;
@@ -122,17 +134,28 @@ fn scan(text: &str) -> Vec<Call> {
             at = cursor.max(at + 1);
             continue;
         }
+        // A comment is not code, but Apple's scanner reads the calls in a
+        // C-family source's comments all the same: its text is scanned on
+        // its own, so a stray quote in it cannot swallow the code after.
         if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'/') {
             at += 2;
+            let start = at;
             while at < bytes.len() && bytes[at] != b'\n' {
                 at += 1;
+            }
+            if !skip_comments {
+                calls.extend(scan(&text[start..at], false));
             }
             continue;
         }
         if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'*') {
             at += 2;
+            let start = at;
             while at + 1 < bytes.len() && !(bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/')) {
                 at += 1;
+            }
+            if !skip_comments {
+                calls.extend(scan(&text[start..at.min(bytes.len())], false));
             }
             at = (at + 2).min(bytes.len());
             continue;
@@ -425,12 +448,22 @@ fn write_strings(file: &Path, entries: &[Entry], all: bool) -> Result<()> {
             merged.push((key.clone(), value.clone(), comment.clone()));
         }
     }
+    // Apple's layout, which the scripts that read the output parse: the
+    // keys in order, each under its comment - "No comment provided by
+    // engineer." where the source gave none - and a blank line after it.
+    // VLC's update_strings.py carries a comment over to the next pair until
+    // it reaches a blank line.
+    merged.sort_by(|a, b| a.0.cmp(&b.0));
     let mut text = String::new();
     for (key, value, comment) in &merged {
-        if let Some(comment) = comment {
-            text.push_str(&format!("/* {} */\n", comment.replace("*/", "* /")));
-        }
-        text.push_str(&format!("\"{}\" = \"{}\";\n", escape(key), escape(value)));
+        let comment = comment
+            .as_deref()
+            .filter(|comment| !comment.is_empty())
+            .unwrap_or("No comment provided by engineer.");
+        // The comment as the source spelled it: its escapes stay escapes,
+        // and the comment stays on its line.
+        text.push_str(&format!("/* {} */\n", escape(comment).replace("*/", "* /")));
+        text.push_str(&format!("\"{}\" = \"{}\";\n\n", escape(key), escape(value)));
     }
     std::fs::write(file, text)?;
     Ok(())
@@ -559,6 +592,73 @@ let b = NSLocalizedString("titled", tableName: "Chat", value: "Title", comment: 
         .expect("scans");
         let text = std::fs::read_to_string(out.join("Localizable.strings")).expect("read");
         assert!(text.contains("\"kept\" = \"kept\";"), "{text}");
+    }
+
+    /// Each pair stands under its own comment, and a blank line ends it: a
+    /// script that reads the file a line at a time - VLC's - takes a
+    /// comment for every pair up to the next blank line.
+    #[test]
+    fn each_pair_is_written_as_genstrings_writes_it() {
+        let dir = temp("layout");
+        let source = dir.join("a.m");
+        std::fs::write(
+            &source,
+            "NSString *a = NSLocalizedString(@\"ROTATE\", @\"A hint\");\n\
+             NSString *b = NSLocalizedString(@\"AUDIO\", nil);\n",
+        )
+        .unwrap();
+        run(&[
+            "-o".to_owned(),
+            dir.display().to_string(),
+            source.display().to_string(),
+        ])
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("Localizable.strings")).unwrap();
+        assert_eq!(
+            text,
+            "/* No comment provided by engineer. */\n\"AUDIO\" = \"AUDIO\";\n\n\
+             /* A hint */\n\"ROTATE\" = \"ROTATE\";\n\n"
+        );
+    }
+
+    /// What Apple's tool writes for VLC: a key left in a commented-out
+    /// Objective-C line is in the table, a key named twice keeps the
+    /// comment one use gave it, and that comment is written as the source
+    /// spelled it, escapes and all. A Swift comment names no key.
+    #[test]
+    fn a_c_family_comment_names_its_keys_and_a_comment_keeps_its_escapes() {
+        let dir = temp("vlc");
+        let objc = dir.join("Drive.m");
+        std::fs::write(
+            &objc,
+            "// don't \"quote\n\
+             //[self showAlert:NSLocalizedString(@\"OLD_TITLE\",nil)];\n\
+             NSString *a = NSLocalizedString(@\"LIVE\", nil);\n",
+        )
+        .unwrap();
+        let swift = dir.join("View.swift");
+        std::fs::write(
+            &swift,
+            "let a = NSLocalizedString(\"ADDITION\", comment:\"\")\n\
+             let b = NSLocalizedString(\"ADDITION\", comment:\"\\n should stay\")\n\
+             // NSLocalizedString(\"SWIFT_GONE\", comment: \"\")\n",
+        )
+        .unwrap();
+        run(&[
+            "-o".to_owned(),
+            dir.display().to_string(),
+            objc.display().to_string(),
+            swift.display().to_string(),
+        ])
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("Localizable.strings")).unwrap();
+        assert!(text.contains("\"OLD_TITLE\" = \"OLD_TITLE\";"), "{text}");
+        assert!(text.contains("\"LIVE\" = \"LIVE\";"), "{text}");
+        assert!(
+            text.contains("/* \\n should stay */\n\"ADDITION\" = \"ADDITION\";"),
+            "{text}"
+        );
+        assert!(!text.contains("SWIFT_GONE"), "{text}");
     }
 
     #[test]
