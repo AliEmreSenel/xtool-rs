@@ -255,7 +255,11 @@ fn find_xcframeworks(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
 fn find_xcframeworks_all(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        // A zip made in the Finder carries `__MACOSX`, its files' resource
+        // forks under the same names: iTransmissionFramework's artifact has
+        // a `__MACOSX/iTransmissionFramework.xcframework` of `._` files,
+        // which is no framework. SwiftPM reads past it.
+        if !path.is_dir() || entry.file_name() == "__MACOSX" {
             continue;
         }
         if path.extension().is_some_and(|e| e == "xcframework") {
@@ -2481,6 +2485,14 @@ impl<'a> Context<'a> {
                             // here reads it by path, and the archive
                             // carries the name it ships with.
                             flags.archives.extend(slice_archives(&slice, &stem));
+                            // Its headers answer the importer's includes,
+                            // as Xcode copies a library slice's headers
+                            // into the products' include directory:
+                            // iTransmission's `<libtransmission/...>`.
+                            let headers = slice.join("Headers");
+                            if headers.is_dir() && !flags.includes.contains(&headers) {
+                                flags.includes.push(headers);
+                            }
                         }
                         flags.framework_dirs.push(slice);
                     }
@@ -8372,6 +8384,22 @@ mod tests {
         }
         left.sort();
         assert_eq!(left, ["Fonts.bundle/A.ttf", "Info.plist", "Kit"]);
+    }
+
+    #[test]
+    fn a_finder_zips_resource_forks_are_no_frameworks() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "Kit/Kit.xcframework/Info.plist",
+            "Kit/__MACOSX/Kit.xcframework/._Info.plist",
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let mut found = Vec::new();
+        find_xcframeworks_all(dir.path(), &mut found);
+        assert_eq!(found, [dir.path().join("Kit/Kit.xcframework")]);
     }
 
     #[test]
