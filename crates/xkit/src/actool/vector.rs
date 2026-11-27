@@ -65,6 +65,29 @@ fn render_pdf(data: &[u8], scale: f32) -> std::result::Result<Vec<u8>, String> {
 /// An SVG at its own size: its `width` and `height`, or its view box when
 /// it names none.
 fn render_svg(data: &[u8], scale: f32) -> std::result::Result<Vec<u8>, String> {
+    svg_pixmap(data, scale)?
+        .encode_png()
+        .map_err(|e| format!("cannot encode the rendering: {e}"))
+}
+
+/// An SVG drawn at `scale` times its size in points, as its width, height
+/// and unpremultiplied RGBA pixels: the form a drawing composited further
+/// is read in, with no PNG between.
+pub fn render_svg_rgba(path: &Path, data: &[u8], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+    let pixmap =
+        svg_pixmap(data, scale).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
+    let rgba = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let color = pixel.demultiply();
+            [color.red(), color.green(), color.blue(), color.alpha()]
+        })
+        .collect();
+    Ok((pixmap.width(), pixmap.height(), rgba))
+}
+
+fn svg_pixmap(data: &[u8], scale: f32) -> std::result::Result<resvg::tiny_skia::Pixmap, String> {
     use resvg::{tiny_skia, usvg};
 
     let text = String::from_utf8_lossy(data);
@@ -90,9 +113,7 @@ fn render_svg(data: &[u8], scale: f32) -> std::result::Result<Vec<u8>, String> {
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    pixmap
-        .encode_png()
-        .map_err(|e| format!("cannot encode the rendering: {e}"))
+    Ok(pixmap)
 }
 
 /// The SVG with each CSS `color(display-p3 r g b [/ a])` and
@@ -136,31 +157,7 @@ fn srgb(arguments: &str) -> Option<String> {
     }
     let [r, g, b] = match space {
         "srgb" => values,
-        "display-p3" => {
-            // Both spaces share sRGB's transfer curve; the primaries differ.
-            let decode = |c: f64| {
-                if c.abs() <= 0.04045 {
-                    c / 12.92
-                } else {
-                    c.signum() * ((c.abs() + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            let encode = |c: f64| {
-                if c.abs() <= 0.0031308 {
-                    12.92 * c
-                } else {
-                    c.signum() * (1.055 * c.abs().powf(1.0 / 2.4) - 0.055)
-                }
-            };
-            let [r, g, b] = values.map(decode);
-            // Linear Display P3 to linear sRGB, by way of CIE XYZ (D65).
-            [
-                1.224_940_2 * r - 0.224_940_2 * g,
-                -0.042_056_9 * r + 1.042_056_9 * g,
-                -0.019_637_6 * r - 0.078_636_1 * g + 1.098_273_7 * b,
-            ]
-            .map(encode)
-        }
+        "display-p3" => p3_to_srgb(values),
         _ => return None,
     };
     let byte = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -172,6 +169,34 @@ fn srgb(arguments: &str) -> Option<String> {
         )),
         None => Some(format!("rgb({r}, {g}, {b})")),
     }
+}
+
+/// A Display P3 color as the sRGB color it comes nearest to, both in their
+/// encoded (gamma) form; a color outside sRGB comes back out of `0..=1`.
+pub(super) fn p3_to_srgb(p3: [f64; 3]) -> [f64; 3] {
+    // Both spaces share sRGB's transfer curve; the primaries differ.
+    let decode = |c: f64| {
+        if c.abs() <= 0.04045 {
+            c / 12.92
+        } else {
+            c.signum() * ((c.abs() + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let encode = |c: f64| {
+        if c.abs() <= 0.0031308 {
+            12.92 * c
+        } else {
+            c.signum() * (1.055 * c.abs().powf(1.0 / 2.4) - 0.055)
+        }
+    };
+    let [r, g, b] = p3.map(decode);
+    // Linear Display P3 to linear sRGB, by way of CIE XYZ (D65).
+    [
+        1.224_940_2 * r - 0.224_940_2 * g,
+        -0.042_056_9 * r + 1.042_056_9 * g,
+        -0.019_637_6 * r - 0.078_636_1 * g + 1.098_273_7 * b,
+    ]
+    .map(encode)
 }
 
 /// A CSS number or percentage, as a fraction.

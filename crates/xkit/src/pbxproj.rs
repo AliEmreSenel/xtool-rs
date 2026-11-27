@@ -2319,6 +2319,9 @@ pub enum FileType {
     Dylib,
     XcFramework,
     AssetCatalog,
+    /// An Icon Composer app icon: a folder of layers and the `icon.json`
+    /// that stacks them, compiled by actool beside the asset catalogs.
+    IconComposer,
     Plist,
     Bundle,
     /// A Mach interface definition. Not compiled: a build rule runs `mig` over
@@ -2349,6 +2352,7 @@ impl FileType {
             Some("compiled.mach-o.dylib" | "published.extension.dylib") => return Dylib,
             Some("wrapper.xcframework") => return XcFramework,
             Some("folder.assetcatalog") => return AssetCatalog,
+            Some("folder.iconcomposer.icon") => return IconComposer,
             Some("text.plist.xml" | "text.plist.info" | "text.plist.strings") => return Plist,
             Some(
                 "wrapper.application"
@@ -2379,6 +2383,7 @@ impl FileType {
             "dylib" | "tbd" => Dylib,
             "xcframework" => XcFramework,
             "xcassets" => AssetCatalog,
+            "icon" => IconComposer,
             "plist" | "xcprivacy" => Plist,
             "bundle" => Bundle,
             "defs" => Mig,
@@ -2422,6 +2427,7 @@ impl FileType {
             Dylib => "compiled.mach-o.dylib",
             XcFramework => "wrapper.xcframework",
             AssetCatalog => "folder.assetcatalog",
+            IconComposer => "folder.iconcomposer.icon",
             Plist => "text.plist.xml",
             Bundle => "wrapper.cfbundle",
             Mig => "sourcecode.mig",
@@ -2448,6 +2454,7 @@ fn is_resource_package(path: &Path) -> bool {
     matches!(
         file_type_of(path),
         FileType::AssetCatalog
+            | FileType::IconComposer
             | FileType::Bundle
             | FileType::Framework
             | FileType::XcFramework
@@ -3857,6 +3864,8 @@ mod tests {
             "Base.lproj/Main.storyboard",
             "Images.xcassets/hero.imageset/Contents.json",
             "Images.xcassets/hero.imageset/hero.png",
+            "AppIcon.icon/icon.json",
+            "AppIcon.icon/Assets/logo.svg",
             "Extra.bundle/Inner/data.json",
             "Extra.bundle/DoNotCompile.swift",
             "Ships.atlas/ship.png",
@@ -3887,6 +3896,7 @@ mod tests {
         assert_eq!(
             resources,
             vec![
+                ("AppIcon.icon".into(), None),
                 ("Base.lproj/Main.storyboard".into(), Some("Base".into())),
                 ("Extra.bundle".into(), None),
                 ("Font.otf".into(), None),
@@ -3900,6 +3910,11 @@ mod tests {
                 ("sound.mp3".into(), None),
             ]
         );
+        // An Icon Composer icon is actool's input whole, not its layers.
+        assert!(app
+            .resources(&settings)
+            .iter()
+            .any(|r| r.path.ends_with("AppIcon.icon") && r.kind == FileType::IconComposer));
         let sources = app.sources(&settings);
         assert!(sources
             .iter()

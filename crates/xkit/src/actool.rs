@@ -29,6 +29,7 @@ use crate::car::{self, Record, StoreBuilder, TreeParams};
 use crate::pack;
 use crate::{Error, Result};
 
+mod composer;
 mod icons;
 mod raster;
 mod vector;
@@ -75,6 +76,9 @@ pub struct Rendition {
 pub struct Asset {
     pub name: String,
     pub renditions: Vec<Rendition>,
+    /// An app icon set: its renditions are the icon files' source, not an
+    /// image the bundle is looked up for.
+    pub icon: bool,
 }
 
 /// A compiled catalog: the store's bytes and the asset names it carries.
@@ -565,7 +569,12 @@ fn walk_group(dir: &Path, namespace: &str) -> Result<Vec<Asset>> {
             }
         }
         if !renditions.is_empty() {
-            assets.push(Asset { name, renditions });
+            let icon = dir.extension().is_some_and(|e| e == "appiconset");
+            assets.push(Asset {
+                name,
+                renditions,
+                icon,
+            });
         }
     }
     Ok(assets)
@@ -608,16 +617,23 @@ pub fn compile_catalog(dir: &Path, platform: &str, min_os: &str) -> Result<Compi
 }
 
 /// Answer an `actool` invocation: compile the named catalogs into the
-/// `--compile` store, and write the Info.plist fragment the build merges.
+/// `--compile` store, draw the app icons it names, and write the Info.plist
+/// fragment the build merges.
 pub fn run(args: &[String]) -> Result<()> {
     let out = value(args, "--compile").ok_or_else(|| Error::msg("actool needs --compile"))?;
     let inputs: Vec<&Path> = args
         .iter()
-        .filter(|a| a.ends_with(".xcassets"))
         .map(Path::new)
+        .filter(|a| {
+            a.extension().is_some_and(|e| e == "xcassets")
+                || (a.extension().is_some_and(|e| e == "icon") && a.is_dir())
+        })
         .collect();
+    let (catalogs, composed): (Vec<&Path>, Vec<&Path>) = inputs
+        .iter()
+        .partition(|input| input.extension().is_some_and(|e| e == "xcassets"));
     if inputs.is_empty() {
-        return Err(Error::msg("actool needs an .xcassets input"));
+        return Err(Error::msg("actool needs an .xcassets or .icon input"));
     }
     let platform = value(args, "--platform").unwrap_or("iphoneos");
     let min_os = value(args, "--minimum-deployment-target").unwrap_or("17.0");
@@ -627,7 +643,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // own store and keeping the last would leave the earlier assets' code
     // reading names the store lost.
     let mut assets: Vec<Asset> = Vec::new();
-    for input in &inputs {
+    for input in &catalogs {
         for asset in walk(input)? {
             if !assets.iter().any(|a| a.name == asset.name) {
                 assets.push(asset);
@@ -637,7 +653,6 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
     names.sort();
     names.dedup();
-    let car = build_store(&assets, platform, min_os)?;
     // A --compile path that is an existing directory is Swift Build's
     // shape: the CompileAssetCatalogVariant job pre-creates the thinned
     // output directory, and Apple's actool writes the store inside it as
@@ -649,20 +664,55 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         dir.to_path_buf()
     };
-    std::fs::write(&file, &car)
-        .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
-    emit_bundle_images(
-        file.parent().unwrap_or(Path::new(".")),
-        &assets,
-        value(args, "--app-icon"),
-    )?;
-    if let Some(icon) =
-        value(args, "--app-icon").and_then(|name| assets.iter().find(|a| a.name == name))
+    let bundle = file.parent().unwrap_or(Path::new("."));
+    // Icons alone make no store: an Icon Composer icon is drawn into the
+    // files its keys name.
+    if !catalogs.is_empty() {
+        let car = build_store(&assets, platform, min_os)?;
+        std::fs::write(&file, &car)
+            .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
+    }
+    emit_bundle_images(bundle, &assets)?;
+
+    // The app icons: an icon set of a catalog, or an Icon Composer icon,
+    // named for its folder. A catalog's set wins a name both carry: its
+    // images are drawn flat already, where the icon's are a flattening.
+    let mut available: BTreeMap<String, Option<&Path>> = composed
+        .iter()
+        .map(|icon| {
+            let name = icon.file_stem().unwrap_or_default().to_string_lossy();
+            (name.into_owned(), Some(*icon))
+        })
+        .collect();
+    for asset in assets.iter().filter(|a| a.icon) {
+        available.insert(asset.name.clone(), None);
+    }
+    let primary = value(args, "--app-icon").filter(|name| available.contains_key(*name));
+    let mut alternates = flag_values(args, "--alternate-app-icon");
+    if args.iter().any(|a| a == "--include-all-app-icons") {
+        alternates.extend(available.keys().cloned());
+    }
+    alternates.retain(|name| Some(name.as_str()) != primary && available.contains_key(name));
+    alternates.sort();
+    alternates.dedup();
+    for name in primary
+        .into_iter()
+        .chain(alternates.iter().map(String::as_str))
     {
-        icons::emit(file.parent().unwrap_or(Path::new(".")), icon)?;
+        let square = match available[name] {
+            Some(icon) => composer::render(icon)?,
+            None => {
+                let asset = assets.iter().find(|a| a.icon && a.name == name);
+                let source = asset
+                    .and_then(icons::source)
+                    .ok_or_else(|| Error::msg(format!("{name}: app icon needs a PNG image")))?;
+                icons::decode(name, source)?
+            }
+        };
+        icons::emit(bundle, name, &square)?;
     }
     if let Some(path) = value(args, "--output-partial-info-plist") {
-        write_partial_plist(Path::new(path), args, &names)?;
+        write_partial_plist(Path::new(path), primary, &alternates)?;
     }
     // Swift Build's engine reads the dependency file after the compile:
     // its absence fails the job with "unable to open dependencies file".
@@ -690,7 +740,7 @@ pub fn run(args: &[String]) -> Result<()> {
             .iter()
             .any(|arg| arg == "--generate-asset-symbol-backwards-deployment-support")
             || needs_backwards_symbols(min_os);
-        write_asset_symbols(Path::new(path), &inputs, bundle, &file, backwards)?;
+        write_asset_symbols(Path::new(path), &catalogs, bundle, &file, backwards)?;
     }
     Ok(())
 }
@@ -699,10 +749,10 @@ pub fn run(args: &[String]) -> Result<()> {
 /// UIKit and SpriteKit support these bundle lookups directly. CoreUI's file
 /// lookup still differs from its byte API for our catalog; these files provide
 /// the working image path until that interoperability issue is resolved.
-fn emit_bundle_images(dir: &Path, assets: &[Asset], app_icon: Option<&str>) -> Result<()> {
+fn emit_bundle_images(dir: &Path, assets: &[Asset]) -> Result<()> {
     let mut written = BTreeSet::new();
     for asset in assets {
-        if app_icon == Some(asset.name.as_str()) {
+        if asset.icon {
             continue;
         }
         if !Path::new(&asset.name)
@@ -1222,13 +1272,13 @@ fn folder_provides_namespace(dir: &Path) -> bool {
         == Some(true)
 }
 
-/// The Info.plist fragment: the icon keys, when the build names an app
-/// icon the catalog carries.
-pub fn write_partial_plist(path: &Path, args: &[String], names: &[String]) -> Result<()> {
-    let mut d = Dictionary::new();
-    if let Some(icon) = value(args, "--app-icon").filter(|n| names.iter().any(|a| a == *n)) {
-        d = icons::plist(icon);
-    }
+/// The Info.plist fragment: the keys of the app icons the build drew.
+pub fn write_partial_plist(
+    path: &Path,
+    primary: Option<&str>,
+    alternates: &[String],
+) -> Result<()> {
+    let d = icons::plist(primary, alternates);
     let file = std::fs::File::create(path)
         .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
     plist::Value::Dictionary(d)
@@ -1242,6 +1292,14 @@ pub fn icon_keys(d: &mut Dictionary, icon: &str, names: &[String]) {
     if names.iter().any(|a| a == icon) {
         pack::icon_keys(d, icon, icon);
     }
+}
+
+/// Every value a repeated flag is given.
+fn flag_values(args: &[String], flag: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
+        .collect()
 }
 
 fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -1596,12 +1654,9 @@ mod tests {
         icon_catalog(&dir);
         let compiled =
             compile_catalog(&dir.join("Assets.xcassets"), "iphoneos", "17.0").expect("car");
-        let args: Vec<String> = ["--app-icon", "AppIcon"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        assert_eq!(compiled.names, ["AppIcon"]);
         let out = dir.join("partial.plist");
-        write_partial_plist(&out, &args, &compiled.names).expect("plist");
+        write_partial_plist(&out, Some("AppIcon"), &[]).expect("plist");
         let v = plist::Value::from_file(&out).expect("read");
         let d = v.as_dictionary().expect("dict");
         let icons = d.get("CFBundleIcons").unwrap().as_dictionary().unwrap();
@@ -1646,6 +1701,165 @@ mod tests {
                 .iter()
                 .all(|rgb| *rgb == [12, 34, 56]));
         }
+    }
+
+    /// The RGB of one pixel of a PNG the icon files hold.
+    fn icon_pixel(path: &Path, x: usize, y: usize) -> [u8; 3] {
+        let mut reader =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()))
+                .read_info()
+                .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        let at = (y * info.width as usize + x) * 3;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    }
+
+    /// An Icon Composer icon's icon files name it in the plist's keys, its
+    /// layers drawn over its background: its layer's fill paints the art.
+    #[test]
+    fn an_icon_composer_icon_flattens_into_the_files_its_keys_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let brand = dir.path().join("Brand.icon");
+        std::fs::create_dir_all(brand.join("Assets")).unwrap();
+        // A 512-point square in the middle of the 1024-point canvas, white
+        // art the layer paints blue, over a red background. The hidden
+        // group's image is never read.
+        std::fs::write(
+            brand.join("Assets/square.svg"),
+            r##"<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg"><rect width="512" height="512" fill="#fff"/></svg>"##,
+        )
+        .unwrap();
+        std::fs::write(
+            brand.join("icon.json"),
+            r#"{
+              "fill": {"solid": "srgb:1.00000,0.00000,0.00000,1.00000"},
+              "groups": [
+                {"layers": [{"image-name": "square.svg", "name": "square",
+                  "fill-specializations": [
+                    {"value": {"solid": "srgb:0.00000,0.00000,1.00000,1.00000"}},
+                    {"appearance": "dark", "value": "none"}]}]},
+                {"hidden": true, "layers": [{"image-name": "missing.png", "name": "gone"}]}
+              ],
+              "supported-platforms": {"squares": ["iOS"]}
+            }"#,
+        )
+        .unwrap();
+        let other = dir.path().join("Other.icon");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("icon.json"),
+            r#"{"fill": {"solid": "gray:0.00000,1.00000"}, "groups": []}"#,
+        )
+        .unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let plist = dir.path().join("partial.plist");
+        run(&[
+            "--compile".into(),
+            out.display().to_string(),
+            "--app-icon".into(),
+            "Brand".into(),
+            "--alternate-app-icon".into(),
+            "Other".into(),
+            "--output-partial-info-plist".into(),
+            plist.display().to_string(),
+            brand.display().to_string(),
+            other.display().to_string(),
+        ])
+        .unwrap();
+        // Icons alone make no store.
+        assert!(!out.join("Assets.car").exists());
+        let brand_file = out.join("Brand60x60@2x.png");
+        assert_eq!(icon_pixel(&brand_file, 60, 60), [0, 0, 255]);
+        assert_eq!(icon_pixel(&brand_file, 10, 10), [255, 0, 0]);
+        assert_eq!(
+            icon_pixel(&out.join("Other83.5x83.5@2x~ipad.png"), 80, 80),
+            [0, 0, 0]
+        );
+
+        let keys = plist::Value::from_file(&plist).unwrap();
+        let files = |icons: &str, path: &[&str]| -> Vec<String> {
+            let mut value = keys.as_dictionary().unwrap().get(icons).unwrap();
+            for key in path {
+                value = value.as_dictionary().unwrap().get(key).unwrap();
+            }
+            value
+                .as_dictionary()
+                .unwrap()
+                .get("CFBundleIconFiles")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_string().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            files("CFBundleIcons", &["CFBundlePrimaryIcon"]),
+            ["Brand60x60"]
+        );
+        assert_eq!(
+            files("CFBundleIcons", &["CFBundleAlternateIcons", "Other"]),
+            ["Other60x60"]
+        );
+        assert_eq!(
+            files("CFBundleIcons~ipad", &["CFBundleAlternateIcons", "Other"]),
+            ["Other76x76", "Other83.5x83.5"]
+        );
+    }
+
+    /// A build that includes every app icon keys each one as an alternate,
+    /// and a catalog's icon set wins the name of an Icon Composer icon.
+    #[test]
+    fn including_every_app_icon_keys_the_catalogs_and_the_composed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        icon_catalog(dir.path());
+        for name in ["AppIcon", "Extra"] {
+            let icon = dir.path().join(format!("{name}.icon"));
+            std::fs::create_dir_all(&icon).unwrap();
+            std::fs::write(
+                icon.join("icon.json"),
+                r#"{"fill": {"solid": "srgb:0.00000,1.00000,0.00000,1.00000"}}"#,
+            )
+            .unwrap();
+        }
+        let plist = dir.path().join("partial.plist");
+        run(&[
+            "--compile".into(),
+            dir.path().join("Assets.car").display().to_string(),
+            "--app-icon".into(),
+            "AppIcon".into(),
+            "--include-all-app-icons".into(),
+            "--output-partial-info-plist".into(),
+            plist.display().to_string(),
+            dir.path().join("Assets.xcassets").display().to_string(),
+            dir.path().join("AppIcon.icon").display().to_string(),
+            dir.path().join("Extra.icon").display().to_string(),
+        ])
+        .unwrap();
+        assert!(dir.path().join("Assets.car").exists());
+        assert_eq!(
+            icon_pixel(&dir.path().join("AppIcon60x60@3x.png"), 90, 90),
+            [12, 34, 56]
+        );
+        assert_eq!(
+            icon_pixel(&dir.path().join("Extra60x60@3x.png"), 90, 90),
+            [0, 255, 0]
+        );
+        let keys = plist::Value::from_file(&plist).unwrap();
+        let alternates: Vec<&String> = keys
+            .as_dictionary()
+            .unwrap()
+            .get("CFBundleIcons")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("CFBundleAlternateIcons"))
+            .and_then(|v| v.as_dictionary())
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(alternates, ["Extra"]);
     }
 
     #[test]
@@ -1769,9 +1983,9 @@ mod tests {
         for (file, marker) in [("iphone.png", 20), ("ipad.png", 30), ("dark.png", 40)] {
             std::fs::write(set.join(file), test_png(marker)).unwrap();
         }
-        let assets = walk(set.parent().unwrap()).unwrap();
+        let mut assets = walk(set.parent().unwrap()).unwrap();
         let out = dir.path().join("out");
-        emit_bundle_images(&out, &assets, None).unwrap();
+        emit_bundle_images(&out, &assets).unwrap();
         assert_eq!(
             std::fs::read(out.join("hero@2x~iphone.png")).unwrap(),
             test_png(20)
@@ -1781,7 +1995,9 @@ mod tests {
             test_png(30)
         );
         assert!(!out.join("hero.png").exists());
-        emit_bundle_images(&dir.path().join("icons"), &assets, Some("hero")).unwrap();
+        // An app icon set's images are the icon files' source alone.
+        assets[0].icon = true;
+        emit_bundle_images(&dir.path().join("icons"), &assets).unwrap();
         assert!(!dir.path().join("icons").exists());
     }
 

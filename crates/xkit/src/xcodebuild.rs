@@ -4475,6 +4475,11 @@ fi
             }
             match resource.kind {
                 FileType::AssetCatalog => catalogs.push(resource.path.clone()),
+                // An Icon Composer icon is actool's input as a catalog is,
+                // never a folder copied into the bundle.
+                FileType::IconComposer if resource.path.is_dir() => {
+                    catalogs.push(resource.path.clone())
+                }
                 // An interface is compiled by ibtool: a xib becomes a
                 // `.nib`, a storyboard a `.storyboardc`, inside the bundle
                 // and its locale directory.
@@ -4650,6 +4655,14 @@ fi
         if let Some(name) = &icon {
             args.extend(["--app-icon".to_owned(), name.clone()]);
         }
+        // The icons a person can switch the app to, which actool keys as the
+        // bundle's alternate icons.
+        for name in settings.list("ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES") {
+            args.extend(["--alternate-app-icon".to_owned(), name]);
+        }
+        if settings.flag("ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS", false) {
+            args.push("--include-all-app-icons".to_owned());
+        }
         let partial = work.join("actool-info.plist");
         args.extend([
             "--output-partial-info-plist".to_owned(),
@@ -4662,8 +4675,14 @@ fi
             .iter()
             .flat_map(|catalog| buildcache::tree(catalog))
             .collect();
+        // Icons alone write no store: their renderings are files.
         let car = dir.join("Assets.car");
-        self.spawn_tool_cached("actool", &args, files, &[&car, &partial])?;
+        let outputs: Vec<&Path> = if inputs.iter().any(|input| is_catalog(input)) {
+            vec![&car, &partial]
+        } else {
+            vec![&partial]
+        };
+        self.spawn_tool_cached("actool", &args, files, &outputs)?;
         // The partial plist carries the icon keys when a catalog carries
         // the icon the build names.
         if icon.is_some() {
@@ -6681,6 +6700,11 @@ fn is_storyboard(path: &Path) -> bool {
         path.extension().and_then(|e| e.to_str()),
         Some("storyboard") | Some("xib")
     )
+}
+
+/// An asset catalog, as against an Icon Composer icon among actool's inputs.
+fn is_catalog(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "xcassets")
 }
 
 /// Write a property list, unless the file already holds it.
