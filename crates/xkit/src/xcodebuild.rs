@@ -3476,6 +3476,7 @@ impl<'a> Context<'a> {
                         objects.extend(compiled.objects);
                         const_values = compiled.const_values;
                     }
+                    let mut batch = Vec::new();
                     for source in target.sources(settings) {
                         match source.kind {
                             // Swift, and the Swift an intent definition
@@ -3502,10 +3503,10 @@ impl<'a> Context<'a> {
                                 )?;
                                 self.air.push(air);
                             }
-                            _ => objects
-                                .extend(self.compile_source(target, &source, settings, work)?),
+                            _ => self.compile_source(target, source, settings, work, &mut batch)?,
                         }
                     }
+                    objects.extend(self.job(target, settings, work).compile_all(batch)?);
                 }
                 // The links were collected, and their producers built,
                 // before anything compiled.
@@ -3734,6 +3735,7 @@ impl<'a> Context<'a> {
             )?;
             objects.extend(compiled.objects);
         }
+        let mut batch = Vec::new();
         for source in target.sources(settings) {
             match source.kind {
                 // Swift, and the Swift an intent definition generated,
@@ -3755,9 +3757,10 @@ impl<'a> Context<'a> {
                         ],
                     )?;
                 }
-                _ => objects.extend(self.compile_source(target, &source, settings, work)?),
+                _ => self.compile_source(target, source, settings, work, &mut batch)?,
             }
         }
+        objects.extend(self.job(target, settings, work).compile_all(batch)?);
 
         // A script the project placed after the sources - CocoaPods'
         // compatibility-header copy - runs on the header the compile wrote.
@@ -3922,35 +3925,42 @@ impl<'a> Context<'a> {
         Ok(file)
     }
 
-    /// Compile one source of a sources phase. A file a build rule claims is not
-    /// compiled at all: the rule is how a project turns a Mach interface
-    /// definition into the C file the phases compile and the headers they read.
+    /// Add one source of a sources phase to the compiles `batch` runs. A
+    /// file a build rule claims is not compiled at all: the rule is how a
+    /// project turns a Mach interface definition into the C file the phases
+    /// compile and the headers they read, and it runs here, before any of
+    /// the batch's compiles reads what it wrote.
     fn compile_source(
         &mut self,
         target: &Target,
-        source: &Source,
+        source: Source,
         settings: &Settings,
         work: &Path,
-    ) -> Result<Vec<PathBuf>> {
+        batch: &mut Vec<Source>,
+    ) -> Result<()> {
         match target.rule_for(source.kind) {
-            Some(rule) => self.run_rule(target, source, &rule, settings, work),
-            None => Ok(vec![self.job(target, settings, work).compile(source)?]),
+            Some(rule) => self.run_rule(&source, &rule, settings, work, batch),
+            None => {
+                batch.push(source);
+                Ok(())
+            }
         }
     }
 
-    /// Run the rule that builds one source, then compile what it wrote.
+    /// Run the rule that builds one source, and add what it wrote to the
+    /// compiles `batch` runs.
     ///
     /// Xcode gives a rule its own `DERIVED_FILE_DIR` and finds the headers it
     /// writes through the build's headermap; the directory below is both jobs,
     /// named by a path a compile is told to search.
     fn run_rule(
         &mut self,
-        target: &Target,
         source: &Source,
         rule: &Rule,
         settings: &Settings,
         work: &Path,
-    ) -> Result<Vec<PathBuf>> {
+        batch: &mut Vec<Source>,
+    ) -> Result<()> {
         // A source whose rule names a compiler this build does not carry
         // cannot be built, and a source that is not compiled is a symbol the
         // product will not have. The build stops, naming the rule.
@@ -3987,19 +3997,17 @@ impl<'a> Context<'a> {
             Some(&deps),
         )?;
 
-        let job = self.job(target, settings, work);
-        let mut objects = Vec::new();
         for output in outputs.into_iter().map(PathBuf::from) {
             let kind = pbxproj::file_type_of(&output);
             if kind.is_compilable() {
-                objects.push(job.compile(&Source {
+                batch.push(Source {
                     path: output,
                     kind,
                     compiler_flags: Vec::new(),
-                })?);
+                });
             }
         }
-        Ok(objects)
+        Ok(())
     }
 
     /// Run one script phase: the project's own shell code, under the build's
@@ -4733,6 +4741,70 @@ fi
     }
 }
 
+/// A C-family compile a batch plans: up to date, or to run.
+enum Planned {
+    Fresh(PathBuf),
+    Run(Box<Compile>),
+}
+
+/// A C-family compile that runs: the source, the object it writes, the
+/// command that writes it, and what the build records of it.
+struct Compile {
+    source: Source,
+    object: PathBuf,
+    cmd: Command,
+    signature: String,
+    deps: PathBuf,
+    objc: bool,
+    /// The times it ran and failed: an Objective-C compile whose header
+    /// spelling was repaired runs again.
+    attempts: u32,
+}
+
+/// Run `commands` side by side, as many at once as the host has cores, and
+/// give their outputs in their order. Once one fails, the ones that have
+/// not started are left unrun, as Xcode's build stops starting tasks at
+/// its first error: theirs is `None`.
+fn run_side_by_side(
+    commands: Vec<&mut Command>,
+) -> Vec<Option<std::io::Result<std::process::Output>>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    let count = commands.len();
+    let jobs = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(count);
+    let queue = Mutex::new(commands.into_iter().enumerate());
+    let results = Mutex::new(Vec::with_capacity(count));
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some((index, cmd)) = queue.lock().unwrap_or_else(|e| e.into_inner()).next()
+                else {
+                    break;
+                };
+                let output = cmd.output();
+                if !matches!(&output, Ok(output) if output.status.success()) {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((index, output));
+            });
+        }
+    });
+    let mut ordered: Vec<_> = (0..count).map(|_| None).collect();
+    for (index, output) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        ordered[index] = Some(output);
+    }
+    ordered
+}
+
 /// What a module's Swift compile wrote: the objects its link takes, and the
 /// constant values App Intents metadata is extracted from.
 struct SwiftOutputs {
@@ -4812,8 +4884,98 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    /// Compile one C-family source into its object file.
-    fn compile(&self, source: &Source) -> Result<PathBuf> {
+    /// Compile a batch of C-family sources into their object files, as
+    /// Xcode's build does: the compiles that are not up to date run side by
+    /// side, as many at once as the host has cores. The objects come back in
+    /// the batch's order, the order the link reads them in.
+    fn compile_all(&self, sources: Vec<Source>) -> Result<Vec<PathBuf>> {
+        let mut objects = Vec::with_capacity(sources.len());
+        let mut queue = Vec::new();
+        for source in sources {
+            match self.plan_compile(source)? {
+                Planned::Fresh(object) => objects.push(object),
+                Planned::Run(compile) => {
+                    objects.push(compile.object.clone());
+                    self.cache.borrow_mut().forget(&compile.object);
+                    tracing::debug!("compiling {}", compile.source.path.display());
+                    tracing::debug!("clang: {:?}", compile.cmd);
+                    queue.push(compile);
+                }
+            }
+        }
+        while !queue.is_empty() {
+            let outputs =
+                run_side_by_side(queue.iter_mut().map(|compile| &mut compile.cmd).collect());
+            let mut again = Vec::new();
+            let mut failed = false;
+            for (mut compile, output) in queue.into_iter().zip(outputs) {
+                let output = match output {
+                    // Left unrun after a compile beside it failed.
+                    None => {
+                        again.push(compile);
+                        continue;
+                    }
+                    Some(output) => {
+                        output.map_err(|e| Error::msg(format!("cannot run clang: {e}")))?
+                    }
+                };
+                let text = String::from_utf8_lossy(&output.stderr).into_owned();
+                if output.status.success() {
+                    // What clang said of a source that compiled: its warnings.
+                    if !compile.objc {
+                        print!("{}", String::from_utf8_lossy(&output.stdout));
+                        eprint!("{text}");
+                    }
+                    self.record_dependencies(
+                        &compile.object,
+                        compile.signature,
+                        &compile.deps,
+                        &[],
+                    );
+                    continue;
+                }
+                // An Objective-C compile gets one repair, the one a macOS
+                // filesystem performs by itself: a header the source asks for
+                // by a spelling the case-sensitive filesystem does not carry
+                // is linked to the file the tree has. Anything else clang
+                // reports - a call with no visible declaration, a type the
+                // header cannot name - is the source's own error. This build
+                // does not invent declarations in the generated header to
+                // hide one; the compile fails with clang's diagnostics.
+                compile.attempts += 1;
+                if compile.objc
+                    && compile.attempts < 10
+                    && self.repair_case(&compile.source, &text)?
+                {
+                    again.push(compile);
+                    continue;
+                }
+                if compile.objc {
+                    for line in text.lines() {
+                        tracing::error!("clang: {line}");
+                    }
+                } else {
+                    print!("{}", String::from_utf8_lossy(&output.stdout));
+                    eprint!("{text}");
+                    tracing::error!(
+                        "clang failed on {}: {}",
+                        compile.source.path.display(),
+                        output.status
+                    );
+                }
+                failed = true;
+            }
+            if failed {
+                return Err(Error::msg("clang failed".to_owned()));
+            }
+            queue = again;
+        }
+        Ok(objects)
+    }
+
+    /// The compile of one C-family source: its command, or the object a
+    /// compile under the same command already wrote from the same inputs.
+    fn plan_compile(&self, source: Source) -> Result<Planned> {
         let dir = self.work.join("Objects");
         std::fs::create_dir_all(&dir)?;
         let object = dir.join(object_name(&source.path));
@@ -4942,39 +5104,17 @@ impl Job<'_> {
         cmd.arg("-MMD").arg("-MF").arg(&deps);
         let signature = buildcache::signature(&cmd, &[]);
         if self.cache.borrow_mut().is_fresh(&signature, &[&object]) {
-            return Ok(object);
+            return Ok(Planned::Fresh(object));
         }
-        self.cache.borrow_mut().forget(&object);
-        tracing::debug!("compiling {}", source.path.display());
-        // An Objective-C compile gets one repair, the one a macOS filesystem
-        // performs by itself: a header the source asks for by a spelling the
-        // case-sensitive filesystem does not carry is linked to the file the
-        // tree has. Anything else clang reports - a call with no visible
-        // declaration, a type the header cannot name - is the source's own
-        // error. This build does not invent declarations in the generated
-        // header to hide one; the compile fails with clang's diagnostics.
-        if objc {
-            tracing::debug!("clang: {cmd:?}");
-            let mut text = String::new();
-            for _ in 0..10 {
-                let output = cmd.output()?;
-                if output.status.success() {
-                    self.record_dependencies(&object, signature, &deps, &[]);
-                    return Ok(object);
-                }
-                text = String::from_utf8_lossy(&output.stderr).into_owned();
-                if !self.repair_case(source, &text)? {
-                    break;
-                }
-            }
-            for line in text.lines() {
-                tracing::error!("clang: {line}");
-            }
-            return Err(Error::msg("clang failed".to_owned()));
-        }
-        run(&mut cmd, "clang")?;
-        self.record_dependencies(&object, signature, &deps, &[]);
-        Ok(object)
+        Ok(Planned::Run(Box::new(Compile {
+            source,
+            object,
+            cmd,
+            signature,
+            deps,
+            objc,
+            attempts: 0,
+        })))
     }
 
     /// Record that the step writing `output` ran under `signature`, having
@@ -7341,6 +7481,43 @@ mod tests {
         assert_eq!(
             swift_imports(text),
             ["AppIntents", "PlayerIntents", "Foundation", "CoreGraphics"]
+        );
+    }
+
+    #[test]
+    fn compiles_side_by_side_answer_in_their_order() {
+        let mut commands: Vec<Command> = (0..20)
+            .map(|n| {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(format!("echo {n}"));
+                cmd
+            })
+            .collect();
+        let outputs = run_side_by_side(commands.iter_mut().collect());
+        let said: Vec<String> = outputs
+            .into_iter()
+            .map(|output| String::from_utf8(output.unwrap().unwrap().stdout).unwrap())
+            .collect();
+        let expected: Vec<String> = (0..20).map(|n| format!("{n}\n")).collect();
+        assert_eq!(said, expected);
+    }
+
+    #[test]
+    fn a_failed_compile_is_answered_and_stops_the_ones_not_started() {
+        let mut commands: Vec<Command> = std::iter::once("exit 3")
+            .chain(std::iter::repeat_n("sleep 0.2", 40))
+            .map(|script| {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(script);
+                cmd
+            })
+            .collect();
+        let outputs = run_side_by_side(commands.iter_mut().collect());
+        let first = outputs[0].as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(first.status.code(), Some(3));
+        assert!(
+            outputs.iter().any(Option::is_none),
+            "the compiles left after the failure are not run"
         );
     }
 
