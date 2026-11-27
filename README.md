@@ -56,8 +56,10 @@ notes linked below describe the device checks and the gaps found so far.
   catalog still has interoperability problems. Dynamic image appearances,
   texture atlases, non-PNG image formats and other rendition types are not
   established by the existing validation. An Icon Composer `.icon` is flattened
-  into icon files for its default appearance; the glass effects and the dark
-  and tinted variants iOS 26 draws from a layered icon are not produced.
+  into icon files for its default appearance, with an approximation of its
+  glass (shadow, frosted blur, translucency, specular rim) drawn in; the live
+  glass and the dark and tinted variants iOS 26 draws from the compiled layer
+  stack are not produced.
   Storyboard validation covers the classes and properties exercised by the
   documented app.
 - **Metal is experimental.** Unsupported language constructs fail compilation.

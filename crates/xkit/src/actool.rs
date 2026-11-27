@@ -1883,6 +1883,42 @@ mod tests {
     /// An Icon Composer icon's icon files name it in the plist's keys, its
     /// layers drawn over its background: its layer's fill paints the art.
     #[test]
+    fn a_group_scales_and_moves_its_layers_about_the_centre() {
+        let dir = tempfile::tempdir().unwrap();
+        let icon = dir.path().join("Scaled.icon");
+        std::fs::create_dir_all(icon.join("Assets")).unwrap();
+        std::fs::write(
+            icon.join("Assets/square.svg"),
+            r##"<svg width="256" height="256" xmlns="http://www.w3.org/2000/svg"><rect width="256" height="256" fill="#00f"/></svg>"##,
+        )
+        .unwrap();
+        // A 256-point square the layer scales by 1.5 and moves 20 points
+        // down, in a group that doubles both and moves it 100 points right:
+        // 768 points wide, its centre at (612, 552), its corner at (228, 168).
+        std::fs::write(
+            icon.join("icon.json"),
+            r#"{
+              "fill": {"solid": "srgb:1.00000,0.00000,0.00000,1.00000"},
+              "groups": [{
+                "position": {"scale": 2, "translation-in-points": [100, 0]},
+                "layers": [{"image-name": "square.svg", "name": "square",
+                  "position": {"scale": 1.5, "translation-in-points": [0, 20]}}]
+              }]
+            }"#,
+        )
+        .unwrap();
+        let square = composer::render(&icon).unwrap();
+        let at = |x: usize, y: usize| {
+            let i = (y * square.side + x) * 3;
+            [square.rgb[i], square.rgb[i + 1], square.rgb[i + 2]]
+        };
+        assert_eq!(at(612, 552), [0, 0, 255]);
+        assert_eq!(at(232, 172), [0, 0, 255], "the square's top left corner");
+        assert_eq!(at(222, 300), [255, 0, 0], "left of the square");
+        assert_eq!(at(612, 162), [255, 0, 0], "above the square");
+    }
+
+    #[test]
     fn an_icon_composer_icon_flattens_into_the_files_its_keys_name() {
         let dir = tempfile::tempdir().unwrap();
         let brand = dir.path().join("Brand.icon");

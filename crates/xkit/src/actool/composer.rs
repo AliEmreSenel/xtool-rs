@@ -9,8 +9,15 @@
 //!
 //! This module draws that rendering, for the default appearance: the
 //! background, then each group's layers from the back, composited as the
-//! file says. The glass is the system's effect and is not drawn: specular
-//! highlights, translucency, shadows and blur.
+//! file says. A group places its layers as a layer places its art: scaled
+//! about the canvas centre, then moved.
+//!
+//! The glass is the system's effect, drawn live from the stack; a flat
+//! file can only suggest it. A group whose layers are glass is drawn here
+//! with an approximation of it: its shadow, the backdrop frosted behind it
+//! by its blur material, its translucency letting that backdrop through,
+//! and a specular rim where its edges face the light. The amounts are
+//! chosen to look alike, not measured from Apple's renderer.
 //!
 //! In `icon.json` the first group is the frontmost, as is the first layer
 //! of a group. A position's translation and a gradient's orientation are
@@ -59,13 +66,27 @@ pub(super) fn render(dir: &Path) -> Result<Square> {
         }
         let mut layer_stack = vec![[0.0; 4]; SIDE * SIDE];
         let layers = group.get("layers").and_then(Value::as_array);
+        let place = Placement::of(group);
+        let mut glass = false;
         for layer in layers.into_iter().flatten().rev() {
             if !flag(layer, "hidden") {
-                draw_layer(dir, p3_svg, layer, &mut layer_stack)?;
+                draw_layer(dir, p3_svg, layer, &place, &mut layer_stack)?;
+                glass |= flag(layer, "glass");
             }
         }
         let opacity = number(group, "opacity").unwrap_or(1.0);
         let mode = blend_mode(group);
+        shadow(group, &layer_stack, opacity, &mut canvas);
+        if glass {
+            frost(group, &layer_stack, opacity, &mut canvas);
+            translucency(group, &mut layer_stack);
+            if specialized(group, "specular")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                specular(&mut layer_stack);
+            }
+        }
         for (into, from) in canvas.iter_mut().zip(&layer_stack) {
             composite(into, from.map(|c| c * opacity), mode);
         }
@@ -81,8 +102,44 @@ pub(super) fn render(dir: &Path) -> Result<Square> {
     Ok(Square { side: SIDE, rgb })
 }
 
+/// Where a group puts its layers: scaled about the canvas centre, then
+/// moved, in points.
+struct Placement {
+    scale: f32,
+    translation: (f32, f32),
+}
+
+impl Placement {
+    fn of(object: &Value) -> Self {
+        let position = specialized(object, "position");
+        let scale = position
+            .and_then(|p| p.get("scale"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0) as f32;
+        let translation = position
+            .and_then(|p| p.get("translation-in-points"))
+            .and_then(Value::as_array);
+        let offset = |axis: usize| {
+            translation
+                .and_then(|t| t.get(axis))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32
+        };
+        Placement {
+            scale,
+            translation: (offset(0), offset(1)),
+        }
+    }
+}
+
 /// Draw one layer onto its group's stack.
-fn draw_layer(dir: &Path, p3_svg: bool, layer: &Value, stack: &mut [Pixel]) -> Result<()> {
+fn draw_layer(
+    dir: &Path,
+    p3_svg: bool,
+    layer: &Value,
+    group: &Placement,
+    stack: &mut [Pixel],
+) -> Result<()> {
     let Some(name) = layer.get("image-name").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -164,28 +221,22 @@ fn draw_layer(dir: &Path, p3_svg: bool, layer: &Value, stack: &mut [Pixel]) -> R
         })
         .collect();
 
-    // Where the layer lands: centred on the canvas, scaled, then moved.
-    let position = specialized(layer, "position");
-    let scale = position
-        .and_then(|p| p.get("scale"))
-        .and_then(Value::as_f64)
-        .unwrap_or(1.0) as f32;
-    let translation = position
-        .and_then(|p| p.get("translation-in-points"))
-        .and_then(Value::as_array);
-    let offset = |axis: usize| {
-        translation
-            .and_then(|t| t.get(axis))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as f32
-    };
+    // Where the layer lands: centred on the canvas, scaled, then moved,
+    // within its group; the group then scales and moves the lot about the
+    // canvas centre.
+    let own = Placement::of(layer);
+    let scale = own.scale * group.scale;
     let placed_width = width as f32 / density * scale;
     let placed_height = height as f32 / density * scale;
     if placed_width <= 0.0 || placed_height <= 0.0 {
         return Ok(());
     }
-    let left = SIDE as f32 / 2.0 + offset(0) - placed_width / 2.0;
-    let top = SIDE as f32 / 2.0 + offset(1) - placed_height / 2.0;
+    let centre = (
+        SIDE as f32 / 2.0 + own.translation.0 * group.scale + group.translation.0,
+        SIDE as f32 / 2.0 + own.translation.1 * group.scale + group.translation.1,
+    );
+    let left = centre.0 - placed_width / 2.0;
+    let top = centre.1 - placed_height / 2.0;
     let mode = blend_mode(layer);
     let columns =
         (left.floor().max(0.0) as usize)..((left + placed_width).ceil().min(SIDE as f32) as usize);
@@ -234,6 +285,156 @@ fn bilinear(pixels: &[Pixel], width: usize, height: usize, x: f32, y: f32) -> Pi
         let bottom = c[i] * (1.0 - fx) + d[i] * fx;
         top * (1.0 - fy) + bottom * fy
     })
+}
+
+/// A group's shadow, drawn on the canvas under it: `neutral` a soft dark
+/// shadow, `layer-color` one in the group's own colors, darkened.
+fn shadow(group: &Value, stack: &[Pixel], opacity: f32, canvas: &mut [Pixel]) {
+    let Some(shadow) = specialized(group, "shadow") else {
+        return;
+    };
+    let kind = shadow.get("kind").and_then(Value::as_str).unwrap_or("none");
+    if kind == "none" {
+        return;
+    }
+    let strength = shadow
+        .get("opacity")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0) as f32
+        * opacity
+        * 0.35;
+    // Dropped a little, and soft.
+    let drop = 12;
+    let blurred = blur(stack, 24);
+    for y in drop..SIDE {
+        for x in 0..SIDE {
+            let from = blurred[(y - drop) * SIDE + x];
+            let a = from[3] * strength;
+            if a <= 0.0 {
+                continue;
+            }
+            let color = if kind == "layer-color" && from[3] > 0.0 {
+                [0, 1, 2].map(|c| from[c] / from[3] * 0.4)
+            } else {
+                [0.0; 3]
+            };
+            composite(
+                &mut canvas[y * SIDE + x],
+                [color[0] * a, color[1] * a, color[2] * a, a],
+                Blend::Normal,
+            );
+        }
+    }
+}
+
+/// Glass frosts what is behind it: the backdrop under the group's shapes
+/// is blurred by the group's blur material.
+fn frost(group: &Value, stack: &[Pixel], opacity: f32, canvas: &mut [Pixel]) {
+    let amount = number(group, "blur-material").unwrap_or(0.5);
+    let radius = (amount * 48.0).round() as usize;
+    if radius == 0 {
+        return;
+    }
+    let blurred = blur(canvas, radius);
+    for ((pixel, frosted), shape) in canvas.iter_mut().zip(&blurred).zip(stack) {
+        let t = (shape[3] * opacity).clamp(0.0, 1.0);
+        if t > 0.0 {
+            *pixel = std::array::from_fn(|i| pixel[i] * (1.0 - t) + frosted[i] * t);
+        }
+    }
+}
+
+/// Translucent glass lets the frosted backdrop through: its value is the
+/// share of it that shows.
+fn translucency(group: &Value, stack: &mut [Pixel]) {
+    let Some(setting) = specialized(group, "translucency") else {
+        return;
+    };
+    let enabled = setting
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let value = setting.get("value").and_then(Value::as_f64).unwrap_or(0.5) as f32;
+    if !enabled || value <= 0.0 {
+        return;
+    }
+    let keep = 1.0 - value.clamp(0.0, 1.0);
+    for pixel in stack.iter_mut() {
+        *pixel = pixel.map(|c| c * keep);
+    }
+}
+
+/// A specular rim: light from above and to the left catches the edges of
+/// the group's shapes that face it, and faintly the edges opposite.
+fn specular(stack: &mut [Pixel]) {
+    let alpha: Vec<Pixel> = stack.iter().map(|p| [p[3]; 4]).collect();
+    let soft = blur(&alpha, 3);
+    let light = (-0.45f32, -0.89f32);
+    let at = |x: usize, y: usize| soft[y.min(SIDE - 1) * SIDE + x.min(SIDE - 1)][0];
+    for y in 1..SIDE - 1 {
+        for x in 1..SIDE - 1 {
+            let inside = alpha[y * SIDE + x][0];
+            if inside <= 0.0 {
+                continue;
+            }
+            // The outward normal points down the alpha's slope.
+            let gx = at(x + 1, y) - at(x - 1, y);
+            let gy = at(x, y + 1) - at(x, y - 1);
+            let slope = (gx * gx + gy * gy).sqrt();
+            if slope <= 0.01 {
+                continue;
+            }
+            let facing = (-gx * light.0 - gy * light.1) / slope;
+            let rim = (slope * 2.0).min(1.0) * if facing > 0.0 { facing } else { -facing * 0.35 };
+            let a = (rim * 0.8 * inside).min(1.0);
+            composite(&mut stack[y * SIDE + x], [a, a, a, a], Blend::Screen);
+        }
+    }
+}
+
+/// A square image of [`SIDE`] blurred: three box passes each way, near
+/// enough a Gaussian of the radius.
+fn blur(pixels: &[Pixel], radius: usize) -> Vec<Pixel> {
+    let box_radius = (radius / 2).max(1);
+    let mut image = pixels.to_vec();
+    let mut scratch = vec![[0.0; 4]; pixels.len()];
+    for _ in 0..3 {
+        box_pass(&image, &mut scratch, box_radius, 1, SIDE);
+        box_pass(&scratch, &mut image, box_radius, SIDE, 1);
+    }
+    image
+}
+
+/// One box-blur pass along rows (`step` 1) or columns (`step` SIDE), the
+/// image clear beyond its edges.
+fn box_pass(from: &[Pixel], to: &mut [Pixel], radius: usize, step: usize, line: usize) {
+    let width = (2 * radius + 1) as f32;
+    for start in 0..SIDE {
+        let base = start * line;
+        let mut sum = [0.0f32; 4];
+        for i in 0..=radius.min(SIDE - 1) {
+            let p = from[base + i * step];
+            for c in 0..4 {
+                sum[c] += p[c];
+            }
+        }
+        for i in 0..SIDE {
+            to[base + i * step] = sum.map(|v| v / width);
+            if i + radius + 1 < SIDE {
+                let p = from[base + (i + radius + 1) * step];
+                for c in 0..4 {
+                    sum[c] += p[c];
+                }
+            }
+            if i >= radius {
+                let p = from[base + (i - radius) * step];
+                for c in 0..4 {
+                    sum[c] -= p[c];
+                }
+            }
+        }
+    }
 }
 
 /// A PNG's width, height and unpremultiplied RGBA pixels.
