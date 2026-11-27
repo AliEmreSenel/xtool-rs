@@ -113,6 +113,20 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
+## rules_applecross
+
+xtool's compilation of Icon Composer icons into an asset catalog
+(`crates/xkit/src/actool/layered.rs`) is derived from the clean-room actool of
+[rules_applecross](https://github.com/apple-cross-toolchain/rules_applecross)
+and its documentation of the catalog format Xcode writes. rules_applecross is
+distributed under the Apache License, Version 2.0, whose text is in
+[LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt).
+
+The derived code was changed: it was ported to xtool's own catalog writer,
+and inputs the original refuses as not established are read leniently instead
+(unknown keys are ignored, and values too close to Xcode's thresholds to
+decide are taken as computed), so that a project's icon still builds.
+
 ## Apple's ld64
 
 `xtool sdk ld64` downloads Apple's ld64 linker, as packaged by the

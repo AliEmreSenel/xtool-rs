@@ -41,6 +41,7 @@ use crate::{Error, Result};
 
 mod composer;
 mod icons;
+mod layered;
 mod raster;
 mod vector;
 
@@ -68,7 +69,8 @@ pub const TYPE_ATTRS: [(u32, u16); 2] = [(1, 85), (2, 181)];
 
 /// The appearances an iOS store names, with the ids measured from Apple's
 /// APPEARANCEKEYS tree, in tree order: the names of UIKit's traits.
-pub const APPEARANCES: [(&str, u16); 3] = [
+pub const APPEARANCES: [(&str, u16); 4] = [
+    ("ISAppearanceTintable", 10),
     ("UIAppearanceAny", 0),
     ("UIAppearanceDark", 1),
     ("UIAppearanceLight", 4),
@@ -112,16 +114,52 @@ pub fn rendition_key(
     gamut: u16,
     identifier: u16,
 ) -> Vec<u8> {
+    let mut attrs: Vec<(u32, u16)> = TYPE_ATTRS.to_vec();
+    attrs.extend([
+        (ATTR_APPEARANCE, appearance),
+        (ATTR_SCALE, scale),
+        (ATTR_IDIOM, idiom),
+        (ATTR_GAMUT, gamut),
+        (ATTR_IDENTIFIER, identifier),
+    ]);
+    key_of(&attrs)
+}
+
+/// A rendition key from its attributes' values; an attribute the key
+/// format does not carry is not in the key.
+pub fn key_of(attrs: &[(u32, u16)]) -> Vec<u8> {
     let mut slots = [0u16; KEYFORMAT_ATTRS.len()];
-    for (attr, value) in TYPE_ATTRS {
-        slots[slot_of(attr)] = value;
+    for (attr, value) in attrs {
+        if let Some(slot) = slots.get_mut(slot_of(*attr)) {
+            *slot = *value;
+        }
     }
-    slots[slot_of(ATTR_APPEARANCE)] = appearance;
-    slots[slot_of(ATTR_SCALE)] = scale;
-    slots[slot_of(ATTR_IDIOM)] = idiom;
-    slots[slot_of(ATTR_GAMUT)] = gamut;
-    slots[slot_of(ATTR_IDENTIFIER)] = identifier;
     slots.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// The identifiers a store files names under: Xcode's hash of each name
+/// ([`layered::name_identifier`]), and for a name whose hash an earlier
+/// name, in byte order, has taken, the next one free.
+pub fn identifiers<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, u16> {
+    let names: BTreeSet<&str> = names.into_iter().collect();
+    let mut taken = BTreeSet::new();
+    let mut ids = BTreeMap::new();
+    for name in names {
+        let mut id = layered::name_identifier(name);
+        while id == 0 || !taken.insert(id) {
+            id = id.wrapping_add(1);
+        }
+        ids.insert(name.to_owned(), id);
+    }
+    ids
+}
+
+/// What a store files beyond a catalog's assets: names with the part their
+/// facet keys, and renditions keyed by attribute.
+#[derive(Default)]
+pub struct Extra {
+    pub facets: Vec<(String, u16)>,
+    pub renditions: Vec<layered::Keyed>,
 }
 
 /// The identifier a rendition key carries.
@@ -357,6 +395,87 @@ pub fn image_csi(name: &str, scale: u16, source: &[u8]) -> Result<Vec<u8>> {
     Ok(p)
 }
 
+/// An app icon's 1024-pixel image (part 220, layout 12), as Xcode files a
+/// layered icon's flattening: opaque BGRA in LZFSE row chunks, with an
+/// icon image's slice and metrics.
+fn icon_image_csi(name: &str, icon: &icons::Square) -> Result<Vec<u8>> {
+    let side = icon.side as u32;
+    let pixels: Vec<u8> = icon
+        .rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0], 255])
+        .collect();
+    let payload = celm(&pixels, icon.side * 4, icon.side)
+        .map_err(|e| Error::msg(format!("{name}: cannot compress pixels: {e}")))?;
+    let mut tlvs = Vec::new();
+    let mut tlv = |tag: u32, words: &[u32]| {
+        tlvs.extend(tag.to_le_bytes());
+        tlvs.extend((words.len() as u32 * 4).to_le_bytes());
+        for w in words {
+            tlvs.extend(w.to_le_bytes());
+        }
+    };
+    tlv(1001, &[1, 0, 0, side, side]);
+    tlv(1003, &[1, 0, 0, 0, 0, side, side]);
+    tlv(1004, &[0, 1f32.to_bits()]);
+    tlv(1006, &[1]);
+    tlv(1007, &[side * 4]);
+    let mut p = vec![0; 184];
+    p[..4].copy_from_slice(b"ISTC");
+    for (offset, value) in [
+        (4, 1),
+        (12, side),
+        (16, side),
+        (20, 100),
+        (24, 0x41524742),
+        (28, 1),
+        (36, 12),
+        (168, tlvs.len() as u32),
+        (172, 1),
+        (180, payload.len() as u32),
+    ] {
+        p[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    copy_str(&mut p, 40, name);
+    p.extend(tlvs);
+    p.extend(payload);
+    Ok(p)
+}
+
+/// An app icon's index of its sizes (part 218, layout 1010): `SISM` and
+/// its one 1024-pixel image.
+pub fn multisized_csi(name: &str) -> Vec<u8> {
+    let mut tlvs = Vec::new();
+    for (tag, words) in [(1004u32, vec![0u32, 0]), (1006, vec![1])] {
+        tlvs.extend(tag.to_le_bytes());
+        tlvs.extend((words.len() as u32 * 4).to_le_bytes());
+        for w in words {
+            tlvs.extend(w.to_le_bytes());
+        }
+    }
+    let mut payload = b"SISM".to_vec();
+    for w in [1u32, 1, 1024, 1024, 1] {
+        payload.extend(w.to_le_bytes());
+    }
+    let mut p = vec![0; 184];
+    p[..4].copy_from_slice(b"ISTC");
+    for (offset, value) in [
+        (4, 1u32),
+        (36, 1010),
+        (168, tlvs.len() as u32),
+        (172, 1),
+        (180, payload.len() as u32),
+    ] {
+        p[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    copy_str(&mut p, 40, name);
+    p.extend(tlvs);
+    p.extend(payload);
+    p
+}
+
 /// The CELM payload of a bitmap's rows, `row_bytes` each: version 3,
 /// compression 4 (LZFSE), then one `KCBC` chunk per run of rows, each its
 /// row count and an LZFSE stream of those rows. Apple's actool cuts a
@@ -418,12 +537,8 @@ fn bitmap_list(keys: &[&[u8]]) -> Vec<u8> {
 
 /// The FACETKEYS value: the key's attribute/value pairs, little-endian,
 /// under the measured two-word header.
-pub fn facet_value(identifier: u16) -> Vec<u8> {
-    let pairs: Vec<(u32, u16)> = TYPE_ATTRS
-        .iter()
-        .map(|(a, v)| (*a, *v))
-        .chain(std::iter::once((ATTR_IDENTIFIER, identifier)))
-        .collect();
+pub fn facet_value(part: u16, identifier: u16) -> Vec<u8> {
+    let pairs: Vec<(u32, u16)> = vec![(1, 85), (2, part), (ATTR_IDENTIFIER, identifier)];
     let mut v = Vec::with_capacity(6 + 4 * pairs.len());
     v.extend_from_slice(&0u16.to_le_bytes());
     v.extend_from_slice(&0u16.to_le_bytes());
@@ -435,16 +550,35 @@ pub fn facet_value(identifier: u16) -> Vec<u8> {
     v
 }
 
-/// Build a store from compiled assets: every tree, slot and stamp, in the
-/// slot and name order measured from Apple's catalogs.
-pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec<u8>> {
-    if assets.is_empty() {
+/// Build a store from compiled assets and what else it files: every tree,
+/// slot and stamp, in the slot and name order measured from Apple's
+/// catalogs. `ids` names every asset's and extra facet's identifier.
+pub fn build_store(
+    assets: &[Asset],
+    extra: &Extra,
+    ids: &BTreeMap<String, u16>,
+    platform: &str,
+    min_os: &str,
+) -> Result<Vec<u8>> {
+    if assets.is_empty() && extra.renditions.is_empty() {
         return Err(Error::msg("an asset catalog carries no assets"));
     }
-    let mut names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
-    names.sort_unstable();
-    names.dedup();
-    let id_of = |name: &str| -> u16 { names.binary_search(&name).unwrap_or(0) as u16 + 1 };
+    let id_of = |name: &str| -> u16 { ids.get(name).copied().unwrap_or(0) };
+    // Every facet and the part its key names: an image's 181, a colour's
+    // 217, and what the extra facets say.
+    let mut parts: BTreeMap<&str, u16> = BTreeMap::new();
+    for asset in assets {
+        let color = asset
+            .renditions
+            .first()
+            .is_some_and(|r| r.source_png.is_none());
+        parts
+            .entry(asset.name.as_str())
+            .or_insert(if color { 217 } else { 181 });
+    }
+    for (name, part) in &extra.facets {
+        parts.entry(name.as_str()).or_insert(*part);
+    }
 
     // RENDITIONS: every rendition, keyed and sorted by its key bytes. A
     // key names one rendition: of the images one key would name - an app
@@ -476,6 +610,9 @@ pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec
             renditions.push((key, r.payload.clone(), area));
         }
     }
+    for r in &extra.renditions {
+        renditions.push((key_of(&r.attrs), r.payload.clone(), u64::MAX));
+    }
     renditions.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
     renditions.dedup_by(|later, kept| later.0 == kept.0);
     let renditions: Vec<(Vec<u8>, Vec<u8>)> = renditions
@@ -496,22 +633,10 @@ pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec
     car::add_tree(&mut sb, "RENDITIONS", rend_params, &rend)?;
 
     // FACETKEYS uses variable-length names without a trailing NUL.
-    let facets: Vec<(Vec<u8>, Vec<u8>)> =
-        names
-            .iter()
-            .map(|name| {
-                let key = name.as_bytes().to_vec();
-                (key, {
-                    let mut value = facet_value(id_of(name));
-                    if assets.iter().find(|a| a.name == *name).is_some_and(|a| {
-                        a.renditions.first().is_some_and(|r| r.source_png.is_none())
-                    }) {
-                        value[12..14].copy_from_slice(&217u16.to_le_bytes());
-                    }
-                    value
-                })
-            })
-            .collect();
+    let facets: Vec<(Vec<u8>, Vec<u8>)> = parts
+        .iter()
+        .map(|(name, part)| (name.as_bytes().to_vec(), facet_value(*part, id_of(name))))
+        .collect();
     let facet_refs: Vec<Record> = facets.iter().map(|(k, v)| Record(k, v)).collect();
     car::add_tree(
         &mut sb,
@@ -544,9 +669,9 @@ pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec
     sb.name("KEYFORMAT", sb.next_slot() - 1);
     sb.add(&meta(platform, min_os));
     sb.name("EXTENDED_METADATA", sb.next_slot() - 1);
-    // One index entry per asset, including all of its scale/appearance values.
+    // One index entry per facet, including all of its scale/appearance values.
     let mut bitmaps = Vec::new();
-    for name in &names {
+    for name in parts.keys() {
         let id = id_of(name);
         let keys: Vec<_> = renditions
             .iter()
@@ -746,7 +871,8 @@ pub fn parse_scale(scale: &str) -> u16 {
 /// Compile a catalog directory into a store.
 pub fn compile_catalog(dir: &Path, platform: &str, min_os: &str) -> Result<Compiled> {
     let assets = walk(dir)?;
-    let car = build_store(&assets, platform, min_os)?;
+    let ids = identifiers(assets.iter().map(|a| a.name.as_str()));
+    let car = build_store(&assets, &Extra::default(), &ids, platform, min_os)?;
     let names = assets.iter().map(|a| a.name.clone()).collect();
     Ok(Compiled { car, names })
 }
@@ -785,9 +911,6 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         }
     }
-    let mut names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
-    names.sort();
-    names.dedup();
     // A --compile path that is an existing directory is Swift Build's
     // shape: the CompileAssetCatalogVariant job pre-creates the thinned
     // output directory, and Apple's actool writes the store inside it as
@@ -800,19 +923,6 @@ pub fn run(args: &[String]) -> Result<()> {
         dir.to_path_buf()
     };
     let bundle = file.parent().unwrap_or(Path::new("."));
-    // Icons alone make no store: an Icon Composer icon is drawn into the
-    // files its keys name.
-    if !catalogs.is_empty() {
-        let car = build_store(&assets, platform, min_os)?;
-        std::fs::write(&file, &car)
-            .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
-    }
-    // `XTOOL_ACTOOL_LOOSE_IMAGES=0` leaves the images to the store alone,
-    // the way Xcode's bundle carries them: what checks UIKit finds them
-    // there.
-    if std::env::var_os("XTOOL_ACTOOL_LOOSE_IMAGES").is_none_or(|v| v != "0") {
-        emit_bundle_images(bundle, &assets)?;
-    }
 
     // The app icons: an icon set of a catalog, or an Icon Composer icon,
     // named for its folder. A catalog's set wins a name both carry: its
@@ -835,14 +945,20 @@ pub fn run(args: &[String]) -> Result<()> {
     alternates.retain(|name| Some(name.as_str()) != primary && available.contains_key(name));
     alternates.sort();
     alternates.dedup();
-    for name in primary
+    let wanted: Vec<String> = primary
+        .map(str::to_owned)
         .into_iter()
-        .chain(alternates.iter().map(String::as_str))
-    {
+        .chain(alternates.iter().cloned())
+        .collect();
+
+    // Every icon is drawn flat into the files its keys name, for systems
+    // before iOS 26 and the places that show a picture.
+    let mut squares: BTreeMap<String, icons::Square> = BTreeMap::new();
+    for name in &wanted {
         let square = match available[name] {
             Some(icon) => composer::render(icon)?,
             None => {
-                let asset = assets.iter().find(|a| a.icon && a.name == name);
+                let asset = assets.iter().find(|a| a.icon && &a.name == name);
                 let source = asset
                     .and_then(icons::source)
                     .ok_or_else(|| Error::msg(format!("{name}: app icon needs a PNG image")))?;
@@ -850,9 +966,87 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         };
         icons::emit(bundle, name, &square)?;
+        squares.insert(name.clone(), square);
+    }
+
+    // An Icon Composer icon is compiled into the store too, as Xcode 26
+    // compiles it: iOS 26 draws the icon, its glass and its dark and tinted
+    // looks from these renditions. One that cannot be read is drawn into
+    // its files alone.
+    let mut documents: Vec<(String, layered::Document)> = Vec::new();
+    for name in &wanted {
+        if let Some(Some(path)) = available.get(name) {
+            match layered::Document::read(path, name) {
+                Ok(document) => documents.push((name.clone(), document)),
+                Err(e) => eprintln!("warning: {name}: {e}; the icon is drawn into its files only"),
+            }
+        }
+    }
+    let mut extra = Extra::default();
+    for (_, document) in &documents {
+        extra.facets.extend(document.facets());
+    }
+    let ids = identifiers(
+        assets
+            .iter()
+            .map(|a| a.name.as_str())
+            .chain(extra.facets.iter().map(|(name, _)| name.as_str())),
+    );
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    for (name, document) in &documents {
+        let id = |n: &str| ids.get(n).copied().unwrap_or(0);
+        match document.renditions(&id) {
+            Ok(renditions) => extra.renditions.extend(renditions),
+            Err(e) => {
+                eprintln!("warning: {name}: {e}; the icon is drawn into its files only");
+                continue;
+            }
+        }
+        let icon_id = id(name);
+        let image = icon_image_csi(
+            &format!("{name}1024x1024_UIAppearanceAny_00000000-0000-0000-0000-000000000000-0-0000000000000000.png"),
+            &squares[name],
+        )?;
+        // Per idiom, the index of the icon's sizes and its one image.
+        for idiom in [1u16, 2] {
+            extra.renditions.push(layered::Keyed {
+                attrs: vec![
+                    (ATTR_SCALE, 1),
+                    (ATTR_IDIOM, idiom),
+                    (ATTR_IDENTIFIER, icon_id),
+                    (1, 85),
+                    (2, layered::PART_MULTISIZED_IMAGE),
+                ],
+                payload: multisized_csi(name),
+            });
+            extra.renditions.push(layered::Keyed {
+                attrs: vec![
+                    (ATTR_SCALE, 1),
+                    (ATTR_IDIOM, idiom),
+                    (9, 1),
+                    (ATTR_IDENTIFIER, icon_id),
+                    (1, 85),
+                    (2, layered::PART_ICON_IMAGE),
+                ],
+                payload: image.clone(),
+            });
+        }
+        named.insert(name.clone());
+    }
+
+    if !assets.is_empty() || !extra.renditions.is_empty() {
+        let car = build_store(&assets, &extra, &ids, platform, min_os)?;
+        std::fs::write(&file, &car)
+            .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
+    }
+    // `XTOOL_ACTOOL_LOOSE_IMAGES=0` leaves the images to the store alone,
+    // the way Xcode's bundle carries them: what checks UIKit finds them
+    // there.
+    if std::env::var_os("XTOOL_ACTOOL_LOOSE_IMAGES").is_none_or(|v| v != "0") {
+        emit_bundle_images(bundle, &assets)?;
     }
     if let Some(path) = value(args, "--output-partial-info-plist") {
-        write_partial_plist(Path::new(path), primary, &alternates)?;
+        write_partial_plist(Path::new(path), primary, &alternates, &named)?;
     }
     // Swift Build's engine reads the dependency file after the compile:
     // its absence fails the job with "unable to open dependencies file".
@@ -1417,8 +1611,9 @@ pub fn write_partial_plist(
     path: &Path,
     primary: Option<&str>,
     alternates: &[String],
+    stored: &BTreeSet<String>,
 ) -> Result<()> {
-    let d = icons::plist(primary, alternates);
+    let d = icons::plist(primary, alternates, stored);
     let file = std::fs::File::create(path)
         .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
     plist::Value::Dictionary(d)
@@ -1528,7 +1723,8 @@ mod tests {
         let csi = &back.renditions[2].payload;
         assert_eq!(u32::from_le_bytes(csi[12..16].try_into().unwrap()), 36);
         assert_eq!(u32::from_le_bytes(csi[16..20].try_into().unwrap()), 30);
-        assert!(build_store(&assets, "iphoneos", "15.0").is_ok());
+        let ids = identifiers(assets.iter().map(|a| a.name.as_str()));
+        assert!(build_store(&assets, &Extra::default(), &ids, "iphoneos", "15.0").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1610,7 +1806,7 @@ mod tests {
         let renditions = bom.records("RENDITIONS", true).unwrap();
         let shared = renditions
             .iter()
-            .find(|(key, _)| key_identifier(key) == 3)
+            .find(|(key, _)| key_identifier(key) == layered::name_identifier("Shared"))
             .expect("the shared name's rendition");
         assert!(
             csi_pixels(shared.1).ends_with(&[0, 0, b'A', 255]),
@@ -1729,15 +1925,28 @@ mod tests {
         assert_eq!(facets[0].0, b"AppIcon");
         assert_eq!(
             facets[0].1,
-            [0u16, 0, 3, 1, 85, 2, 181, 17, 1]
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<u8>>()
+            [
+                0u16,
+                0,
+                3,
+                1,
+                85,
+                2,
+                181,
+                17,
+                layered::name_identifier("AppIcon")
+            ]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>()
         );
         // The rendition: the slot array's identifier, scale and type slots.
         let rends = bom.records("RENDITIONS", true).unwrap();
         assert_eq!(rends.len(), 1);
-        assert_eq!(rends[0].0, rendition_key(0, 1, 0, 0, 1));
+        assert_eq!(
+            rends[0].0,
+            rendition_key(0, 1, 0, 0, layered::name_identifier("AppIcon"))
+        );
         assert_eq!(&rends[0].1[..4], b"ISTC");
         // The header stamp: the measured first bytes.
         assert_eq!(&bom.block("CARHEADER").unwrap().unwrap()[..4], b"RATC");
@@ -1820,7 +2029,7 @@ mod tests {
             compile_catalog(&dir.join("Assets.xcassets"), "iphoneos", "17.0").expect("car");
         assert_eq!(compiled.names, ["AppIcon"]);
         let out = dir.join("partial.plist");
-        write_partial_plist(&out, Some("AppIcon"), &[]).expect("plist");
+        write_partial_plist(&out, Some("AppIcon"), &[], &BTreeSet::new()).expect("plist");
         let v = plist::Value::from_file(&out).expect("read");
         let d = v.as_dictionary().expect("dict");
         let icons = d.get("CFBundleIcons").unwrap().as_dictionary().unwrap();
@@ -1969,8 +2178,29 @@ mod tests {
             other.display().to_string(),
         ])
         .unwrap();
-        // Icons alone make no store.
-        assert!(!out.join("Assets.car").exists());
+        // The icons are compiled into the store as well: per appearance a
+        // stack, and for Brand a group of its one layer.
+        let store = std::fs::read(out.join("Assets.car")).unwrap();
+        let bom = Bom::parse(&store).unwrap();
+        let facets: Vec<String> = bom
+            .records("FACETKEYS", true)
+            .unwrap()
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        for name in ["Brand", "Brand/Group", "Brand_Assets/square", "Other"] {
+            assert!(facets.iter().any(|f| f == name), "{name} in {facets:?}");
+        }
+        let stacks = bom
+            .records("RENDITIONS", true)
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| {
+                let at = slot_of(2) * 2;
+                u16::from_le_bytes([k[at], k[at + 1]]) == layered::PART_ICON_STACK
+            })
+            .count();
+        assert_eq!(stacks, 6, "light, dark and tinted, for each icon");
         let brand_file = out.join("Brand60x60@2x.png");
         assert_eq!(icon_pixel(&brand_file, 60, 60), [0, 0, 255]);
         assert_eq!(icon_pixel(&brand_file, 10, 10), [255, 0, 0]);
@@ -2003,6 +2233,26 @@ mod tests {
         assert_eq!(
             files("CFBundleIcons", &["CFBundleAlternateIcons", "Other"]),
             ["Other60x60"]
+        );
+        let icon_name = |path: &[&str]| {
+            let mut value = keys.as_dictionary().unwrap().get("CFBundleIcons").unwrap();
+            for key in path {
+                value = value.as_dictionary().unwrap().get(key).unwrap();
+            }
+            value
+                .as_dictionary()
+                .unwrap()
+                .get("CFBundleIconName")
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            icon_name(&["CFBundlePrimaryIcon"]).as_deref(),
+            Some("Brand")
+        );
+        assert_eq!(
+            icon_name(&["CFBundleAlternateIcons", "Other"]).as_deref(),
+            Some("Other")
         );
         assert_eq!(
             files("CFBundleIcons~ipad", &["CFBundleAlternateIcons", "Other"]),
@@ -2195,7 +2445,11 @@ mod tests {
         for (word, list) in bom.bitmap_records("BITMAPKEYS").unwrap() {
             let expected_id = word as u16;
             assert_eq!(u32::from_le_bytes(list[..4].try_into().unwrap()), 1);
-            assert!((1..=2).contains(&expected_id));
+            assert!([
+                layered::name_identifier("Names/hero"),
+                layered::name_identifier("hero")
+            ]
+            .contains(&expected_id));
             // Apple's iOS header: 44 bytes of masks, one per key attribute.
             assert_eq!(u32::from_le_bytes(list[8..12].try_into().unwrap()), 44);
             assert_eq!(u32::from_le_bytes(list[12..16].try_into().unwrap()), 10);

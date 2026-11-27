@@ -40,6 +40,10 @@ hayro = { version = "0.9", default-features = false }
 zune-jpeg = "0.5"
 # Catalog renditions are LZFSE-compressed, as actool stores them.
 lzfse_rust = "0.2.1"
+# An Icon Composer icon's SVG layers: their size, and whether they paint
+# only light colours, decide how the store files them.
+roxmltree = "0.21"
+svgtypes = "0.16"
 quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true

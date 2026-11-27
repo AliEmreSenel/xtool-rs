@@ -55,11 +55,13 @@ notes linked below describe the device checks and the gaps found so far.
   default-appearance PNGs because UIKit's file-backed lookup of the generated
   catalog still has interoperability problems. Dynamic image appearances,
   texture atlases, non-PNG image formats and other rendition types are not
-  established by the existing validation. An Icon Composer `.icon` is flattened
-  into icon files for its default appearance, with an approximation of its
-  glass (shadow, frosted blur, translucency, specular rim) drawn in; the live
-  glass and the dark and tinted variants iOS 26 draws from the compiled layer
-  stack are not produced.
+  established by the existing validation. An Icon Composer `.icon` is compiled
+  into the store as Xcode 26 compiles it (its layers, colours, gradients, and
+  per appearance a layer stack and its groups), from which iOS 26 draws the
+  icon's glass and its dark, tinted and clear looks; this has not yet been
+  checked on a device. The files and the 1024-pixel image for earlier systems
+  are xtool's own flattening of the default appearance, with an approximation
+  of the glass, not Apple's rendering.
   Storyboard validation covers the classes and properties exercised by the
   documented app.
 - **Metal is experimental.** Unsupported language constructs fail compilation.

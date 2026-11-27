@@ -4703,13 +4703,10 @@ fi
             .iter()
             .flat_map(|catalog| buildcache::tree(catalog))
             .collect();
-        // Icons alone write no store: their renderings are files.
+        // An Icon Composer icon alone writes a store too: Xcode 26 compiles
+        // its layers into one, beside the files it is drawn into.
         let car = dir.join("Assets.car");
-        let outputs: Vec<&Path> = if inputs.iter().any(|input| is_catalog(input)) {
-            vec![&car, &partial]
-        } else {
-            vec![&partial]
-        };
+        let outputs: Vec<&Path> = vec![&car, &partial];
         self.spawn_tool_cached("actool", &args, files, &outputs)?;
         // The partial plist carries the icon keys of the icons the build
         // names, and none when it names none.
@@ -6775,11 +6772,6 @@ fn is_dynamic_framework(framework: &Path) -> bool {
     };
     matches!(word(header, false), Some(0xfeed_facf | 0xfeed_face))
         && word(header + 12, false) == Some(6)
-}
-
-/// An asset catalog, as against an Icon Composer icon among actool's inputs.
-fn is_catalog(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "xcassets")
 }
 
 /// Write a property list, unless the file already holds it.

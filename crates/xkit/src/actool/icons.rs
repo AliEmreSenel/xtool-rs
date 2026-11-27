@@ -1,6 +1,6 @@
 //! File-based iOS app icons, alongside the compiled catalog.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::Path;
 
@@ -11,25 +11,37 @@ use crate::{Error, Result};
 
 /// The icon keys of an Info.plist: the primary icon, and the alternate
 /// icons `UIApplication.setAlternateIconName` can switch the app to, each
-/// naming the files [`emit`] writes.
-pub(super) fn plist(primary: Option<&str>, alternates: &[String]) -> Dictionary {
-    let files = |names: &[String]| {
+/// naming the files [`emit`] writes, and, when the store carries it (in
+/// `stored`), its name there: the system draws an icon of the store from
+/// its layers.
+pub(super) fn plist(
+    primary: Option<&str>,
+    alternates: &[String],
+    stored: &BTreeSet<String>,
+) -> Dictionary {
+    let files = |icon_name: &str, names: &[String]| {
         let mut icon = Dictionary::new();
         icon.insert(
             "CFBundleIconFiles".into(),
             Value::Array(names.iter().cloned().map(Value::String).collect()),
         );
+        if stored.contains(icon_name) {
+            icon.insert("CFBundleIconName".into(), Value::String(icon_name.into()));
+        }
         Value::Dictionary(icon)
     };
     let icons = |names: &dyn Fn(&str) -> Vec<String>| {
         let mut icons = Dictionary::new();
         if let Some(primary) = primary {
-            icons.insert("CFBundlePrimaryIcon".into(), files(&names(primary)));
+            icons.insert(
+                "CFBundlePrimaryIcon".into(),
+                files(primary, &names(primary)),
+            );
         }
         if !alternates.is_empty() {
             let mut list = Dictionary::new();
             for name in alternates {
-                list.insert(name.clone(), files(&names(name)));
+                list.insert(name.clone(), files(name, &names(name)));
             }
             icons.insert("CFBundleAlternateIcons".into(), Value::Dictionary(list));
         }
