@@ -180,6 +180,10 @@ A build into an `--out` directory a build already wrote runs only the steps
 whose inputs changed, as Xcode's incremental build does: a compile, link, asset
 catalog, interface or script phase whose command and inputs are as they were,
 and whose outputs are there, is skipped. `--clean` runs every step again.
+Swift compiles file by file, as Xcode's Debug builds do, unless the target sets
+`SWIFT_COMPILATION_MODE = wholemodule`: an edit compiles again the files it
+reaches, and a module whose interface it left alone does not rebuild the
+targets that import it.
 
 Inspect the installed bundle identifier before launching:
 

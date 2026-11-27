@@ -854,13 +854,13 @@ pub fn language_version(setting: &str) -> &str {
 
 /// The compiler flags a `SWIFT_OPTIMIZATION_LEVEL` setting names. Xcode's
 /// whole-module spellings name the module's compilation as well as its
-/// optimization; the build compiles every module whole, so the spelling
-/// answers to the plain level swiftc knows.
+/// optimization; the compilation half picks the compile's mode, and the
+/// spelling answers to the plain level swiftc knows.
 pub fn swift_optimization_flags(level: &str) -> Vec<String> {
     match level.trim() {
         "-Onone" => vec!["-Onone".to_owned()],
-        // The legacy whole-module spelling is the plain level: the build
-        // compiles every module whole, so the name's half is already paid.
+        // The legacy whole-module spelling is the plain level: the mode it
+        // names is the compile's, not a flag of its own.
         "-O" | "-Owholemodule" | "-Osinglemodule" => vec!["-O".to_owned()],
         "-Osize" | "-OsizeWholeModule" => vec!["-Osize".to_owned()],
         "" => Vec::new(),
@@ -3458,12 +3458,8 @@ impl<'a> Context<'a> {
         let swift = self.swift_sources(target, settings, work)?;
         // A bundle whose Swift imports App Intents carries the metadata the
         // system registers its intents from, extracted after the link.
-        let const_values = imports_app_intents(&swift).then(|| {
-            work.join(format!(
-                "{}.swiftconstvalues",
-                module_name(&settings.product_name())
-            ))
-        });
+        let intents = imports_app_intents(&swift);
+        let mut const_values = Vec::new();
         let mut objects = Vec::new();
         let mut copied_resources = false;
         for phase in target.phases() {
@@ -3471,15 +3467,14 @@ impl<'a> Context<'a> {
                 Phase::Sources { .. } => {
                     if !swift.is_empty() {
                         let job = self.job(target, settings, work);
-                        let object =
-                            work.join(format!("{}.o", module_name(&settings.product_name())));
-                        job.compile_swift(
+                        let compiled = job.compile_swift(
                             &swift,
-                            &object,
+                            &module_name(&settings.product_name()),
                             module.as_deref(),
-                            const_values.as_deref(),
+                            intents,
                         )?;
-                        objects.push(object);
+                        objects.extend(compiled.objects);
+                        const_values = compiled.const_values;
                     }
                     for source in target.sources(settings) {
                         match source.kind {
@@ -3616,9 +3611,10 @@ impl<'a> Context<'a> {
         // registers at install. A source the metadata cannot describe yet
         // leaves the bundle without it - the app runs, and the system does
         // not learn of its intents.
-        if let Some(values) = const_values.as_deref().filter(|v| v.is_file()) {
+        const_values.retain(|values| values.is_file());
+        if !const_values.is_empty() {
             let tools = platform_version(&self.sdk.sdk).unwrap_or_else(|| "xtool".to_owned());
-            match crate::appintents::write_metadata(&[values.to_path_buf()], &dir, &tools) {
+            match crate::appintents::write_metadata(&const_values, &dir, &tools) {
                 Ok(crate::appintents::Outcome::Written) => {
                     tracing::info!("wrote App Intents metadata for {product}")
                 }
@@ -3638,7 +3634,7 @@ impl<'a> Context<'a> {
         // Xcode's App Intents training step, after the extraction: the
         // phrase models Siri and Spotlight recognise the bundle's App
         // Shortcuts by, named for the app its Info.plist names.
-        if const_values.is_some() {
+        if intents {
             match crate::appintents::write_shortcut_models(&dir) {
                 Ok(warnings) => {
                     for warning in warnings {
@@ -3724,15 +3720,19 @@ impl<'a> Context<'a> {
         let out = products.join(&file);
         let mut objects = Vec::new();
         if !swift.is_empty() {
-            let object = work.join(format!("{}.o", module_name(&settings.product_name())));
             let job = self.job(target, settings, work);
             // Xcode's static library hands its Swift interface to the targets
             // that link it: `<Module>.swiftmodule` rests beside the archive,
             // the flat layout the library's own directory carries, and a
             // consumer's `import Module` reads it from there.
             let module = products.join(format!("{}.swiftmodule", job.swift_module()));
-            job.compile_swift(&swift, &object, Some(&module), None)?;
-            objects.push(object);
+            let compiled = job.compile_swift(
+                &swift,
+                &module_name(&settings.product_name()),
+                Some(&module),
+                false,
+            )?;
+            objects.extend(compiled.objects);
         }
         for source in target.sources(settings) {
             match source.kind {
@@ -4733,6 +4733,37 @@ fi
     }
 }
 
+/// What a module's Swift compile wrote: the objects its link takes, and the
+/// constant values App Intents metadata is extracted from.
+struct SwiftOutputs {
+    objects: Vec<PathBuf>,
+    const_values: Vec<PathBuf>,
+}
+
+/// Put the Swift module a compile wrote at `emitted` - and what the compile
+/// wrote beside it, its documentation and source information - where the
+/// module's dependents read it, in `module`'s directory. `emitted`'s own
+/// directory holds this module's files alone, under the names `module`
+/// gives them. Each file is written only when its bytes changed: a
+/// dependent's compile reads the module's time, and a module whose
+/// interface an edit left alone keeps it.
+fn publish_swift_module(emitted: &Path, module: &Path) -> Result<()> {
+    let (Some(from), Some(to)) = (emitted.parent(), module.parent()) else {
+        return Ok(());
+    };
+    for file in buildcache::files(from) {
+        let Ok(relative) = file.strip_prefix(from) else {
+            continue;
+        };
+        let destination = to.join(relative);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        buildcache::write_if_changed(&destination, &std::fs::read(&file)?)?;
+    }
+    Ok(())
+}
+
 /// The unwinding stub Rust builds into every binary's C runtime, under
 /// the name the Mach-O symbol table gives it.
 const RUST_EH_PERSONALITY: &str = "_rust_eh_personality";
@@ -5471,44 +5502,101 @@ impl Job<'_> {
         Ok(renamed)
     }
 
-    /// Compile every Swift source of a module as one object, and write the
-    /// Objective-C interface header under `DerivedSources`, where Xcode's
-    /// `DERIVED_SOURCES_DIR` puts it and a script phase of a dependent pod
-    /// copies it from. Xcode orders a mixed target the same way: the Swift
-    /// compile runs first and its `<Module>-Swift.h` answers the Objective-C
-    /// sources that import it. A framework's compile also writes the Swift
-    /// module at `module`, the file the bundle's `Modules` carries so a
-    /// dependent's `import Name` reads it.
+    /// Whether the target's Swift compiles as one whole module, as Xcode's
+    /// `SWIFT_COMPILATION_MODE = wholemodule` asks - the Release
+    /// configurations of the projects Xcode creates set it - or file by
+    /// file, Xcode's default and its Debug builds' mode, where an edit
+    /// recompiles the files it reaches. The legacy whole-module levels of
+    /// `SWIFT_OPTIMIZATION_LEVEL` name the whole-module mode too.
+    fn swift_whole_module(&self) -> bool {
+        match self
+            .settings
+            .get("SWIFT_COMPILATION_MODE")
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("wholemodule") => true,
+            Some("singlefile") => false,
+            _ => matches!(
+                self.settings.swift_optimization().as_deref().map(str::trim),
+                Some("-Owholemodule" | "-OsizeWholeModule")
+            ),
+        }
+    }
+
+    /// Compile a module's Swift sources, and write the Objective-C interface
+    /// header under `DerivedSources`, where Xcode's `DERIVED_SOURCES_DIR`
+    /// puts it and a script phase of a dependent pod copies it from. Xcode
+    /// orders a mixed target the same way: the Swift compile runs first and
+    /// its `<Module>-Swift.h` answers the Objective-C sources that import
+    /// it. A framework's compile also writes the Swift module at `module`,
+    /// the file the bundle's `Modules` carries so a dependent's `import
+    /// Name` reads it. `name` names the object a whole-module compile
+    /// writes; a file-by-file compile writes one object per source, and the
+    /// driver's incremental build compiles again only the sources an edit
+    /// reaches, as Xcode's Debug builds do.
     fn compile_swift(
         &self,
         swift: &[PathBuf],
-        object: &Path,
+        name: &str,
         module: Option<&Path>,
-        const_values: Option<&Path>,
-    ) -> Result<()> {
+        const_values: bool,
+    ) -> Result<SwiftOutputs> {
         let mut cmd = self.swift_base(self.debug_info());
-        cmd.arg("-c").arg("-wmo");
+        cmd.arg("-c");
+        let whole = self.swift_whole_module();
+        let module_name = self.swift_module();
+        let dir = if whole {
+            self.work.to_path_buf()
+        } else {
+            self.work.join("SwiftObjects")
+        };
+        std::fs::create_dir_all(&dir)?;
+        // The driver finds a source's outputs in its output file map by the
+        // path the command line spells, so both spell it absolute.
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let swift: Vec<PathBuf> = swift.iter().map(|source| cwd.join(source)).collect();
+        let mut also = swift.clone();
         // The constant values App Intents metadata is extracted from: what
         // the compile records of each type that conforms to the protocols
         // Xcode lists in `SWIFT_EMIT_CONST_VALUE_PROTOCOLS`.
-        let mut also = Vec::new();
-        if let Some(values) = const_values {
+        if const_values {
             let list = self.work.join("const_extract_protocols.json");
-            std::fs::create_dir_all(self.work)?;
             buildcache::write_if_changed(&list, crate::appintents::protocols_list().as_bytes())?;
-            cmd.arg("-emit-const-values-path")
-                .arg(values)
-                .arg("-const-gather-protocols-list")
-                .arg(&list);
+            cmd.arg("-const-gather-protocols-list").arg(&list);
             also.push(list);
         }
-        if let Some(module) = module {
-            std::fs::create_dir_all(
-                module
+        // The module is written where this target's build keeps it, and put
+        // where its dependents read it only when it changed: an edit to a
+        // function's body leaves the module's interface as it was, and the
+        // targets that import the module are left alone. A file-by-file
+        // compile writes its interface header from the module, so an app's
+        // compile emits one too, as Xcode's does, for nobody to import.
+        let emitted_module = match module {
+            Some(module) => {
+                let folder = module
                     .parent()
-                    .ok_or_else(|| Error::msg("the Swift module has no directory"))?,
-            )?;
-            cmd.arg("-emit-module").arg("-emit-module-path").arg(module);
+                    .and_then(Path::file_name)
+                    .unwrap_or_default();
+                Some(
+                    self.work
+                        .join("SwiftModule")
+                        .join(folder)
+                        .join(module.file_name().unwrap_or_default()),
+                )
+            }
+            None if !whole => Some(
+                self.work
+                    .join("SwiftModule")
+                    .join(format!("{module_name}.swiftmodule")),
+            ),
+            None => None,
+        };
+        if let Some(emitted) = &emitted_module {
+            std::fs::create_dir_all(emitted.parent().unwrap_or(self.work))?;
+            cmd.arg("-emit-module")
+                .arg("-emit-module-path")
+                .arg(emitted);
         }
         // `main.swift` *is* the entry point when a target has one: passing
         // `-parse-as-library` forbids the top-level code in it. A target whose
@@ -5525,7 +5613,7 @@ impl Job<'_> {
         let header = self
             .work
             .join("DerivedSources")
-            .join(format!("{}-Swift.h", self.swift_module()));
+            .join(format!("{module_name}-Swift.h"));
         std::fs::create_dir_all(
             header
                 .parent()
@@ -5541,24 +5629,90 @@ impl Job<'_> {
             .join(header.file_name().unwrap_or_default());
         std::fs::create_dir_all(emitted.parent().unwrap_or(self.work))?;
         cmd.arg("-emit-objc-header-path").arg(&emitted);
-        cmd.args(swift);
-        cmd.arg("-o").arg(object);
         // What the module read - its sources, the modules and headers it
-        // imported - as swiftc lists it beside the object: the module
-        // compiles again when one of them changes. Xcode's own macros
-        // expand in this build's program, so a program that changed is a
-        // different compile.
+        // imported - as swiftc lists it beside each object: the step runs
+        // again when one of them changes.
         cmd.arg("-emit-dependencies");
-        // swiftc names the file for the module, not for the object - VLC's
-        // module `VLC` is compiled to `VLC_for_iOS.o` - and the job that
-        // emits the module writes its own beside it.
-        let dir = object.parent().unwrap_or(self.work);
-        let module_name = self.swift_module();
-        let deps = [
-            object.with_extension("d"),
-            dir.join(format!("{module_name}.d")),
-            dir.join(format!("{module_name}.emit-module.d")),
-        ];
+        let mut objects = Vec::new();
+        let mut values = Vec::new();
+        let mut deps = Vec::new();
+        // The driver's record of the last file-by-file compile, from which it
+        // reads what an edit reaches.
+        let record = dir.join(format!("{module_name}-master.swiftdeps"));
+        let step;
+        if whole {
+            let object = self.work.join(format!("{name}.o"));
+            cmd.arg("-wmo");
+            if const_values {
+                let path = self.work.join(format!("{name}.swiftconstvalues"));
+                cmd.arg("-emit-const-values-path").arg(&path);
+                values.push(path);
+            }
+            cmd.args(&swift);
+            cmd.arg("-o").arg(&object);
+            // swiftc names the file for the module, not for the object -
+            // VLC's module `VLC` is compiled to `VLC_for_iOS.o` - and the
+            // job that emits the module writes its own beside it.
+            deps.extend([
+                object.with_extension("d"),
+                dir.join(format!("{module_name}.d")),
+                dir.join(format!("{module_name}.emit-module.d")),
+            ]);
+            step = object.clone();
+            objects.push(object);
+        } else {
+            // Xcode's file-by-file compile: the driver keeps each source's
+            // dependency graph beside its object and compiles again the
+            // sources an edit changed and the ones whose uses it reached,
+            // in batches over the host's cores.
+            let map = dir.join(format!("{module_name}-OutputFileMap.json"));
+            let mut entries = serde_json::Map::new();
+            entries.insert(
+                String::new(),
+                serde_json::json!({
+                    "swift-dependencies": record,
+                    "emit-module-dependencies": dir.join(format!("{module_name}.emit-module.d")),
+                }),
+            );
+            for source in &swift {
+                // A module's Swift files carry distinct names: swiftc
+                // refuses one name used twice.
+                let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+                let object = dir.join(format!("{stem}.o"));
+                let mut entry = serde_json::json!({
+                    "object": object,
+                    "swift-dependencies": dir.join(format!("{stem}.swiftdeps")),
+                    "dependencies": dir.join(format!("{stem}.d")),
+                });
+                if const_values {
+                    let path = dir.join(format!("{stem}.swiftconstvalues"));
+                    entry["const-values"] = serde_json::json!(path);
+                    values.push(path);
+                }
+                entries.insert(source.to_string_lossy().into_owned(), entry);
+                deps.push(dir.join(format!("{stem}.d")));
+                objects.push(object);
+            }
+            deps.push(dir.join(format!("{module_name}.emit-module.d")));
+            let text = serde_json::to_vec_pretty(&serde_json::Value::Object(entries))
+                .map_err(|e| Error::msg(format!("the output file map: {e}")))?;
+            buildcache::write_if_changed(&map, &text)?;
+            let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+            cmd.arg("-incremental")
+                .arg("-enable-batch-mode")
+                .arg(format!("-j{jobs}"))
+                .arg("-output-file-map")
+                .arg(&map);
+            if const_values {
+                cmd.arg("-emit-const-values");
+            }
+            cmd.args(&swift);
+            step = map;
+        }
+        // Xcode's own macros expand in this build's program, so a program
+        // that changed is a different compile - of every source, which the
+        // driver's record cannot know: the record goes, and the driver
+        // compiles the module anew.
         let program = std::env::current_exe()
             .ok()
             .and_then(|exe| std::fs::metadata(exe).ok())
@@ -5566,21 +5720,40 @@ impl Job<'_> {
             .map(|time| format!("{time:?}"))
             .unwrap_or_default();
         let signature = buildcache::signature(&cmd, &[&program]);
-        let mut outputs = vec![object, emitted.as_path()];
-        outputs.extend(module);
-        outputs.extend(const_values);
-        if self.cache.borrow_mut().is_fresh(&signature, &outputs) {
-            return self.publish_swift_header(&emitted, &header);
+        let mut outputs: Vec<&Path> = vec![&step, &emitted];
+        outputs.extend(objects.iter().map(PathBuf::as_path));
+        outputs.extend(emitted_module.as_deref());
+        outputs.extend(values.iter().map(PathBuf::as_path));
+        if !self.cache.borrow_mut().is_fresh(&signature, &outputs) {
+            self.cache.borrow_mut().forget(&step);
+            // A whole-module compile writes every file again; a file-by-file
+            // one keeps what the sources it leaves alone wrote.
+            if whole {
+                for file in &deps {
+                    let _ = std::fs::remove_file(file);
+                }
+            }
+            let compiled_by = dir.join(format!("{module_name}.program"));
+            if !whole && std::fs::read_to_string(&compiled_by).ok().as_deref() != Some(&program) {
+                for file in [record.with_extension("priors"), record.clone()] {
+                    let _ = std::fs::remove_file(file);
+                }
+            }
+            tracing::debug!("compiling {} Swift sources", swift.len());
+            run(&mut cmd, "swiftc")?;
+            if !whole {
+                buildcache::write_if_changed(&compiled_by, program.as_bytes())?;
+            }
+            self.record_dependency_files(&step, signature, &deps, &also);
         }
-        self.cache.borrow_mut().forget(object);
-        for file in &deps {
-            let _ = std::fs::remove_file(file);
+        self.publish_swift_header(&emitted, &header)?;
+        if let (Some(emitted), Some(module)) = (&emitted_module, module) {
+            publish_swift_module(emitted, module)?;
         }
-        tracing::debug!("compiling {} Swift sources", swift.len());
-        run(&mut cmd, "swiftc")?;
-        also.extend(swift.iter().cloned());
-        self.record_dependency_files(object, signature, &deps, &also);
-        self.publish_swift_header(&emitted, &header)
+        Ok(SwiftOutputs {
+            objects,
+            const_values: values,
+        })
     }
 
     /// The header swiftc emitted, where the target's Objective-C sources
@@ -5762,6 +5935,14 @@ impl Job<'_> {
             return Ok(());
         }
         self.cache.borrow_mut().forget(out);
+        // The toolset's librarian adds to an archive that is there, and an
+        // object the target no longer builds - the whole-module object a
+        // file-by-file compile replaced - would stay in it beside its
+        // successors. Xcode's libtool writes the archive anew.
+        match std::fs::remove_file(out) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         tracing::debug!("archiving {} objects", objects.len());
         run(&mut cmd, "librarian")?;
         self.cache

@@ -515,3 +515,126 @@ fn a_rebuild_runs_only_the_steps_whose_inputs_changed() {
     xcodebuild::write_ipa(&out, &app, &ipa).unwrap();
     assert_ne!(modified(&ipa), archived, "a changed app is archived again");
 }
+
+/// Xcode's Debug builds compile Swift file by file: an edit to one source's
+/// function body compiles that source again and leaves the objects of the
+/// sources it does not reach as the last build wrote them.
+#[test]
+fn an_edit_compiles_again_only_the_swift_sources_it_reaches() {
+    let Some(installed) = sdk::DarwinSDK::current().unwrap() else {
+        eprintln!("skipped: no Darwin SDK installed");
+        return;
+    };
+    let Ok(tools) = xcodebuild::Tools::find() else {
+        eprintln!("skipped: Swift toolchain is not installed");
+        return;
+    };
+    let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fixture_root = fixture().parent().unwrap().to_path_buf();
+    for file in ["main.swift", "Shader.metal", "App/Info.plist"] {
+        let destination = root.join(file);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::copy(fixture_root.join(file), destination).unwrap();
+    }
+    std::fs::write(
+        root.join("Greeting.swift"),
+        "func greeting() -> String { \"hello\" }\n",
+    )
+    .unwrap();
+    // The fixture's project, with `Greeting.swift` beside `main.swift`.
+    let text = std::fs::read_to_string(fixture().join("project.pbxproj")).unwrap();
+    let mut project = String::new();
+    for line in text.lines() {
+        project.push_str(line);
+        project.push('\n');
+        if line.contains("main.swift") {
+            project.push_str(
+                &line
+                    .replace("main.swift", "Greeting.swift")
+                    .replace("000A01", "000A08")
+                    .replace("000A11", "000A18"),
+            );
+            project.push('\n');
+        }
+    }
+    let project_dir = root.join("BuildTest.xcodeproj");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::write(project_dir.join("project.pbxproj"), project).unwrap();
+    let out = root.join("out");
+    let build = || {
+        let project = pbxproj::Project::open(&project_dir).unwrap();
+        xcodebuild::build(&xcodebuild::Request {
+            target: project.app_target().unwrap(),
+            configuration: Some("Debug".into()),
+            sdk: &paths,
+            out_dir: &out,
+            tools: &tools,
+            arch: None,
+            tool_program: None,
+        })
+        .unwrap()
+        .app
+        .unwrap()
+    };
+    let modified = |path: &std::path::Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let object = |name: &str| {
+        let found: Vec<_> = walk(&out)
+            .into_iter()
+            .filter(|path| path.ends_with(format!("SwiftObjects/{name}")))
+            .collect();
+        assert_eq!(found.len(), 1, "one object for {name}: {found:?}");
+        found[0].clone()
+    };
+
+    let app = build();
+    let main = object("main.o");
+    let greeting = object("Greeting.o");
+    let (main_time, greeting_time) = (modified(&main), modified(&greeting));
+    let binary = modified(&app.dir.join("BuildTest"));
+    assert!(
+        app.dir.join("Metadata.appintents").is_dir(),
+        "the sources' constant values reach the App Intents metadata"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        root.join("Greeting.swift"),
+        "func greeting() -> String { \"hello again\" }\n",
+    )
+    .unwrap();
+    let app = build();
+    assert_ne!(
+        modified(&greeting),
+        greeting_time,
+        "the edited source compiles again"
+    );
+    assert_eq!(
+        modified(&main),
+        main_time,
+        "a source the edit does not reach is left alone"
+    );
+    assert_ne!(
+        modified(&app.dir.join("BuildTest")),
+        binary,
+        "the app links again"
+    );
+}
+
+/// Every file under `root`.
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
