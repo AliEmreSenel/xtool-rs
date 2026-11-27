@@ -19,6 +19,8 @@
 //! Image renditions use CoreUI's 184-byte CSI header (`ISTC` on disk),
 //! metadata TLVs and a CELM pixel payload. The encoder's layout is checked
 //! against Apple-built catalogs, and CoreUI on an iOS device decodes it.
+//! The pixels are LZFSE-compressed in row chunks, as Apple's actool stores
+//! them (CELM version 3, compression 4, measured from an Xcode 26 catalog).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -216,6 +218,8 @@ pub fn image_csi(name: &str, scale: u16, source: &[u8]) -> Result<Vec<u8>> {
         let premultiply = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
         pixels.extend([premultiply(b), premultiply(g), premultiply(r), a]);
     }
+    let payload = celm(&pixels, info.width as usize * 4, info.height as usize)
+        .map_err(|e| Error::msg(format!("{name}: cannot compress pixels: {e}")))?;
     let mut p = vec![0; 184];
     p[..4].copy_from_slice(b"ISTC");
     for (offset, value) in [
@@ -228,7 +232,7 @@ pub fn image_csi(name: &str, scale: u16, source: &[u8]) -> Result<Vec<u8>> {
         (36, 12),
         (168, 68),
         (172, 1),
-        (180, 16 + pixels.len() as u32),
+        (180, payload.len() as u32),
     ] {
         p[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -257,11 +261,37 @@ pub fn image_csi(name: &str, scale: u16, source: &[u8]) -> Result<Vec<u8>> {
     ] {
         p.extend(value.to_le_bytes());
     }
+    p.extend(payload);
+    Ok(p)
+}
+
+/// The CELM payload of a bitmap's rows, `row_bytes` each: version 3,
+/// compression 4 (LZFSE), then one `KCBC` chunk per run of rows, each its
+/// row count and an LZFSE stream of those rows. Apple's actool cuts a
+/// third of the height per chunk and leaves the remainder in a last one.
+fn celm(pixels: &[u8], row_bytes: usize, height: usize) -> std::io::Result<Vec<u8>> {
+    let rows = (height / 3).max(1);
+    let chunks: Vec<&[u8]> = pixels.chunks((rows * row_bytes).max(1)).collect();
+    let mut p = Vec::with_capacity(16 + pixels.len() / 4);
     p.extend(b"MLEC");
-    for value in [0, 0, pixels.len() as u32] {
+    for value in [3, 4, chunks.len() as u32] {
         p.extend(value.to_le_bytes());
     }
-    p.extend(pixels);
+    let mut stream = Vec::new();
+    for chunk in chunks {
+        stream.clear();
+        lzfse_rust::encode_bytes(chunk, &mut stream)?;
+        p.extend(b"KCBC");
+        for value in [
+            0,
+            0,
+            (chunk.len() / row_bytes.max(1)) as u32,
+            stream.len() as u32,
+        ] {
+            p.extend(value.to_le_bytes());
+        }
+        p.extend(&stream);
+    }
     Ok(p)
 }
 
@@ -1473,7 +1503,7 @@ mod tests {
             .find(|(key, _)| u16::from_le_bytes([key[6], key[7]]) == 3)
             .expect("the shared name's rendition");
         assert!(
-            shared.1.ends_with(&[0, 0, b'A', 255]),
+            csi_pixels(shared.1).ends_with(&[0, 0, b'A', 255]),
             "the first catalog wins"
         );
     }
@@ -1899,13 +1929,57 @@ mod tests {
             metadata.iter().map(|v| v.tag).collect::<Vec<_>>(),
             [1001, 1004, 1006, 1007]
         );
-        let pixels = &data[184 + header.tlv_length as usize..];
-        assert_eq!(&pixels[..16], b"MLEC\0\0\0\0\0\0\0\0\x08\0\0\0");
-        assert_eq!(&pixels[16..], &[25, 50, 100, 128, 0, 0, 0, 0]);
+        let payload = &data[184 + header.tlv_length as usize..];
+        assert_eq!(
+            unpack_celm(payload, 8),
+            [vec![25, 50, 100, 128, 0, 0, 0, 0]]
+        );
         assert!(image_csi("broken", 1, b"not a PNG")
             .unwrap_err()
             .to_string()
             .contains("broken"));
+    }
+
+    /// A CELM payload's chunks, decompressed, checking each chunk's row
+    /// count against its bytes.
+    fn unpack_celm(payload: &[u8], row_bytes: usize) -> Vec<Vec<u8>> {
+        let word = |at: usize| u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
+        assert_eq!((&payload[..4], word(4), word(8)), (&b"MLEC"[..], 3, 4));
+        let mut at = 16;
+        let mut chunks = Vec::new();
+        for _ in 0..word(12) {
+            assert_eq!(&payload[at..at + 4], b"KCBC");
+            assert_eq!((word(at + 4), word(at + 8)), (0, 0));
+            let (rows, len) = (word(at + 12) as usize, word(at + 16) as usize);
+            let mut rows_bytes = Vec::new();
+            lzfse_rust::decode_bytes(&payload[at + 20..at + 20 + len], &mut rows_bytes).unwrap();
+            assert_eq!(rows_bytes.len(), rows * row_bytes);
+            chunks.push(rows_bytes);
+            at += 20 + len;
+        }
+        assert_eq!(at, payload.len());
+        chunks
+    }
+
+    /// A bitmap rendition's premultiplied BGRA pixels.
+    fn csi_pixels(csi: &[u8]) -> Vec<u8> {
+        let header = car::CsiHeader::parse(csi).unwrap();
+        let payload = &csi[184 + header.tlv_length as usize..];
+        unpack_celm(payload, header.width as usize * 4).concat()
+    }
+
+    #[test]
+    fn a_bitmap_compresses_in_chunks_of_a_third_of_its_rows() {
+        let pixels: Vec<u8> = (0..7 * 12).map(|i| (i * 7 % 256) as u8).collect();
+        let payload = celm(&pixels, 12, 7).unwrap();
+        let chunks = unpack_celm(&payload, 12);
+        assert_eq!(
+            chunks.iter().map(|c| c.len() / 12).collect::<Vec<_>>(),
+            [2, 2, 2, 1]
+        );
+        assert_eq!(chunks.concat(), pixels);
+        let one_row = celm(&pixels[..12], 12, 1).unwrap();
+        assert_eq!(unpack_celm(&one_row, 12), [pixels[..12].to_vec()]);
     }
 
     #[test]

@@ -38,6 +38,8 @@ resvg = { version = "0.50", default-features = false }
 hayro = { version = "0.9", default-features = false }
 # A JPEG in an image set: ImageIO reads one for Xcode.
 zune-jpeg = "0.5"
+# Catalog renditions are LZFSE-compressed, as actool stores them.
+lzfse_rust = "0.2.1"
 quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true

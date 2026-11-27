@@ -77,6 +77,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # hundreds of megabytes full debug info costs for this much code.
 debug = "line-tables-only"
 
+# Compressing a large app's catalog is hundreds of megabytes through LZFSE,
+# which unoptimized takes minutes.
+[profile.dev.package.lzfse_rust]
+opt-level = 3
+
 [profile.release]
 # One small binary: fat LTO and a single codegen unit drop the code no command
 # reaches, abort unwinding removes the landing pads no CLI path catches, and
