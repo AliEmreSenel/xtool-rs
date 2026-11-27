@@ -2992,6 +2992,11 @@ impl<'a> Context<'a> {
                     .unwrap_or_default()
             })
             .join(" ");
+        let aliases = framework_aliases(
+            &[root.as_path(), &scratch.join("artifacts")],
+            &scratch,
+            &self.arch,
+        );
         let mut read = None;
         for (flag, name) in &selectors {
             let mut cmd = Command::new(&swift);
@@ -3002,6 +3007,9 @@ impl<'a> Context<'a> {
                 &swift_package_args(),
             ));
             cmd.arg("--scratch-path").arg(&scratch).arg(flag).arg(name);
+            if let Some(dir) = &aliases {
+                cmd.args(["-Xcc", "-F", "-Xcc"]).arg(dir);
+            }
             // SwiftBuild 6.4 registers one node for a target's objects at
             // two paths, so every build of a package's product stops at
             // "Multiple commands produce .../<Target>.build/Objects-normal/
@@ -7094,6 +7102,38 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lowercase aliases of the frameworks the binary targets under `roots`
+/// carry, in a directory of the package's scratch, for its C compiles to
+/// search: a Mac's file system answers `#include <openssl/pem.h>` from
+/// `OpenSSL.framework`, and AltSign's sources include it so. None when no
+/// framework's name differs from its lowercase.
+fn framework_aliases(roots: &[&Path], scratch: &Path, arch: &str) -> Option<PathBuf> {
+    let mut catalogs = Vec::new();
+    for root in roots {
+        find_xcframeworks_all(root, &mut catalogs);
+    }
+    let dir = scratch.join("xtool-framework-aliases");
+    let mut any = false;
+    for catalog in catalogs {
+        let Ok((slice, name)) = xcframework_slice(&catalog, arch) else {
+            continue;
+        };
+        let framework = slice.join(format!("{name}.framework"));
+        let lower = name.to_lowercase();
+        if lower == name || !framework.is_dir() {
+            continue;
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        let alias = dir.join(format!("{lower}.framework"));
+        if std::fs::read_link(&alias).ok().as_deref() != Some(framework.as_path()) {
+            std::fs::remove_file(&alias).ok();
+            std::os::unix::fs::symlink(&framework, &alias).ok()?;
+        }
+        any = true;
+    }
+    any.then_some(dir)
+}
+
 /// Each linked xcframework's slice for this build, its framework copied
 /// into the products directory, as Xcode's ProcessXCFramework copies it: a
 /// compile's `#include <SDL2/SDL.h>` reads it there, through the products
@@ -8423,6 +8463,29 @@ mod tests {
         }
         left.sort();
         assert_eq!(left, ["Fonts.bundle/A.ttf", "Info.plist", "Kit"]);
+    }
+
+    #[test]
+    fn a_binary_targets_framework_answers_its_lowercase_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("Deps/OpenSSL.xcframework");
+        std::fs::create_dir_all(catalog.join("ios-arm64/OpenSSL.framework/Headers")).unwrap();
+        std::fs::write(
+            catalog.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>AvailableLibraries</key><array><dict>
+<key>LibraryIdentifier</key><string>ios-arm64</string>
+<key>LibraryPath</key><string>OpenSSL.framework</string>
+<key>SupportedArchitectures</key><array><string>arm64</string></array>
+<key>SupportedPlatform</key><string>ios</string>
+</dict></array></dict></plist>"#,
+        )
+        .unwrap();
+        let scratch = dir.path().join("scratch");
+        let aliases = framework_aliases(&[dir.path()], &scratch, "arm64").unwrap();
+        assert!(aliases.join("openssl.framework/Headers").is_dir());
+        // A framework named in lowercase already needs no alias.
+        assert!(framework_aliases(&[&scratch.join("none")], &scratch, "arm64").is_none());
     }
 
     #[test]
