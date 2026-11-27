@@ -2349,7 +2349,7 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
             let mut written = app.dir.clone();
             if ipa {
                 written = out.join(format!("{}.ipa", app.name));
-                pack::write_ipa(&app, &written)?;
+                xcodebuild::write_ipa(&out, &app, &written)?;
             }
             println!("Wrote to {}", written.display());
             if install {

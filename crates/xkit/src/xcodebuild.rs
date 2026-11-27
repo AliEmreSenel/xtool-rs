@@ -1140,6 +1140,28 @@ pub fn forget_steps(out: &Path) -> Result<()> {
     }
 }
 
+/// Zip `app` as the `.ipa` at `ipa`, unless the archive there was written
+/// from the bundle as it is now: a rebuild that changed nothing in the app -
+/// no step ran, and signing did not touch it - keeps the archive it wrote.
+pub fn write_ipa(out: &Path, app: &AppBundle, ipa: &Path) -> Result<()> {
+    let mut cache = BuildCache::open(steps_record(out));
+    // The archive reads the bundle's files; which files there are is part
+    // of what it was written from, so one added or removed is a change.
+    let files = buildcache::files(&app.dir);
+    let listing: Vec<String> = files
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let signature = buildcache::digest(&["ipa 1", &listing.join("\n")]);
+    if cache.is_fresh(&signature, &[ipa]) {
+        return Ok(());
+    }
+    cache.forget(ipa);
+    pack::write_ipa(app, ipa)?;
+    cache.record(ipa, signature, files);
+    Ok(())
+}
+
 pub fn build(request: &Request) -> Result<Build> {
     let mut context = Context::new(request)?;
     let product = context.build_target(&request.target, request.configuration.as_deref())?;

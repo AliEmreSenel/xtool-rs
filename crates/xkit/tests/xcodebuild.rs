@@ -498,10 +498,20 @@ fn a_rebuild_runs_only_the_steps_whose_inputs_changed() {
         "a file the build writes unchanged keeps its time"
     );
 
+    // The archive of an unchanged app is the one already written.
+    let ipa = root.join("BuildTest.ipa");
+    xcodebuild::write_ipa(&out, &app, &ipa).unwrap();
+    let archived = modified(&ipa);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    xcodebuild::write_ipa(&out, &app, &ipa).unwrap();
+    assert_eq!(modified(&ipa), archived, "the app did not change");
+
     let source = root.join("main.swift");
     let mut text = std::fs::read_to_string(&source).unwrap();
     text.push_str("\nfunc addedByTheRebuildTest() -> Int { 42 }\n");
     std::fs::write(&source, text).unwrap();
-    build();
+    let app = build();
     assert_ne!(modified(&binary), first, "an edited source links again");
+    xcodebuild::write_ipa(&out, &app, &ipa).unwrap();
+    assert_ne!(modified(&ipa), archived, "a changed app is archived again");
 }

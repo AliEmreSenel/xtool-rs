@@ -399,6 +399,7 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(false);
     }
+    tracing::debug!("writing {}", path.display());
     std::fs::write(path, bytes)?;
     Ok(true)
 }
@@ -415,16 +416,28 @@ pub fn copy_if_changed(from: &Path, to: &Path) -> std::io::Result<bool> {
         {
             return Ok(false);
         }
-        if dest.is_dir() && !dest.is_symlink() {
+        // A file is overwritten where it is: removed and made again, it
+        // changes the directory it is in, which an archive of the bundle
+        // reads as a change.
+        if dest.is_dir() {
             std::fs::remove_dir_all(to)?;
-        } else {
+        } else if !dest.is_file() {
             std::fs::remove_file(to)?;
         }
     }
-    std::fs::copy(from, to)?;
+    tracing::debug!("copying {} to {}", from.display(), to.display());
+    if let Err(e) = std::fs::copy(from, to) {
+        // A read-only file is not overwritten where it is: it is replaced.
+        if e.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(e);
+        }
+        std::fs::remove_file(to)?;
+        std::fs::copy(from, to)?;
+    }
     if let Ok(modified) = source.modified() {
-        let file = std::fs::File::options().write(true).open(to)?;
-        file.set_modified(modified)?;
+        // Its owner sets a file's times through any handle on it, so a
+        // read-only copy keeps its source's time too.
+        std::fs::File::open(to)?.set_modified(modified)?;
     }
     Ok(true)
 }
@@ -449,6 +462,30 @@ pub fn tree(root: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Every file under `root`, in order: the inputs of a step that reads a
+/// tree's files, not its directories - an archive of a bundle whose
+/// directories other steps write into.
+pub fn files(root: &Path) -> Vec<PathBuf> {
+    tree(root)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// A signature for a step that runs no command: the hash of what it
+/// depends on besides its inputs.
+pub fn digest(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -570,5 +607,21 @@ mod tests {
         assert!(write_if_changed(&path, b"other").unwrap());
         assert!(copy_if_changed(&path, &copy).unwrap());
         assert_eq!(std::fs::read(&copy).unwrap(), b"other");
+
+        // A read-only file - a framework from an archive - copies too, and
+        // again over its read-only copy.
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("locked.h");
+        std::fs::write(&locked, b"int a;").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let locked_copy = dir.path().join("locked-copy.h");
+        assert!(copy_if_changed(&locked, &locked_copy).unwrap());
+        assert_eq!(stamp(&locked_copy), stamp(&locked));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&locked, b"int bb;").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(copy_if_changed(&locked, &locked_copy).unwrap());
+        assert_eq!(std::fs::read(&locked_copy).unwrap(), b"int bb;");
     }
 }
