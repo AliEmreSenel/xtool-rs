@@ -185,6 +185,9 @@ struct State {
     explicit: Option<String>,
     optional: bool,
     private: bool,
+    /// A type's own state, `static` (or `class`): its storage is the
+    /// type's too, and a type property has no init accessor.
+    type_property: bool,
     /// The first modifier, which the `$name` binding repeats.
     projected_modifier: String,
 }
@@ -219,6 +222,7 @@ fn state(req: &Request) -> Option<State> {
         explicit: binding.value.clone().or(argument),
         optional: binding.optional,
         private: var.has_modifier("private"),
+        type_property: var.has_modifier("static") || var.has_modifier("class"),
         projected_modifier: var
             .modifiers
             .first()
@@ -252,6 +256,30 @@ fn state_peers(req: &Request) -> Expansion {
 
     let state_type = s.ty.as_ref().map(|t| format!("<{t}>")).unwrap_or_default();
     let state = format!("SwiftUICore.State{state_type}(initialValue: {value})");
+
+    // A type's state - MeloNX's `@State static var delegate` - is stored
+    // eagerly on the type, its binding a type property too, keeping the
+    // property's access level.
+    if s.type_property {
+        let access = [
+            "public",
+            "package",
+            "internal",
+            "fileprivate",
+            "private",
+            "open",
+        ]
+        .into_iter()
+        .find(|level| syntax::var(&Tokens::new(&req.decl)).is_some_and(|v| v.has_modifier(level)))
+        .map(|level| format!("{level} "))
+        .unwrap_or_default();
+        return Expansion::of(vec![
+            format!("private static var _{name} = {state}"),
+            format!(
+                "@SwiftUICore._PropertyWrapperProjectedValue\n{access}static var ${name} = {state}.projectedValue"
+            ),
+        ]);
+    }
 
     if !s.private {
         return Expansion::of(vec![
@@ -306,6 +334,14 @@ fn state_accessors(req: &Request) -> Expansion {
         return Expansion::of(Vec::new());
     };
     let name = &s.name;
+    // A type property reads and writes the type's storage; it has no
+    // instance to initialize, and nothing to mutate.
+    if s.type_property {
+        return Expansion::of(vec![
+            format!("get {{ _{name}.wrappedValue }}"),
+            format!("set {{ _{name}.wrappedValue = newValue }}"),
+        ]);
+    }
     let has_value = s.explicit.is_some() || s.optional;
     let lazy = s.private && has_value;
     let storage = if lazy {

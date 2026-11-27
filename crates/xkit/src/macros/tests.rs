@@ -92,6 +92,29 @@ fn a_state_with_a_value_keeps_eager_storage() {
 }
 
 #[test]
+fn a_type_state_is_stored_on_the_type() {
+    // MeloNX's `@State static var delegate: MusicPlayerDelegate = .init()`.
+    let decl = "\n  @State static var delegate: Player = .init()";
+    assert_eq!(
+        state("peer", decl),
+        "private static var _delegate = SwiftUICore.State<Player>(initialValue: .init())\n\n\
+         @SwiftUICore._PropertyWrapperProjectedValue\n\
+         static var $delegate = SwiftUICore.State<Player>(initialValue: .init()).projectedValue"
+    );
+    assert_eq!(
+        state("accessor", decl),
+        "{\n    get { _delegate.wrappedValue }\n    set { _delegate.wrappedValue = newValue }\n}"
+    );
+    // A private one keeps its access, and is stored eagerly all the same.
+    let peers = state("peer", "\n  @State private static var tick = 0");
+    assert!(
+        peers.starts_with("private static var _tick = SwiftUICore.State(initialValue: 0)"),
+        "{peers}"
+    );
+    assert!(peers.contains("private static var $tick"), "{peers}");
+}
+
+#[test]
 fn a_state_without_a_value_is_initialized_by_its_owner() {
     let decl = "@State var station: RadioStation";
     assert_eq!(
