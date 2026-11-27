@@ -2461,6 +2461,18 @@ impl<'a> Context<'a> {
                         let framework = slice.join(format!("{stem}.framework"));
                         if framework.is_dir() {
                             self.alias_framework(&framework);
+                            // A dynamic framework is loaded at launch from
+                            // the bundle's Frameworks, the way Xcode embeds
+                            // a package's binary framework; a static one is
+                            // all in the link.
+                            if is_dynamic_framework(&framework)
+                                && !flags
+                                    .frameworks
+                                    .iter()
+                                    .any(|f| f.file_name() == framework.file_name())
+                            {
+                                flags.frameworks.push(framework);
+                            }
                         } else {
                             // The slice can be a bare archive: libcore's
                             // LibCoreFfi ships `ios-arm64/libcore_ffi.a`
@@ -6712,6 +6724,33 @@ fn is_storyboard(path: &Path) -> bool {
     )
 }
 
+/// Whether a framework bundle's binary is a dynamic library: a Mach-O
+/// `MH_DYLIB`, or a universal binary whose first slice is one. A static
+/// framework's binary is an archive, which only the link reads.
+fn is_dynamic_framework(framework: &Path) -> bool {
+    let stem = framework.file_stem().unwrap_or_default();
+    let Ok(bytes) = std::fs::read(framework.join(stem)) else {
+        return false;
+    };
+    let word = |at: usize, big: bool| {
+        bytes.get(at..at + 4).map(|b| {
+            let b: [u8; 4] = b.try_into().unwrap();
+            if big {
+                u32::from_be_bytes(b)
+            } else {
+                u32::from_le_bytes(b)
+            }
+        })
+    };
+    let header = match word(0, true) {
+        // A universal binary: its first slice's offset, big-endian.
+        Some(0xcafe_babe) => word(16, true).unwrap_or(0) as usize,
+        _ => 0,
+    };
+    matches!(word(header, false), Some(0xfeed_facf | 0xfeed_face))
+        && word(header + 12, false) == Some(6)
+}
+
 /// An asset catalog, as against an Icon Composer icon among actool's inputs.
 fn is_catalog(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "xcassets")
@@ -8333,6 +8372,32 @@ mod tests {
         }
         left.sort();
         assert_eq!(left, ["Fonts.bundle/A.ttf", "Info.plist", "Kit"]);
+    }
+
+    #[test]
+    fn a_framework_is_dynamic_when_its_binary_is_a_dylib() {
+        let dir = tempfile::tempdir().unwrap();
+        let framework = |name: &str, binary: &[u8]| {
+            let path = dir.path().join(format!("{name}.framework"));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(name), binary).unwrap();
+            path
+        };
+        let mut dylib = vec![0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 0, 0, 0, 0];
+        dylib.extend(6u32.to_le_bytes());
+        let mut object = dylib.clone();
+        object[12] = 1;
+        assert!(is_dynamic_framework(&framework("Kit", &dylib)));
+        assert!(!is_dynamic_framework(&framework(
+            "Archive",
+            b"!<arch>\nmember"
+        )));
+        assert!(!is_dynamic_framework(&framework("Object", &object)));
+        let mut fat = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 1, 0, 0, 0, 12, 0, 0, 0, 0];
+        fat.extend(32u32.to_be_bytes());
+        fat.resize(32, 0);
+        fat.extend(&dylib);
+        assert!(is_dynamic_framework(&framework("Universal", &fat)));
     }
 
     #[test]
