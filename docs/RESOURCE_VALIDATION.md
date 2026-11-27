@@ -22,9 +22,10 @@ Two independent compiler defects were found:
 
 The image encoder now writes a 184-byte CSI header (`ISTC` on disk), native
 slice/blend/orientation/row-byte metadata and a CELM payload (`MLEC` on disk).
-PNG pixels are normalized to premultiplied BGRA and stored without compression.
-This keeps the pixel representation inspectable at the cost of a larger
-uncompressed catalog; IPA compression still applies. Catalog groups and
+PNG pixels are normalized to premultiplied BGRA and stored LZFSE-compressed
+in row chunks, CELM version 3 with compression 4, as a catalog Xcode 26 built
+for iOS stores them. Before that they were stored uncompressed, and a large
+app's catalog grew to twenty times its images. Catalog groups and
 namespace folders are traversed, and missing or invalid named PNG inputs fail
 the build with a diagnostic instead of disappearing silently.
 
@@ -48,6 +49,19 @@ All 16 game image names resolved through `UIImage(named:)`, with no SpriteKit
 texture-loading errors. A snapshot of the actual SpriteKit scene confirms the
 ship, enemy, landscape, controls, particle flame and custom score font render.
 The captured scene and the signed IPA are kept outside the repository.
+
+The store was first keyed the way the catalogs inside Xcode itself are,
+which are macOS catalogs: key semantics 1, a key without the idiom, and
+`NSAppearanceName` appearances. That is a likely reason for the failed
+file-backed lookup; on the device, CoreUI logged `CUIThemeStore: No theme
+registered with id=0` before SpriteKit's texture lookups failed. The store is
+now keyed as catalogs Xcode 15 and 26 built for iOS are: key semantics 2, the
+key format `[7, 13, 12, 15, 16, 9, 24, 17, 1, 2]` with the idiom and display
+gamut, and the `UIAppearanceAny`, `UIAppearanceDark` and `UIAppearanceLight`
+appearances. Named colors store their colorset's components and color space.
+Whether UIKit's lookup now finds images in the store has not been checked on
+a device yet; `XTOOL_ACTOOL_LOOSE_IMAGES=0` builds without the PNG copies for
+that check.
 
 Regression tests check CSI lengths, metadata, alpha premultiplication,
 facet tokens, bitmap scale and appearance masks, nested catalog names, and
