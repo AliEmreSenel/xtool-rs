@@ -4694,7 +4694,7 @@ fi
     /// A CopyFiles phase: files copied to a folder inside the bundle, which is
     /// how an app extension lands in `PlugIns`.
     fn copy_files(&mut self, target: &Target, settings: &Settings, dir: &Path) -> Result<()> {
-        for (file, directory) in target.copied_files(settings) {
+        for (file, directory, headerless) in target.copied_files(settings) {
             // A copied product no dependency builds, the extension an app
             // copies into its bundle, is built first: a copy phase reads what
             // it copies, the way a link reads the library build_implicit
@@ -4732,7 +4732,15 @@ fi
                 _ => dir.join(&directory),
             };
             std::fs::create_dir_all(&base)?;
-            copy_into(&file, &base)?;
+            if headerless && file.is_dir() {
+                // Xcode's embed copy leaves a framework's build interface
+                // behind: `builtin-copy -exclude Headers -exclude
+                // PrivateHeaders -exclude Modules`.
+                let to = base.join(file.file_name().unwrap_or_default());
+                copy_tree_except(&file, &to, &["Headers", "PrivateHeaders", "Modules"])?;
+            } else {
+                copy_into(&file, &base)?;
+            }
         }
         Ok(())
     }
@@ -6761,6 +6769,12 @@ fn publish_header(path: &Path, into: &Path) -> Result<()> {
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    copy_tree_except(from, to, &[])
+}
+
+/// Copy a directory tree, leaving out every entry, at any depth, named in
+/// `except`, and removing one an earlier copy left at the destination.
+fn copy_tree_except(from: &Path, to: &Path, except: &[&str]) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)
         .map_err(|e| Error::msg(format!("cannot read {}: {e}", from.display())))?
@@ -6768,8 +6782,16 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     {
         let path = entry.path();
         let dest = to.join(entry.file_name());
+        if except.iter().any(|name| entry.file_name() == *name) {
+            match std::fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&dest)?,
+                Ok(_) => std::fs::remove_file(&dest)?,
+                Err(_) => {}
+            }
+            continue;
+        }
         if path.is_dir() {
-            copy_tree(&path, &dest)?;
+            copy_tree_except(&path, &dest, except)?;
         } else {
             buildcache::copy_if_changed(&path, &dest).map_err(|e| {
                 Error::msg(format!(
@@ -8272,6 +8294,43 @@ mod tests {
                 "/out/Debug-iphoneos/App.app/Login.storyboardc"
             )]
         );
+    }
+
+    #[test]
+    fn a_headerless_copy_leaves_a_frameworks_build_interface_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let framework = dir.path().join("Kit.framework");
+        for file in [
+            "Kit",
+            "Info.plist",
+            "Headers/Kit.h",
+            "PrivateHeaders/Kit_Private.h",
+            "Modules/Kit.swiftmodule/arm64-apple-ios.swiftmodule",
+            "Fonts.bundle/A.ttf",
+        ] {
+            let path = framework.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
+        let to = dir.path().join("App.app/Frameworks/Kit.framework");
+        // An earlier copy kept the headers; this one removes them.
+        std::fs::create_dir_all(to.join("Headers")).unwrap();
+        std::fs::write(to.join("Headers/Kit.h"), "old").unwrap();
+        copy_tree_except(&framework, &to, &["Headers", "PrivateHeaders", "Modules"]).unwrap();
+        let mut left: Vec<String> = Vec::new();
+        let mut stack = vec![to.clone()];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(at).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    let path = entry.path();
+                    left.push(path.strip_prefix(&to).unwrap().display().to_string());
+                }
+            }
+        }
+        left.sort();
+        assert_eq!(left, ["Fonts.bundle/A.ttf", "Info.plist", "Kit"]);
     }
 
     #[test]

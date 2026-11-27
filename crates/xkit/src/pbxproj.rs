@@ -1227,8 +1227,9 @@ impl<'a> Target<'a> {
     }
 
     /// The files of every CopyFiles phase, resolved, each with the directory
-    /// inside the bundle it lands in.
-    pub fn copied_files(&self, settings: &Settings) -> Vec<(PathBuf, String)> {
+    /// inside the bundle it lands in and whether its copy leaves out the
+    /// headers and modules a framework builds against (`RemoveHeadersOnCopy`).
+    pub fn copied_files(&self, settings: &Settings) -> Vec<(PathBuf, String, bool)> {
         let locator = self.project.locator(
             settings.sdk_root(),
             settings.built_products(),
@@ -1250,7 +1251,15 @@ impl<'a> Target<'a> {
             let dir = copy_destination(&settings.expand(&dst_path, 0), dst_subfolder_spec);
             for file in files {
                 if let Some(path) = file.file_ref().and_then(|f| f.resolve(&locator)) {
-                    out.push((path, dir.clone()));
+                    let headerless = file
+                        .dict
+                        .dict("settings")
+                        .and_then(|s| s.array("ATTRIBUTES"))
+                        .is_some_and(|a| {
+                            a.iter()
+                                .any(|v| v.as_string() == Some("RemoveHeadersOnCopy"))
+                        });
+                    out.push((path, dir.clone(), headerless));
                 }
             }
         }
