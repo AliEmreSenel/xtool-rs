@@ -28,6 +28,7 @@
 //! product. `actool`, `metal`, `metallib`, `ibtool`, `xcstringstool` and
 //! `genstrings` are implemented here for real, from measured bytes.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
@@ -38,6 +39,7 @@ use std::rc::Rc;
 use plist::{Dictionary, Value};
 use serde::Deserialize;
 
+use crate::buildcache::{self, BuildCache};
 use crate::intents;
 use crate::pack::{self, AppBundle};
 use crate::pbxproj::{
@@ -1125,9 +1127,26 @@ fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
 }
 
 /// Build a project's target, with everything it depends on.
+/// Where a build in `out` records the steps it ran.
+fn steps_record(out: &Path) -> PathBuf {
+    out.join("Intermediates").join("BuildCache.json")
+}
+
+/// Forget what the builds in `out` ran, so the next one runs every step.
+pub fn forget_steps(out: &Path) -> Result<()> {
+    match std::fs::remove_file(steps_record(out)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn build(request: &Request) -> Result<Build> {
     let mut context = Context::new(request)?;
     let product = context.build_target(&request.target, request.configuration.as_deref())?;
+    let (fresh, ran) = context.cache.borrow().counts();
+    if fresh > 0 {
+        tracing::info!("{fresh} of {} build steps were up to date", fresh + ran);
+    }
     match product {
         Product::App(app) => Ok(Build {
             product: app.dir.clone(),
@@ -1170,6 +1189,8 @@ enum PackageType {
     App,
     Extension,
     Framework,
+    /// A resource bundle: no binary, nothing an app's code links.
+    Bundle,
 }
 
 /// A target's build directory, as a script's variables name it. iOS bundles are
@@ -1196,6 +1217,45 @@ impl Layout {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         }
+    }
+
+    /// The bundle's folders, as Xcode names them to a script: an iOS bundle
+    /// is shallow, so its resources, its executable and its Info.plist are
+    /// at its top, and its frameworks and plug-ins one folder in. CocoaPods'
+    /// resources script copies into `UNLOCALIZED_RESOURCES_FOLDER_PATH` and
+    /// copies nothing where it is not set; its frameworks script embeds into
+    /// `FRAMEWORKS_FOLDER_PATH`. A target that builds no bundle has none:
+    /// its executable folder is the products directory itself.
+    fn folders(&self) -> Vec<(String, String)> {
+        let contents = &self.contents_folder;
+        if contents.is_empty() {
+            return vec![("EXECUTABLE_FOLDER_PATH".to_owned(), ".".to_owned())];
+        }
+        let inside = |sub: &str| format!("{contents}/{sub}");
+        let extension = Path::new(contents)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        [
+            ("WRAPPER_EXTENSION", extension),
+            ("EXECUTABLE_FOLDER_PATH", contents.clone()),
+            ("UNLOCALIZED_RESOURCES_FOLDER_PATH", contents.clone()),
+            ("WRAPPER_NAME", contents.clone()),
+            ("FRAMEWORKS_FOLDER_PATH", inside("Frameworks")),
+            ("SHARED_FRAMEWORKS_FOLDER_PATH", inside("SharedFrameworks")),
+            ("PLUGINS_FOLDER_PATH", inside("PlugIns")),
+            ("EXTENSIONS_FOLDER_PATH", inside("Extensions")),
+            ("SHARED_SUPPORT_FOLDER_PATH", inside("SharedSupport")),
+            ("PUBLIC_HEADERS_FOLDER_PATH", inside("Headers")),
+            ("PRIVATE_HEADERS_FOLDER_PATH", inside("PrivateHeaders")),
+            ("MODULES_FOLDER_PATH", inside("Modules")),
+            ("INFOPLIST_PATH", inside("Info.plist")),
+            ("PKGINFO_PATH", inside("PkgInfo")),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
     }
 
     /// The layout of a target that builds no bundle: a library, a tool run.
@@ -1288,6 +1348,10 @@ struct Context<'a> {
     mac_paths: Option<Option<crate::macpaths::MacPaths>>,
     /// Each package reference's root, once it is checked out at its pin.
     package_roots: BTreeMap<String, PathBuf>,
+    /// What each step of the last build in this directory ran and read:
+    /// a step whose command and inputs are as they were, and whose outputs
+    /// are there, is not run again, as Xcode's incremental build skips it.
+    cache: RefCell<BuildCache>,
 }
 
 impl<'a> Context<'a> {
@@ -1379,6 +1443,7 @@ impl<'a> Context<'a> {
             scripts: 0,
             mac_paths: None,
             package_roots: BTreeMap::new(),
+            cache: RefCell::new(BuildCache::open(steps_record(&out))),
             configuration: request.configuration.clone(),
         };
         context.register(request.target.project());
@@ -1583,6 +1648,37 @@ impl<'a> Context<'a> {
     /// metal compiles no Metal source on this host - reaches the build as
     /// the tool's own answer. A library user with no program runs the same
     /// tool code in process.
+    /// Run one of xtool's tools, unless the run that wrote `outputs` - the
+    /// first names it - read what `inputs` are now, under the same
+    /// arguments and the same program.
+    fn spawn_tool_cached(
+        &self,
+        name: &str,
+        args: &[String],
+        inputs: Vec<PathBuf>,
+        outputs: &[&Path],
+    ) -> Result<()> {
+        let program = self
+            .tool_program
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_default();
+        let mut cmd = Command::new(&program);
+        cmd.arg(name).args(args);
+        let signature = buildcache::signature(&cmd, &[]);
+        if self.cache.borrow_mut().is_fresh(&signature, outputs) {
+            return Ok(());
+        }
+        if let Some(first) = outputs.first() {
+            self.cache.borrow_mut().forget(first);
+        }
+        self.spawn_tool(name, args)?;
+        if let Some(first) = outputs.first() {
+            self.cache.borrow_mut().record(first, signature, inputs);
+        }
+        Ok(())
+    }
+
     fn spawn_tool(&self, name: &str, args: &[String]) -> Result<()> {
         match &self.tool_program {
             Some(program) => {
@@ -1692,6 +1788,7 @@ impl<'a> Context<'a> {
             pkgs: &self.pkgs,
             products: &self.products,
             dep_framework_paths: self.dep_framework_paths(target, settings),
+            cache: &self.cache,
         }
     }
 
@@ -1845,6 +1942,7 @@ impl<'a> Context<'a> {
                 self.bundle(target, &settings, &work, PackageType::Extension)
             }
             TargetKind::Framework => self.bundle(target, &settings, &work, PackageType::Framework),
+            TargetKind::Bundle => self.bundle(target, &settings, &work, PackageType::Bundle),
             TargetKind::StaticLibrary => self.library(target, &settings, &work),
             TargetKind::Legacy => self.run_tool(target, &settings, &work),
             TargetKind::Aggregate => self.run_scripts(target, &settings, &work),
@@ -3120,9 +3218,9 @@ impl<'a> Context<'a> {
         let frameworks = dir.join("Frameworks");
         std::fs::create_dir_all(&frameworks)?;
         for dylib in &self.pkgs.dylibs {
-            std::fs::copy(
+            buildcache::copy_if_changed(
                 dylib,
-                frameworks.join(dylib.file_name().unwrap_or_default()),
+                &frameworks.join(dylib.file_name().unwrap_or_default()),
             )?;
         }
         for framework in &self.pkgs.frameworks {
@@ -3181,17 +3279,18 @@ impl<'a> Context<'a> {
         if let Some(map) = map {
             let modules = dir.join("Modules");
             std::fs::create_dir_all(&modules)?;
-            std::fs::write(modules.join("module.modulemap"), std::fs::read(&map)?)?;
+            buildcache::write_if_changed(&modules.join("module.modulemap"), &std::fs::read(&map)?)?;
             return Ok(());
         }
         if headers.join(format!("{module}.h")).is_file() {
             let modules = dir.join("Modules");
             std::fs::create_dir_all(&modules)?;
-            std::fs::write(
-                modules.join("module.modulemap"),
+            buildcache::write_if_changed(
+                &modules.join("module.modulemap"),
                 format!(
                     "framework module {module} {{\n  umbrella header \"{module}.h\"\n\n  export *\n  module * {{ export * }}\n}}\n"
-                ),
+                )
+                .as_bytes(),
             )?;
         }
         Ok(())
@@ -3221,6 +3320,7 @@ impl<'a> Context<'a> {
             PackageType::App => "app",
             PackageType::Extension => "appex",
             PackageType::Framework => "framework",
+            PackageType::Bundle => "bundle",
         };
         let file_name = target
             .product_file_name()
@@ -3341,7 +3441,7 @@ impl<'a> Context<'a> {
                             FileType::Metal => {
                                 let air =
                                     work.join(object_name(&source.path).replace(".o", ".air"));
-                                self.spawn_tool(
+                                self.spawn_tool_cached(
                                     "metal",
                                     &[
                                         "-target".to_owned(),
@@ -3351,6 +3451,8 @@ impl<'a> Context<'a> {
                                         "-o".to_owned(),
                                         air.display().to_string(),
                                     ],
+                                    vec![source.path.clone()],
+                                    &[&air],
                                 )?;
                                 self.air.push(air);
                             }
@@ -3372,14 +3474,16 @@ impl<'a> Context<'a> {
                     script,
                     input_files,
                     output_files,
-                    ..
+                    always_out_of_date,
                 } => {
-                    // Xcode hands a script phase the files its phase names,
-                    // expanded and numbered, and CocoaPods' scripts read them
-                    // by name - the RTCCore pod's prebuild check is one.
-                    let derived = work.join("Generated");
-                    let extra = script_phase_env(settings, &derived, &input_files, &output_files);
-                    self.run_script(&name, &script, settings, &layout, work, &extra)?;
+                    let phase = ScriptPhase {
+                        name: &name,
+                        script: &script,
+                        input_files: &input_files,
+                        output_files: &output_files,
+                        always_out_of_date,
+                    };
+                    self.run_script_phase(&phase, settings, &layout, work)?;
                 }
                 // A framework publishes its public headers and module map.
                 Phase::Headers { .. } if package == PackageType::Framework => {
@@ -3411,11 +3515,9 @@ impl<'a> Context<'a> {
         // reads.
         if !self.air.is_empty() {
             let mut args: Vec<String> = self.air.iter().map(|p| p.display().to_string()).collect();
-            args.extend([
-                "-o".to_owned(),
-                dir.join("default.metallib").display().to_string(),
-            ]);
-            self.spawn_tool("metallib", &args)?;
+            let metallib = dir.join("default.metallib");
+            args.extend(["-o".to_owned(), metallib.display().to_string()]);
+            self.spawn_tool_cached("metallib", &args, self.air.clone(), &[&metallib])?;
         }
         self.air.clear();
 
@@ -3433,7 +3535,15 @@ impl<'a> Context<'a> {
         let archive = settings
             .get("MACH_O_TYPE")
             .is_some_and(|kind| kind == "staticlib");
-        if archive {
+        if package == PackageType::Bundle {
+            // A resource bundle carries no code; one that compiled some is a
+            // loadable bundle, which iOS does not load.
+            if !objects.is_empty() {
+                self.warn(format!(
+                    "{product} is a bundle with code: iOS loads no bundle's code, so its sources are not linked"
+                ));
+            }
+        } else if archive {
             job.archive(&objects, &binary)?;
         } else if swift.is_empty() {
             job.link_c(&objects, &links, &binary, install_name.as_deref())?;
@@ -3472,7 +3582,7 @@ impl<'a> Context<'a> {
         // where the link's `@executable_path/Frameworks` rpath finds it.
         self.embed_dylibs(&dir)?;
         let plist = self.bundle_plist(settings, work, package)?;
-        Value::Dictionary(plist).to_file_xml(dir.join("Info.plist"))?;
+        write_plist(&dir.join("Info.plist"), plist)?;
 
         // Xcode's App Intents training step, after the extraction: the
         // phrase models Siri and Spotlight recognise the bundle's App
@@ -3495,18 +3605,30 @@ impl<'a> Context<'a> {
         // group spelled `$(PRODUCT_APP_GROUP_IDENTIFIER)` - as it does an
         // Info.plist's.
         if let Some(entitlements) = target_entitlements(settings)? {
-            Value::Dictionary(entitlements)
-                .to_file_xml(dir.join(format!("{executable}.entitlements")))?;
+            write_plist(
+                &dir.join(format!("{executable}.entitlements")),
+                entitlements,
+            )?;
         }
 
+        let bundle_id = match package {
+            // A resource bundle need not name itself.
+            PackageType::Bundle => settings
+                .get("PRODUCT_BUNDLE_IDENTIFIER")
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            _ => app_defaults(settings)?.bundle_id,
+        };
         let app = AppBundle {
             dir,
             name: product,
-            bundle_id: app_defaults(settings)?.bundle_id,
+            bundle_id,
         };
         Ok(match package {
             PackageType::App => Product::App(app),
-            PackageType::Extension | PackageType::Framework => Product::Path(app.dir),
+            PackageType::Extension | PackageType::Framework | PackageType::Bundle => {
+                Product::Path(app.dir)
+            }
         })
     }
 
@@ -3530,10 +3652,10 @@ impl<'a> Context<'a> {
             .unwrap_or(usize::MAX);
         let mut late = Vec::new();
         for (index, phase) in phases.iter().enumerate() {
-            if let Phase::ShellScript { name, script, .. } = phase {
+            if let Some(script) = ScriptPhase::of(phase) {
                 match index < sources {
-                    true => self.run_script(name, script, settings, &layout, work, &[])?,
-                    false => late.push((name.clone(), script.clone())),
+                    true => self.run_script_phase(&script, settings, &layout, work)?,
+                    false => late.push(script),
                 }
             }
         }
@@ -3588,8 +3710,8 @@ impl<'a> Context<'a> {
 
         // A script the project placed after the sources - CocoaPods'
         // compatibility-header copy - runs on the header the compile wrote.
-        for (name, script) in &late {
-            self.run_script(name, script, settings, &layout, work, &[])?;
+        for script in &late {
+            self.run_script_phase(script, settings, &layout, work)?;
         }
 
         if objects.is_empty() {
@@ -3648,15 +3770,8 @@ impl<'a> Context<'a> {
         work: &Path,
     ) -> Result<Product> {
         for phase in target.phases() {
-            if let Phase::ShellScript { name, script, .. } = phase {
-                self.run_script(
-                    &name,
-                    &script,
-                    settings,
-                    &Layout::outside_bundle(),
-                    work,
-                    &[],
-                )?;
+            if let Some(script) = ScriptPhase::of(&phase) {
+                self.run_script_phase(&script, settings, &Layout::outside_bundle(), work)?;
             }
         }
         Ok(Product::Nothing)
@@ -3739,7 +3854,7 @@ impl<'a> Context<'a> {
             path.parent()
                 .ok_or_else(|| Error::msg("the generated symbols have no directory"))?,
         )?;
-        std::fs::write(&path, text)?;
+        buildcache::write_if_changed(&path, text.as_bytes())?;
         Ok(Some(path))
     }
 
@@ -3752,7 +3867,7 @@ impl<'a> Context<'a> {
         let mut name = path.file_stem().unwrap_or_default().to_os_string();
         name.push(".swift");
         let file = dir.join(name);
-        std::fs::write(&file, intents::generate(&std::fs::read(path)?)?)?;
+        buildcache::write_if_changed(&file, intents::generate(&std::fs::read(path)?)?.as_bytes())?;
         Ok(file)
     }
 
@@ -3805,6 +3920,12 @@ impl<'a> Context<'a> {
             .map(|output| output.replace("$(DERIVED_FILE_DIR)", &derived))
             .collect();
         let name = format!("rule {}", source.path.display());
+        // A rule runs for a source whose outputs are missing, or that
+        // changed since the rule last ran.
+        let deps = ScriptDeps {
+            inputs: vec![source.path.clone()],
+            outputs: outputs.iter().map(PathBuf::from).collect(),
+        };
         self.run_script(
             &name,
             rule.script(),
@@ -3812,6 +3933,7 @@ impl<'a> Context<'a> {
             &Layout::outside_bundle(),
             work,
             &rule_env(&source.path, &dir, &outputs),
+            Some(&deps),
         )?;
 
         let job = self.job(target, settings, work);
@@ -3833,6 +3955,47 @@ impl<'a> Context<'a> {
     /// environment, in the project's directory.
     /// `extra` is what only this script reads: a build rule is told which file
     /// it was matched for and which outputs it promises.
+    /// Run one of a target's script phases as Xcode runs it: with the
+    /// files it names in its environment, spelled as its script sees them,
+    /// and when Xcode's dependency analysis says it has to.
+    fn run_script_phase(
+        &mut self,
+        phase: &ScriptPhase,
+        settings: &Settings,
+        layout: &Layout,
+        work: &Path,
+    ) -> Result<()> {
+        // Xcode hands a script phase the files its phase names, expanded and
+        // numbered, and CocoaPods' scripts read them by name - the RTCCore
+        // pod's prebuild check is one. A name the script's own environment
+        // carries - `$(UNLOCALIZED_RESOURCES_FOLDER_PATH)` - is spelled the
+        // way the script reads it.
+        let derived = work.join("Generated");
+        let known = self.script_env(settings, layout, work, false);
+        let extra = script_phase_env(
+            settings,
+            &derived,
+            phase.input_files,
+            phase.output_files,
+            &known,
+        );
+        // Those files are also the phase's dependencies: a phase that names
+        // outputs, and is not marked to run on every build, runs when one is
+        // missing or what it read changed.
+        let deps =
+            (!phase.always_out_of_date).then(|| ScriptDeps::from_env(&extra, settings.src_root()));
+        self.run_script(
+            phase.name,
+            phase.script,
+            settings,
+            layout,
+            work,
+            &extra,
+            deps.as_ref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_script(
         &mut self,
         name: &str,
@@ -3841,6 +4004,7 @@ impl<'a> Context<'a> {
         layout: &Layout,
         work: &Path,
         extra: &[(String, String)],
+        deps: Option<&ScriptDeps>,
     ) -> Result<()> {
         self.scripts += 1;
         let dir = work.join("Scripts");
@@ -3853,7 +4017,7 @@ impl<'a> Context<'a> {
             settings.src_root(),
             &env,
         );
-        std::fs::write(&file, text)
+        buildcache::write_if_changed(&file, text.as_bytes())
             .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
         // The script runs in the project's own source root, so its file
         // is named by an absolute path: the shell resolves it from that
@@ -3881,18 +4045,52 @@ impl<'a> Context<'a> {
         if let Some(paths) = paths {
             paths.apply(&mut cmd)?;
         }
+        // Xcode's dependency analysis: a phase that names no outputs runs
+        // on every build, as Xcode warns it will; one that names them runs
+        // when an output is missing, or the script, its environment or an
+        // input it names changed since it last ran.
+        let deps = deps.filter(|deps| !deps.outputs.is_empty());
+        let signature = buildcache::signature(&cmd, &[&text]);
+        if let Some(deps) = deps {
+            let outputs: Vec<&Path> = deps.outputs.iter().map(PathBuf::as_path).collect();
+            if self.cache.borrow_mut().is_fresh(&signature, &outputs) {
+                tracing::debug!("script phase `{name}` is up to date");
+                return Ok(());
+            }
+            self.cache.borrow_mut().forget(&deps.outputs[0]);
+        }
         tracing::info!("running script phase `{name}`");
         // A script's failure is the build's. A script that runs a tool this
         // host does not carry - the shell's 126, the shell's 127 - names a
         // tool the build cannot run, and the build stops: a resource the
         // script was to produce is a resource the bundle will not have, and
         // shipping it missing is not an answer.
-        run(&mut cmd, &format!("script `{name}`"))
+        run(&mut cmd, &format!("script `{name}`"))?;
+        if let Some(deps) = deps {
+            self.cache.borrow_mut().record(
+                &deps.outputs[0],
+                signature,
+                deps.inputs.iter().cloned(),
+            );
+        }
+        Ok(())
     }
 
     /// The environment a script runs under: the settings table, the directories
     /// a build names, and a toolchain on `PATH` behind an `xcrun` shim.
     fn script_env(
+        &self,
+        settings: &Settings,
+        layout: &Layout,
+        work: &Path,
+        with_settings: bool,
+    ) -> BTreeMap<String, String> {
+        let mut env = self.script_env_without_folders(settings, layout, work, with_settings);
+        env.extend(layout.folders());
+        env
+    }
+
+    fn script_env_without_folders(
         &self,
         settings: &Settings,
         layout: &Layout,
@@ -3938,7 +4136,6 @@ impl<'a> Context<'a> {
                 layout.full_product_name.clone(),
             ),
             ("EXECUTABLE_PATH".to_owned(), layout.executable_path.clone()),
-            ("EXECUTABLE_FOLDER_PATH".to_owned(), ".".to_owned()),
             (
                 "PRODUCT_SETTINGS_PATH".to_owned(),
                 layout.product_settings_path.clone(),
@@ -4094,7 +4291,7 @@ impl<'a> Context<'a> {
             &self.bin.join("clang"),
             &self.bin.join("clang++"),
         );
-        std::fs::write(self.bin.join("ios.toolchain.cmake"), toolchain)
+        buildcache::write_if_changed(&self.bin.join("ios.toolchain.cmake"), toolchain.as_bytes())
             .map_err(|e| Error::msg(format!("cannot write the CMake toolchain: {e}")))?;
         // The archiver and index builder under the names a cross file uses.
         for (name, real) in [("ar", "llvm-ar"), ("ranlib", "llvm-ranlib")] {
@@ -4292,19 +4489,24 @@ fi
             "--output-partial-info-plist".to_owned(),
             partial.display().to_string(),
         ]);
-        if resource.path.extension().is_some_and(|e| e == "storyboard") {
+        let output = if resource.path.extension().is_some_and(|e| e == "storyboard") {
             args.extend([
                 "--compilation-directory".to_owned(),
                 dir.display().to_string(),
             ]);
+            dir.join(format!("{stem}.storyboardc"))
         } else {
-            args.extend([
-                "--compile".to_owned(),
-                dir.join(format!("{stem}.nib")).display().to_string(),
-            ]);
-        }
+            let nib = dir.join(format!("{stem}.nib"));
+            args.extend(["--compile".to_owned(), nib.display().to_string()]);
+            nib
+        };
         args.push(resource.path.display().to_string());
-        self.spawn_tool("ibtool", &args)?;
+        self.spawn_tool_cached(
+            "ibtool",
+            &args,
+            vec![resource.path.clone()],
+            &[&output, &partial],
+        )?;
         // The keys the compile leaves join the bundle's plist. An iOS
         // interface adds none - the measured partial is the empty dict -
         // and a tool that names keys has them merged.
@@ -4361,7 +4563,14 @@ fi
             partial.display().to_string(),
         ]);
         args.extend(inputs.iter().map(|p| p.display().to_string()));
-        self.spawn_tool("actool", &args)?;
+        // A catalog is a tree: an image added, removed or edited anywhere in
+        // it compiles the catalog again.
+        let files = inputs
+            .iter()
+            .flat_map(|catalog| buildcache::tree(catalog))
+            .collect();
+        let car = dir.join("Assets.car");
+        self.spawn_tool_cached("actool", &args, files, &[&car, &partial])?;
         // The partial plist carries the icon keys when a catalog carries
         // the icon the build names.
         if icon.is_some() {
@@ -4516,6 +4725,8 @@ struct Job<'a> {
     /// reads the modules that module reads itself, from the directories its
     /// producer's own settings name.
     dep_framework_paths: Vec<PathBuf>,
+    /// The build's record of the steps it ran.
+    cache: &'a RefCell<BuildCache>,
 }
 
 impl Job<'_> {
@@ -4636,6 +4847,22 @@ impl Job<'_> {
         for flag in &source.compiler_flags {
             cmd.arg(flag);
         }
+        let objc = matches!(source.kind, FileType::ObjC | FileType::ObjCxx);
+        if objc {
+            // The case fixture: where a header's requested spelling is
+            // linked to the file the filesystem carries, for a quoted
+            // include that names no path to fall back to.
+            cmd.arg("-I").arg(self.work.join("CaseFix"));
+        }
+        // The headers the compile reads, as Xcode has clang list them: the
+        // next build compiles the source again when one of them changes.
+        let deps = object.with_extension("d");
+        cmd.arg("-MMD").arg("-MF").arg(&deps);
+        let signature = buildcache::signature(&cmd, &[]);
+        if self.cache.borrow_mut().is_fresh(&signature, &[&object]) {
+            return Ok(object);
+        }
+        self.cache.borrow_mut().forget(&object);
         tracing::debug!("compiling {}", source.path.display());
         // An Objective-C compile gets one repair, the one a macOS filesystem
         // performs by itself: a header the source asks for by a spelling the
@@ -4644,16 +4871,13 @@ impl Job<'_> {
         // declaration, a type the header cannot name - is the source's own
         // error. This build does not invent declarations in the generated
         // header to hide one; the compile fails with clang's diagnostics.
-        if matches!(source.kind, FileType::ObjC | FileType::ObjCxx) {
-            // The case fixture: where a header's requested spelling is
-            // linked to the file the filesystem carries, for a quoted
-            // include that names no path to fall back to.
-            cmd.arg("-I").arg(self.work.join("CaseFix"));
+        if objc {
             tracing::debug!("clang: {cmd:?}");
             let mut text = String::new();
             for _ in 0..10 {
                 let output = cmd.output()?;
                 if output.status.success() {
+                    self.record_dependencies(&object, signature, &deps, &[]);
                     return Ok(object);
                 }
                 text = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -4667,7 +4891,40 @@ impl Job<'_> {
             return Err(Error::msg("clang failed".to_owned()));
         }
         run(&mut cmd, "clang")?;
+        self.record_dependencies(&object, signature, &deps, &[]);
         Ok(object)
+    }
+
+    /// Record that the step writing `output` ran under `signature`, having
+    /// read what its dependency file `deps` names and `also`. A dependency
+    /// file that cannot be read records nothing: the step runs next time.
+    fn record_dependencies(&self, output: &Path, signature: String, deps: &Path, also: &[PathBuf]) {
+        self.record_dependency_files(output, signature, &[deps.to_path_buf()], also);
+    }
+
+    /// As [`record_dependencies`], from every dependency file of `files`
+    /// the step wrote; none at all records nothing.
+    fn record_dependency_files(
+        &self,
+        output: &Path,
+        signature: String,
+        files: &[PathBuf],
+        also: &[PathBuf],
+    ) {
+        let dir = std::env::current_dir().unwrap_or_default();
+        let mut inputs = Vec::new();
+        let mut read = false;
+        for file in files {
+            if let Ok(text) = std::fs::read_to_string(file) {
+                inputs.extend(buildcache::make_dependencies(&text, &dir));
+                read = true;
+            }
+        }
+        if !read {
+            return;
+        }
+        inputs.extend(also.iter().cloned());
+        self.cache.borrow_mut().record(output, signature, inputs);
     }
 
     /// A header an Objective-C source asks for by a spelling the filesystem
@@ -5042,9 +5299,8 @@ impl Job<'_> {
         // this target links each define the unwinding stub, and Xcode's
         // linker lets the copies coexist. ld64.lld does not, so every
         // carrier after the first keeps its copy under a private name.
-        let mut cmd = self.rust_eh_personality_hygiene(cmd)?;
-        tracing::debug!("linking {}", binary.display());
-        run(&mut cmd, "swiftc")
+        let cmd = self.rust_eh_personality_hygiene(cmd)?;
+        self.run_link(cmd, binary, "swiftc")
     }
 
     /// Keep the link to one global `rust_eh_personality`. Rust archives
@@ -5184,14 +5440,16 @@ impl Job<'_> {
         // The constant values App Intents metadata is extracted from: what
         // the compile records of each type that conforms to the protocols
         // Xcode lists in `SWIFT_EMIT_CONST_VALUE_PROTOCOLS`.
+        let mut also = Vec::new();
         if let Some(values) = const_values {
             let list = self.work.join("const_extract_protocols.json");
             std::fs::create_dir_all(self.work)?;
-            std::fs::write(&list, crate::appintents::protocols_list())?;
+            buildcache::write_if_changed(&list, crate::appintents::protocols_list().as_bytes())?;
             cmd.arg("-emit-const-values-path")
                 .arg(values)
                 .arg("-const-gather-protocols-list")
                 .arg(&list);
+            also.push(list);
         }
         if let Some(module) = module {
             std::fs::create_dir_all(
@@ -5222,11 +5480,63 @@ impl Job<'_> {
                 .parent()
                 .ok_or_else(|| Error::msg("the generated header has no directory"))?,
         )?;
-        cmd.arg("-emit-objc-header-path").arg(&header);
+        // swiftc writes its header on every compile; the build puts the
+        // header where sources include it only when its text changed, so a
+        // module that compiled to the same interface leaves its Objective-C
+        // consumers alone.
+        let emitted = self
+            .work
+            .join("SwiftHeader")
+            .join(header.file_name().unwrap_or_default());
+        std::fs::create_dir_all(emitted.parent().unwrap_or(self.work))?;
+        cmd.arg("-emit-objc-header-path").arg(&emitted);
         cmd.args(swift);
         cmd.arg("-o").arg(object);
+        // What the module read - its sources, the modules and headers it
+        // imported - as swiftc lists it beside the object: the module
+        // compiles again when one of them changes. Xcode's own macros
+        // expand in this build's program, so a program that changed is a
+        // different compile.
+        cmd.arg("-emit-dependencies");
+        // swiftc names the file for the module, not for the object - VLC's
+        // module `VLC` is compiled to `VLC_for_iOS.o` - and the job that
+        // emits the module writes its own beside it.
+        let dir = object.parent().unwrap_or(self.work);
+        let module_name = self.swift_module();
+        let deps = [
+            object.with_extension("d"),
+            dir.join(format!("{module_name}.d")),
+            dir.join(format!("{module_name}.emit-module.d")),
+        ];
+        let program = std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::metadata(exe).ok())
+            .and_then(|meta| meta.modified().ok())
+            .map(|time| format!("{time:?}"))
+            .unwrap_or_default();
+        let signature = buildcache::signature(&cmd, &[&program]);
+        let mut outputs = vec![object, emitted.as_path()];
+        outputs.extend(module);
+        outputs.extend(const_values);
+        if self.cache.borrow_mut().is_fresh(&signature, &outputs) {
+            return self.publish_swift_header(&emitted, &header);
+        }
+        self.cache.borrow_mut().forget(object);
+        for file in &deps {
+            let _ = std::fs::remove_file(file);
+        }
         tracing::debug!("compiling {} Swift sources", swift.len());
         run(&mut cmd, "swiftc")?;
+        also.extend(swift.iter().cloned());
+        self.record_dependency_files(object, signature, &deps, &also);
+        self.publish_swift_header(&emitted, &header)
+    }
+
+    /// The header swiftc emitted, where the target's Objective-C sources
+    /// include it, each copy written only when its text changed.
+    fn publish_swift_header(&self, emitted: &Path, header: &Path) -> Result<()> {
+        let text = std::fs::read(emitted)?;
+        buildcache::write_if_changed(header, &text)?;
         // A framework's own Objective-C sources include the generated header
         // by its module name, `<Module/Module-Swift.h>`, which Xcode's
         // headermap answers. The module directory of the project headers
@@ -5234,9 +5544,9 @@ impl Job<'_> {
         // generated header keeps answering from `DerivedSources`.
         let generated = self.work.join("ProjectHeaders").join(self.swift_module());
         std::fs::create_dir_all(&generated)?;
-        std::fs::copy(
-            &header,
-            generated.join(header.file_name().unwrap_or_default()),
+        buildcache::write_if_changed(
+            &generated.join(header.file_name().unwrap_or_default()),
+            &text,
         )?;
         Ok(())
     }
@@ -5349,12 +5659,39 @@ impl Job<'_> {
         // stub, and Xcode's linker lets the copies coexist. ld64.lld does
         // not, so every carrier after the first keeps its copy under a
         // private name.
-        let mut cmd = self.rust_eh_personality_hygiene(cmd)?;
-        tracing::debug!("linking {}", binary.display());
-        run(&mut cmd, "clang (link)")
+        let cmd = self.rust_eh_personality_hygiene(cmd)?;
+        self.run_link(cmd, binary, "clang (link)")
     }
 
     /// Archive objects into a static library, with the toolset's librarian.
+    /// Run a link, unless the one that wrote `binary` read what it would
+    /// read now. The linker lists what it read, and the paths it searched
+    /// and found nothing at, in its dependency info, as Xcode has it do.
+    fn run_link(&self, mut cmd: Command, binary: &Path, what: &str) -> Result<()> {
+        let info = self.work.join("Link").join(format!(
+            "{}.dependency_info",
+            binary.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        std::fs::create_dir_all(info.parent().unwrap_or(self.work))?;
+        cmd.arg("-Xlinker")
+            .arg("-dependency_info")
+            .arg("-Xlinker")
+            .arg(&info);
+        let signature = buildcache::signature(&cmd, &[]);
+        if self.cache.borrow_mut().is_fresh(&signature, &[binary]) {
+            return Ok(());
+        }
+        self.cache.borrow_mut().forget(binary);
+        let _ = std::fs::remove_file(&info);
+        tracing::debug!("linking {}", binary.display());
+        run(&mut cmd, what)?;
+        if let Ok(bytes) = std::fs::read(&info) {
+            let inputs = buildcache::linker_dependencies(&bytes);
+            self.cache.borrow_mut().record(binary, signature, inputs);
+        }
+        Ok(())
+    }
+
     fn archive(&self, objects: &[PathBuf], out: &Path) -> Result<()> {
         let Some(librarian) = &self.sdk.librarian else {
             return Err(Error::msg(
@@ -5369,8 +5706,17 @@ impl Job<'_> {
         }
         let mut cmd = Command::new(librarian);
         cmd.arg("-static").arg("-o").arg(out).args(objects);
+        let signature = buildcache::signature(&cmd, &[]);
+        if self.cache.borrow_mut().is_fresh(&signature, &[out]) {
+            return Ok(());
+        }
+        self.cache.borrow_mut().forget(out);
         tracing::debug!("archiving {} objects", objects.len());
-        run(&mut cmd, "librarian")
+        run(&mut cmd, "librarian")?;
+        self.cache
+            .borrow_mut()
+            .record(out, signature, objects.iter().cloned());
+        Ok(())
     }
 
     /// What the product type adds to a link that no build setting says.
@@ -5532,16 +5878,86 @@ fn rule_env(input: &Path, dir: &Path, outputs: &[String]) -> Vec<(String, String
 /// CocoaPods' RTCCore pod checks its prebuild cache through
 /// `SCRIPT_INPUT_FILE_0` and `SCRIPT_INPUT_FILE_1`, and writes its checksum
 /// to `SCRIPT_OUTPUT_FILE_0` under `DERIVED_FILE_DIR`.
+/// A script phase, as a target lists it.
+struct ScriptPhase<'p> {
+    name: &'p str,
+    script: &'p str,
+    input_files: &'p [String],
+    output_files: &'p [String],
+    always_out_of_date: bool,
+}
+
+impl<'p> ScriptPhase<'p> {
+    fn of(phase: &'p Phase) -> Option<ScriptPhase<'p>> {
+        match phase {
+            Phase::ShellScript {
+                name,
+                script,
+                input_files,
+                output_files,
+                always_out_of_date,
+            } => Some(ScriptPhase {
+                name,
+                script,
+                input_files,
+                output_files,
+                always_out_of_date: *always_out_of_date,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The files a script phase, or a build rule, says it reads and writes:
+/// the dependencies Xcode decides whether it runs by.
+struct ScriptDeps {
+    inputs: Vec<PathBuf>,
+    outputs: Vec<PathBuf>,
+}
+
+impl ScriptDeps {
+    /// The phase's files, as its environment names them, spelled from the
+    /// source root the script runs in.
+    fn from_env(env: &[(String, String)], root: &Path) -> ScriptDeps {
+        let files = |prefix: &str| -> Vec<PathBuf> {
+            env.iter()
+                .filter(|(key, _)| {
+                    key.strip_prefix(prefix)
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(_, value)| root.join(value))
+                .collect()
+        };
+        ScriptDeps {
+            inputs: files("SCRIPT_INPUT_FILE_"),
+            outputs: files("SCRIPT_OUTPUT_FILE_"),
+        }
+    }
+}
+
 fn script_phase_env(
     settings: &Settings,
     derived: &Path,
     inputs: &[String],
     outputs: &[String],
+    known: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let derived = derived.to_string_lossy().into_owned();
-    // `DERIVED_FILE_DIR` is not a setting, and the expander drops names it
-    // does not know: the reference is rewritten before the rest expands.
-    let expand = |path: &str| settings.expand(&path.replace("$(DERIVED_FILE_DIR)", &derived), 0);
+    // `DERIVED_FILE_DIR` is not a setting, and neither are the folders of
+    // the bundle the script writes into; the expander drops names it does
+    // not know, so those references are rewritten before the rest expands.
+    let expand = |path: &str| {
+        let mut path = path.replace("$(DERIVED_FILE_DIR)", &derived);
+        for (name, value) in known {
+            if path.contains(name.as_str()) {
+                path = path
+                    .replace(&format!("$({name})"), value)
+                    .replace(&format!("${{{name}}}"), value);
+            }
+        }
+        settings.expand(&path, 0)
+    };
     let mut env = Vec::new();
     for (index, path) in inputs.iter().enumerate() {
         env.push((format!("SCRIPT_INPUT_FILE_{index}"), expand(path)));
@@ -5827,7 +6243,7 @@ fn quote(path: &Path) -> String {
 
 /// Write a script and make it executable.
 fn write_script(path: &Path, text: &str) -> Result<()> {
-    std::fs::write(path, text)
+    buildcache::write_if_changed(path, text.as_bytes())
         .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
     let mode = std::fs::metadata(path)?.permissions().mode() | 0o555;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
@@ -5861,19 +6277,29 @@ fn is_storyboard(path: &Path) -> bool {
     )
 }
 
+/// Write a property list, unless the file already holds it.
+fn write_plist(path: &Path, dict: Dictionary) -> Result<()> {
+    let bytes = crate::plistx::encode_xml(&Value::Dictionary(dict))?;
+    buildcache::write_if_changed(path, &bytes)
+        .map_err(|e| Error::msg(format!("cannot write {}: {e}", path.display())))?;
+    Ok(())
+}
+
 /// Copy a file, or a whole directory tree, into `dir` under its own name.
 fn copy_into(from: &Path, dir: &Path) -> Result<()> {
     let to = dir.join(from.file_name().unwrap_or_default());
     if from.is_dir() {
         copy_tree(from, &to)
     } else {
-        std::fs::copy(from, &to).map(|_| ()).map_err(|e| {
-            Error::msg(format!(
-                "cannot copy {} to {}: {e}",
-                from.display(),
-                to.display()
-            ))
-        })
+        buildcache::copy_if_changed(from, &to)
+            .map(|_| ())
+            .map_err(|e| {
+                Error::msg(format!(
+                    "cannot copy {} to {}: {e}",
+                    from.display(),
+                    to.display()
+                ))
+            })
     }
 }
 
@@ -5915,7 +6341,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         if path.is_dir() {
             copy_tree(&path, &dest)?;
         } else {
-            std::fs::copy(&path, &dest).map_err(|e| {
+            buildcache::copy_if_changed(&path, &dest).map_err(|e| {
                 Error::msg(format!(
                     "cannot copy {} to {}: {e}",
                     path.display(),
@@ -6257,6 +6683,21 @@ fn finish_plist(
     package: PackageType,
 ) -> Result<()> {
     expand_values(d, &|text| settings.expand(text, 0));
+    // A resource bundle's plist names it and nothing more: it has no
+    // executable to enter and runs on no device by itself.
+    if package == PackageType::Bundle {
+        let mut put = |key: &str, value: Value| {
+            if !d.contains_key(key) {
+                d.insert(key.to_owned(), value);
+            }
+        };
+        if let Some(id) = settings.get("PRODUCT_BUNDLE_IDENTIFIER") {
+            put("CFBundleIdentifier", Value::from(id.to_string()));
+        }
+        put("CFBundleName", Value::from(settings.product_name()));
+        put("CFBundlePackageType", Value::from("BNDL"));
+        return Ok(());
+    }
     let defaults = app_defaults(settings)?;
     fill_app_defaults(d, &defaults, icon, icon_file);
     pack::fill_ios_defaults(
@@ -6269,6 +6710,7 @@ fn finish_plist(
             PackageType::App => "APPL",
             PackageType::Extension => "XPC!",
             PackageType::Framework => "FMWK",
+            PackageType::Bundle => "BNDL",
         },
     );
     Ok(())
@@ -7269,6 +7711,104 @@ mod tests {
         let plain = Layout::outside_bundle();
         assert_eq!(plain.contents_folder, "");
         assert_eq!(plain.executable_path, "");
+    }
+
+    /// The folders CocoaPods' scripts copy into: an iOS bundle is shallow,
+    /// so its resources are at its top. A resources script exits without
+    /// copying anything when the variable is not set at all.
+    #[test]
+    fn a_bundle_names_its_folders_to_a_script() {
+        let folders: BTreeMap<String, String> = Layout::bundle(
+            Path::new("/out/Debug-iphoneos/VLC for iOS.app"),
+            "VLC for iOS",
+            None,
+        )
+        .folders()
+        .into_iter()
+        .collect();
+        assert_eq!(
+            folders["UNLOCALIZED_RESOURCES_FOLDER_PATH"],
+            "VLC for iOS.app"
+        );
+        assert_eq!(folders["EXECUTABLE_FOLDER_PATH"], "VLC for iOS.app");
+        assert_eq!(
+            folders["FRAMEWORKS_FOLDER_PATH"],
+            "VLC for iOS.app/Frameworks"
+        );
+        assert_eq!(folders["PLUGINS_FOLDER_PATH"], "VLC for iOS.app/PlugIns");
+        assert_eq!(folders["INFOPLIST_PATH"], "VLC for iOS.app/Info.plist");
+        assert_eq!(folders["WRAPPER_EXTENSION"], "app");
+
+        let plain: BTreeMap<String, String> =
+            Layout::outside_bundle().folders().into_iter().collect();
+        assert_eq!(plain["EXECUTABLE_FOLDER_PATH"], ".");
+        assert!(!plain.contains_key("UNLOCALIZED_RESOURCES_FOLDER_PATH"));
+    }
+
+    /// A script phase's files are spelled as its script reads them: a
+    /// folder of the bundle is no build setting, and CocoaPods names its
+    /// outputs inside one.
+    #[test]
+    fn a_script_phases_files_are_spelled_with_its_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("App.xcodeproj");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("project.pbxproj"),
+            r#"// !$*UTF8*$!
+{ archiveVersion = 1; objectVersion = 56; rootObject = ROOT;
+  objects = {
+    ROOT = { isa = PBXProject; buildConfigurationList = PL; targets = (T); mainGroup = G; };
+    G = { isa = PBXGroup; children = (); sourceTree = "<group>"; };
+    PL = { isa = XCConfigurationList; buildConfigurations = (PD); };
+    PD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; }; };
+    T = { isa = PBXNativeTarget; name = App; buildConfigurationList = TL; buildPhases = (); productType = "com.apple.product-type.application"; };
+    TL = { isa = XCConfigurationList; buildConfigurations = (TD); };
+    TD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = App; }; };
+  };
+}"#,
+        )
+        .unwrap();
+        let project = Project::open(&project).unwrap();
+        let settings = project
+            .target("App")
+            .unwrap()
+            .settings(Some("Debug"), None)
+            .unwrap();
+        let known = BTreeMap::from([
+            (
+                "TARGET_BUILD_DIR".to_owned(),
+                "/out/Debug-iphoneos".to_owned(),
+            ),
+            (
+                "UNLOCALIZED_RESOURCES_FOLDER_PATH".to_owned(),
+                "App.app".to_owned(),
+            ),
+        ]);
+        let env = script_phase_env(
+            &settings,
+            Path::new("/w/Generated"),
+            &["$(DERIVED_FILE_DIR)/in.txt".to_owned()],
+            &[
+                "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Login.storyboardc"
+                    .to_owned(),
+            ],
+            &known,
+        );
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(get("SCRIPT_INPUT_FILE_0"), Some("/w/Generated/in.txt"));
+        assert_eq!(
+            get("SCRIPT_OUTPUT_FILE_0"),
+            Some("/out/Debug-iphoneos/App.app/Login.storyboardc")
+        );
+        let deps = ScriptDeps::from_env(&env, Path::new("/src"));
+        assert_eq!(deps.inputs, [PathBuf::from("/w/Generated/in.txt")]);
+        assert_eq!(
+            deps.outputs,
+            [PathBuf::from(
+                "/out/Debug-iphoneos/App.app/Login.storyboardc"
+            )]
+        );
     }
 
     #[test]

@@ -176,6 +176,11 @@ xtool project build /path/to/App.xcodeproj --configuration Debug --sign --ipa --
 xtool xcodebuild -workspace /path/to/App.xcworkspace -scheme App build
 ```
 
+A build into an `--out` directory a build already wrote runs only the steps
+whose inputs changed, as Xcode's incremental build does: a compile, link, asset
+catalog, interface or script phase whose command and inputs are as they were,
+and whose outputs are there, is skipped. `--clean` runs every step again.
+
 Inspect the installed bundle identifier before launching:
 
 ```sh

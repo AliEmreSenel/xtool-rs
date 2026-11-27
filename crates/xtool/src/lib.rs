@@ -540,6 +540,11 @@ enum ProjectCmd {
         /// Install on the device after building
         #[arg(short, long)]
         install: bool,
+        /// Run every build step, as a build after Xcode's Clean Build Folder
+        /// does, rather than the steps whose inputs changed since the last
+        /// build in --out; the package checkouts there are kept
+        #[arg(long)]
+        clean: bool,
         /// The architecture to build, over the target's ARCHS: arm64, or
         /// armv7 and armv7s for devices that stop at iOS 10
         #[arg(long)]
@@ -1807,6 +1812,7 @@ async fn xcodebuild_cmd(args: &[String]) -> Result<()> {
                 ipa,
                 sign,
                 install: false,
+                clean: false,
                 arch: plan.arch,
                 sdk: plan.sdk_version,
                 conn: Connection::default(),
@@ -2256,11 +2262,15 @@ async fn project(cmd: ProjectCmd) -> Result<()> {
             ipa,
             sign,
             install,
+            clean,
             arch,
             sdk: sdk_version,
             conn,
         } => {
             let project = open_project(path)?;
+            if clean {
+                xcodebuild::forget_steps(&out)?;
+            }
             let target = match &target {
                 Some(name) => project
                     .target(name)

@@ -425,3 +425,83 @@ fn builds_an_objective_c_app_for_armv7() {
         "the project's 5.0, kept as text"
     );
 }
+
+/// Xcode's incremental build: a build into a directory a build already
+/// wrote runs only the steps whose inputs changed. Unchanged, the app is not
+/// compiled or linked again - its binary is the file the first build wrote;
+/// an edited source compiles and links again, and the binary is new.
+#[test]
+fn a_rebuild_runs_only_the_steps_whose_inputs_changed() {
+    let Some(installed) = sdk::DarwinSDK::current().unwrap() else {
+        eprintln!("skipped: no Darwin SDK installed");
+        return;
+    };
+    let Ok(tools) = xcodebuild::Tools::find() else {
+        eprintln!("skipped: Swift toolchain is not installed");
+        return;
+    };
+    let paths = sdk::SdkPaths::for_triple(&installed.bundle, toolchain::IOS_TRIPLE).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fixture_root = fixture().parent().unwrap().to_path_buf();
+    for file in ["main.swift", "Shader.metal", "App/Info.plist"] {
+        let destination = root.join(file);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::copy(fixture_root.join(file), destination).unwrap();
+    }
+    let project_dir = root.join("BuildTest.xcodeproj");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::copy(
+        fixture().join("project.pbxproj"),
+        project_dir.join("project.pbxproj"),
+    )
+    .unwrap();
+    let out = root.join("out");
+    let build = || {
+        let project = pbxproj::Project::open(&project_dir).unwrap();
+        xcodebuild::build(&xcodebuild::Request {
+            target: project.app_target().unwrap(),
+            configuration: Some("Debug".into()),
+            sdk: &paths,
+            out_dir: &out,
+            tools: &tools,
+            arch: None,
+            tool_program: None,
+        })
+        .unwrap()
+        .app
+        .unwrap()
+    };
+    let modified = |path: &std::path::Path| std::fs::metadata(path).unwrap().modified().unwrap();
+
+    let app = build();
+    let binary = app.dir.join("BuildTest");
+    let first = modified(&binary);
+    let plist = modified(&app.dir.join("Info.plist"));
+    let plist_text = std::fs::read_to_string(app.dir.join("Info.plist")).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let app = build();
+    assert_eq!(
+        modified(&binary),
+        first,
+        "nothing changed, so nothing linked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.dir.join("Info.plist")).unwrap(),
+        plist_text,
+        "the build writes the same Info.plist"
+    );
+    assert_eq!(
+        modified(&app.dir.join("Info.plist")),
+        plist,
+        "a file the build writes unchanged keeps its time"
+    );
+
+    let source = root.join("main.swift");
+    let mut text = std::fs::read_to_string(&source).unwrap();
+    text.push_str("\nfunc addedByTheRebuildTest() -> Int { 42 }\n");
+    std::fs::write(&source, text).unwrap();
+    build();
+    assert_ne!(modified(&binary), first, "an edited source links again");
+}

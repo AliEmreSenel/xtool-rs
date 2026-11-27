@@ -720,6 +720,7 @@ impl<'a> Target<'a> {
             // as a dylib, and assembled so `-framework` and `import` read it.
             "com.apple.product-type.framework" => Framework,
             "com.apple.product-type.tool" => CommandTool,
+            "com.apple.product-type.bundle" => Bundle,
             "com.apple.product-type.bundle.unit-test"
             | "com.apple.product-type.bundle.ui-testing" => Tests,
             // The remaining Apple products are not built here.
@@ -1309,6 +1310,9 @@ pub enum TargetKind {
     Framework,
     /// `.a`: compile, then archive.
     StaticLibrary,
+    /// `.bundle`: a folder of resources - CocoaPods gives each pod's privacy
+    /// manifest one - assembled like any bundle, with no binary.
+    Bundle,
     CommandTool,
     Tests,
     /// `PBXLegacyTarget`: build by running an external tool.
@@ -1466,6 +1470,14 @@ fn builtin_vars(
     vars.insert("SRCROOT".to_owned(), path_string(&project.src_root));
     vars.insert("SOURCE_ROOT".to_owned(), path_string(&project.src_root));
     vars.insert("TARGET_NAME".to_owned(), target.name().to_owned());
+    // Xcode's older spelling, which CocoaPods' resources script still reads.
+    vars.insert("TARGETNAME".to_owned(), target.name().to_owned());
+    // The setting that holds the deployment target of the platform built
+    // for: CocoaPods' scripts read the target through it, `${!NAME}`.
+    vars.insert(
+        "DEPLOYMENT_TARGET_SETTING_NAME".to_owned(),
+        "IPHONEOS_DEPLOYMENT_TARGET".to_owned(),
+    );
     vars.insert("CONFIGURATION".to_owned(), configuration.to_owned());
     // Xcode hands the user's Library directory to the build, and CocoaPods'
     // prebuild caches - the RTCCore pod's checksum check reads one - live
