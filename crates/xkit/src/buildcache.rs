@@ -474,6 +474,36 @@ pub fn files(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every file of a source tree under `root`: what a package's build reads.
+/// Git's own store and a build folder are not sources, and a directory
+/// reached through a link is not entered - the tree it links to is read
+/// where it lives.
+pub fn sources(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some(".git" | ".build")) {
+                    stack.push(path);
+                }
+            } else if kind.is_file() || path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 /// A signature for a step that runs no command: the hash of what it
 /// depends on besides its inputs.
 pub fn digest(parts: &[&str]) -> String {
@@ -491,6 +521,36 @@ pub fn digest(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_tree_is_its_files_without_gits_store_or_a_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pkg");
+        for file in [
+            "Package.swift",
+            "Sources/A/a.swift",
+            ".git/HEAD",
+            ".build/debug/a.o",
+            "Sources/B/.git",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("Sources"), root.join("Linked")).unwrap();
+        let found: Vec<_> = sources(&root)
+            .into_iter()
+            .map(|path| path.strip_prefix(&root).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                PathBuf::from("Package.swift"),
+                PathBuf::from("Sources/B/.git"),
+                PathBuf::from("Sources/A/a.swift"),
+            ]
+        );
+    }
 
     #[test]
     fn a_step_is_fresh_until_an_input_or_its_command_changes() {

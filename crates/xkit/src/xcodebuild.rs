@@ -2954,6 +2954,19 @@ impl<'a> Context<'a> {
             .iter()
             .flat_map(|name| build_selectors(&describe, name))
             .collect();
+        // A run whose command and sources are as they were is SwiftPM's own
+        // no-op, and a second or more of manifest and plan loading for
+        // nothing: it is skipped. Xcode's own macros expand in this build's
+        // program, so a program that changed runs every package again.
+        let program = [exe.as_path(), swift.as_path()]
+            .map(|path| {
+                std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .map(|time| format!("{time:?}"))
+                    .unwrap_or_default()
+            })
+            .join(" ");
+        let mut read = None;
         for (flag, name) in &selectors {
             let mut cmd = Command::new(&swift);
             cmd.args(toolchain::build_args(
@@ -2981,7 +2994,28 @@ impl<'a> Context<'a> {
             // this variable, the way Xcode's extra platform folders are on
             // macOS.
             cmd.env("XCODE_EXTRA_PLATFORM_FOLDERS", &platforms);
+            let built = scratch.join(format!(
+                "xtool-built{flag}-{}",
+                name.replace(['/', ' '], "_")
+            ));
+            let signature = buildcache::signature(&cmd, &[&program]);
+            if self.cache.borrow_mut().is_fresh(&signature, &[&built]) {
+                continue;
+            }
+            self.cache.borrow_mut().forget(&built);
             run(&mut cmd, "swift build")?;
+            // What the run read: the package's sources and those of the
+            // dependencies its scratch checked out - which the first run
+            // checks out.
+            let read = read.get_or_insert_with(|| {
+                let mut files = buildcache::sources(&root);
+                files.extend(buildcache::sources(&scratch.join("checkouts")));
+                files
+            });
+            buildcache::write_if_changed(&built, b"")?;
+            self.cache
+                .borrow_mut()
+                .record(&built, signature, read.iter().cloned());
         }
         let dir = product_dir(&scratch, configuration)?;
         self.package_builds.insert(
