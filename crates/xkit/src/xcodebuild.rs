@@ -1024,7 +1024,19 @@ pub fn app_icon(catalog: &Path, name: &str) -> Result<Option<PathBuf>> {
 
 /// The framework of the `.xcframework` slice built for iOS on `arch`, as the
 /// catalog's own Info.plist describes it: the directory to search for it and
-/// its name.
+/// its name, which for a library slice is the library's stem.
+fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
+    let (slice, library) = xcframework_library(path, arch)?;
+    let name = library
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    Ok((slice, name))
+}
+
+/// The `.xcframework` slice built for iOS on `arch` and the library it
+/// carries: `Name.framework`, or a library such as `libSPIRV.a`.
 ///
 /// A slice is taken only as its entry describes it, and the catalog is
 /// validated as it is read: an entry missing a key it must carry, a slice
@@ -1032,7 +1044,7 @@ pub fn app_icon(catalog: &Path, name: &str) -> Result<Option<PathBuf>> {
 /// iOS device slice at all each fail the build, naming what is missing. An
 /// empty `SupportedPlatform` answers no platform, and a simulator slice is
 /// not a device slice.
-fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
+fn xcframework_library(path: &Path, arch: &str) -> Result<(PathBuf, PathBuf)> {
     let plist_path = path.join("Info.plist");
     let plist = plist::Value::from_file(&plist_path)
         .map_err(|e| Error::msg(format!("cannot read {}: {e}", plist_path.display())))?
@@ -1111,12 +1123,7 @@ fn xcframework_slice(path: &Path, arch: &str) -> Result<(PathBuf, String)> {
                 framework.display()
             )));
         }
-        let name = framework
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        return Ok((slice, name));
+        return Ok((slice, framework));
     }
     if let Some(identifier) = other_arch {
         return Err(Error::msg(format!(
@@ -6265,12 +6272,20 @@ impl Job<'_> {
                 // rather than leaving the link to fail later on a missing
                 // framework.
                 Link::XcFramework(path) => {
-                    let (dir, name) = xcframework_slice(path, &self.arch)?;
-                    cmd.arg("-F").arg(dir);
-                    cmd.arg("-Xlinker")
-                        .arg("-framework")
-                        .arg("-Xlinker")
-                        .arg(name);
+                    let (dir, library) = xcframework_library(path, &self.arch)?;
+                    if library.extension().is_some_and(|e| e == "framework") {
+                        let name = library.file_stem().unwrap_or_default();
+                        cmd.arg("-F").arg(dir);
+                        cmd.arg("-Xlinker")
+                            .arg("-framework")
+                            .arg("-Xlinker")
+                            .arg(name);
+                    } else {
+                        // A library slice links its library, as Xcode links
+                        // the copy ProcessXCFramework makes of it: MeloNX's
+                        // libSPIRV.xcframework carries `libSPIRV.a`.
+                        cmd.arg(library);
+                    }
                 }
                 // A product of a Swift package is linked by the flags the
                 // package's build handed the job, not by a path the project
@@ -8247,6 +8262,24 @@ mod tests {
         // device slice carries arm64 alone, and the error says so.
         let error = xcframework_slice(&path, "x86_64").unwrap_err().to_string();
         assert!(error.contains("carries no iOS slice for x86_64"), "{error}");
+    }
+
+    #[test]
+    fn a_library_slice_answers_its_archive() {
+        // MeloNX's libSPIRV.xcframework: a static archive and its headers,
+        // no framework, linked by the archive's path.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("libSPIRV.xcframework");
+        std::fs::create_dir_all(path.join("ios-arm64/Headers")).unwrap();
+        std::fs::write(path.join("ios-arm64/libSPIRV.a"), "!<arch>\n").unwrap();
+        catalog(
+            &path,
+            vec![slice("ios-arm64", "libSPIRV.a", "iOS", false, &["arm64"])],
+        );
+        let (dir, library) = xcframework_library(&path, "arm64").unwrap();
+        assert_eq!(dir, path.join("ios-arm64"));
+        assert_eq!(library, path.join("ios-arm64/libSPIRV.a"));
+        assert_eq!(xcframework_slice(&path, "arm64").unwrap().1, "libSPIRV");
     }
 
     #[test]
