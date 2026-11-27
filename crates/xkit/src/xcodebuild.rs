@@ -3064,7 +3064,7 @@ impl<'a> Context<'a> {
             PackageBuild {
                 dir: dir.clone(),
                 scratch: scratch.clone(),
-                maps: source_module_maps(&root),
+                maps: source_module_maps(&root, &describe),
                 products: all,
             },
         );
@@ -3129,12 +3129,13 @@ impl<'a> Context<'a> {
             Some(done) => names.union(&done.products).cloned().collect(),
             None => names.clone(),
         };
+        let maps = source_module_maps(root, &self.describe_json(root));
         self.package_builds.insert(
             id.to_owned(),
             PackageBuild {
                 dir: dir.clone(),
                 scratch,
-                maps: source_module_maps(root),
+                maps,
                 products,
             },
         );
@@ -6896,10 +6897,30 @@ fn copy_tree_except(from: &Path, to: &Path, except: &[&str]) -> Result<()> {
 /// target's module to its importer through one, and an app target's sources
 /// read the same modules. A map inside a framework bundle answers through
 /// that framework's own search path, not this list.
-fn source_module_maps(root: &Path) -> Vec<PathBuf> {
+///
+/// Only the package's source targets are read, as SwiftPM reads them: a map
+/// elsewhere in the checkout is no module of the package. mobilecoin-swift
+/// keeps `Vendor/libmobilecoin/include/module.modulemap` in no target, beside
+/// its LibMobileCoin binary target, whose slice carries the module Xcode
+/// reads; one compile given both defines LibMobileCoin twice. A package that
+/// does not describe itself has its whole checkout read.
+fn source_module_maps(root: &Path, describe: &serde_json::Value) -> Vec<PathBuf> {
     let mut maps = Vec::new();
-    collect_module_maps(root, &mut maps);
+    match describe["targets"].as_array() {
+        Some(targets) => {
+            for target in targets {
+                if target["type"] == "binary" {
+                    continue;
+                }
+                if let Some(path) = target["path"].as_str() {
+                    collect_module_maps(&root.join(path), &mut maps);
+                }
+            }
+        }
+        None => collect_module_maps(root, &mut maps),
+    }
     maps.sort();
+    maps.dedup();
     maps
 }
 
@@ -8262,6 +8283,34 @@ mod tests {
         // device slice carries arm64 alone, and the error says so.
         let error = xcframework_slice(&path, "x86_64").unwrap_err().to_string();
         assert!(error.contains("carries no iOS slice for x86_64"), "{error}");
+    }
+
+    #[test]
+    fn a_packages_module_maps_are_its_targets() {
+        // mobilecoin-swift's shape: a map in no target, beside the binary
+        // target whose slice carries the module.
+        let dir = tempfile::tempdir().unwrap();
+        for map in [
+            "Sources/Kit/include/module.modulemap",
+            "Vendor/libmobilecoin/include/module.modulemap",
+        ] {
+            let path = dir.path().join(map);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "module X {}\n").unwrap();
+        }
+        let describe = serde_json::json!({"targets": [
+            {"name": "Kit", "type": "library", "path": "Sources/Kit"},
+            {"name": "LibMobileCoin", "type": "binary", "path": "remote/archive/lib.zip"},
+        ]});
+        assert_eq!(
+            source_module_maps(dir.path(), &describe),
+            [dir.path().join("Sources/Kit/include/module.modulemap")]
+        );
+        // A package that does not describe itself has its checkout read.
+        assert_eq!(
+            source_module_maps(dir.path(), &serde_json::Value::Null).len(),
+            2
+        );
     }
 
     #[test]
