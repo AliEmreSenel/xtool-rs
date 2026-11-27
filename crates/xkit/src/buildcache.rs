@@ -407,12 +407,17 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
 /// Copy `from` to `to` unless `to` is already its copy, and give the copy
 /// the file's own modification time, as Xcode's resource copies do: a file
 /// copied again unchanged is the same input to whatever reads it.
+///
+/// A source written again with the bytes it held leaves its copy as it
+/// is: VLC's strings script rewrites its `Localizable.strings` every
+/// build, and a copy that took the new time would have the app's archive
+/// written again for a file that did not change.
 pub fn copy_if_changed(from: &Path, to: &Path) -> std::io::Result<bool> {
     let source = std::fs::metadata(from)?;
     if let Ok(dest) = std::fs::symlink_metadata(to) {
         if dest.is_file()
             && dest.len() == source.len()
-            && dest.modified().ok() == source.modified().ok()
+            && (dest.modified().ok() == source.modified().ok() || same_bytes(from, to)?)
         {
             return Ok(false);
         }
@@ -440,6 +445,32 @@ pub fn copy_if_changed(from: &Path, to: &Path) -> std::io::Result<bool> {
         std::fs::File::open(to)?.set_modified(modified)?;
     }
     Ok(true)
+}
+
+/// Whether two files of one length hold the same bytes.
+fn same_bytes(one: &Path, other: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let fill = |file: &mut std::fs::File, buffer: &mut [u8]| -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match file.read(&mut buffer[filled..])? {
+                0 => break,
+                read => filled += read,
+            }
+        }
+        Ok(filled)
+    };
+    let (mut one, mut other) = (std::fs::File::open(one)?, std::fs::File::open(other)?);
+    let (mut left, mut right) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let (read, read_other) = (fill(&mut one, &mut left)?, fill(&mut other, &mut right)?);
+        if left[..read] != right[..read_other] {
+            return Ok(false);
+        }
+        if read == 0 {
+            return Ok(true);
+        }
+    }
 }
 
 /// Every file and directory under `root`, and `root` itself: the inputs of
@@ -667,6 +698,15 @@ mod tests {
         assert!(write_if_changed(&path, b"other").unwrap());
         assert!(copy_if_changed(&path, &copy).unwrap());
         assert_eq!(std::fs::read(&copy).unwrap(), b"other");
+
+        // A source written again with its own bytes - a script that
+        // regenerates it - leaves its copy, and the copy's time, alone.
+        let copied = stamp(&copy);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&path, b"other").unwrap();
+        assert_ne!(stamp(&path), copied);
+        assert!(!copy_if_changed(&path, &copy).unwrap());
+        assert_eq!(stamp(&copy), copied);
 
         // A read-only file - a framework from an archive - copies too, and
         // again over its read-only copy.
