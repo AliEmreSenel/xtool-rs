@@ -48,6 +48,7 @@ libc = "0.2"
 hmac = "0.13"
 # XcodeProj's reference ids are MD5s, not a hash to choose.
 md-5 = "0.11"
+memchr = "2.8"
 num-bigint = "0.5"
 openssl = "0.10"
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }

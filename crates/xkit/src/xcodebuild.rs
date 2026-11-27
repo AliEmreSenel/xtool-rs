@@ -6959,11 +6959,7 @@ fn imports_xctest(object: &Path) -> bool {
     let Ok(bytes) = std::fs::read(object) else {
         return false;
     };
-    bytes
-        .iter()
-        .enumerate()
-        .filter(|(_, byte)| **byte == b'X')
-        .any(|(start, _)| bytes.get(start..start + b"XCTest".len()) == Some(b"XCTest".as_slice()))
+    memchr::memmem::find(&bytes, b"XCTest").is_some()
 }
 
 /// One clang flag for the importer. swiftc's `-Xcc` carries a single argument,
