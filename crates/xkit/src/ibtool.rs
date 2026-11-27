@@ -73,6 +73,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--target-device",
     "--minimum-deployment-target",
     "--sdk-version",
+    // CocoaPods' resources script names the SDK's path.
+    "--sdk",
     "--output-format",
     "--flatten",
     "--companion-strings-file",
@@ -158,14 +160,23 @@ pub fn run(args: &[String]) -> Result<()> {
         let path = Path::new(input);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         match ext {
+            // Into the directory Xcode names, or - CocoaPods' resources
+            // script - to the `.storyboardc` `--compile` names.
             "storyboard" => {
-                let dir = inv.directory.ok_or_else(|| {
-                    Error::msg(format!(
-                        "ibtool needs --compilation-directory to compile {input}: \
-                         a storyboard compiles to a .storyboardc inside it"
-                    ))
-                })?;
-                compile_storyboard(path, Path::new(dir), inv.module.unwrap_or(""))?;
+                let out = match (inv.directory, inv.compile) {
+                    (Some(dir), _) => Path::new(dir).join(format!(
+                        "{}.storyboardc",
+                        path.file_stem().unwrap_or_default().to_string_lossy()
+                    )),
+                    (None, Some(out)) => std::path::PathBuf::from(out),
+                    (None, None) => {
+                        return Err(Error::msg(format!(
+                            "ibtool needs --compilation-directory or --compile to compile \
+                             {input}: a storyboard compiles to a .storyboardc"
+                        )))
+                    }
+                };
+                compile_storyboard(path, &out, inv.module.unwrap_or(""))?;
             }
             "xib" => {
                 let out = inv.compile.ok_or_else(|| {
@@ -487,10 +498,10 @@ struct Scene<'a> {
     external: bool,
 }
 
-/// Compile a storyboard: the `.storyboardc` directory of its scenes, inside
-/// `dir` - the entry point's nib, every instantiable scene's nib, each root
+/// Compile a storyboard: the `.storyboardc` directory of its scenes, at
+/// `out` - the entry point's nib, every instantiable scene's nib, each root
 /// view's nib, and the Info.plist the compiled bundle carries.
-fn compile_storyboard(input: &Path, dir: &Path, module: &str) -> Result<()> {
+fn compile_storyboard(input: &Path, out: &Path, module: &str) -> Result<()> {
     let doc = parse_xml(input)?;
     let initial = doc.attr("initialViewController");
     let mut scenes = Vec::new();
@@ -539,11 +550,7 @@ fn compile_storyboard(input: &Path, dir: &Path, module: &str) -> Result<()> {
             }
         }
     }
-    let out = dir.join(format!(
-        "{}.storyboardc",
-        input.file_stem().unwrap_or_default().to_string_lossy()
-    ));
-    std::fs::create_dir_all(&out)?;
+    std::fs::create_dir_all(out)?;
     let mut names = Dictionary::new();
     let mut external = Dictionary::new();
     let mut entry: Option<String> = None;
