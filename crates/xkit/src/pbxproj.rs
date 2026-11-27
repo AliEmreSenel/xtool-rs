@@ -932,7 +932,7 @@ impl<'a> Target<'a> {
                         .dict
                         .dict("settings")
                         .and_then(|settings| settings.str("COMPILER_FLAGS"))
-                        .map(shell_words)
+                        .map(setting_words)
                         .unwrap_or_default(),
                 })
             })
@@ -1458,12 +1458,23 @@ fn merge_layers<'a>(layers: impl IntoIterator<Item = &'a Dictionary>) -> Diction
                     } else if word.contains(&reference) {
                         // Replacing inside the word is what keeps the suffix
                         // the project wrote beside the reference.
-                        merged.extend(shell_words(&word.replace(&reference, &inherited.join(" "))));
+                        let spliced: Vec<String> =
+                            inherited.iter().map(|w| escape_word(w)).collect();
+                        merged.extend(setting_words(
+                            &escape_word(&word).replace(&reference, &spliced.join(" ")),
+                        ));
                     } else {
                         merged.push(word);
                     }
                 }
-                Value::from(merged.into_iter().map(Value::from).collect::<Vec<Value>>())
+                // The merged words are split again when read, so each is
+                // stored spelled to read back as itself.
+                Value::from(
+                    merged
+                        .iter()
+                        .map(|word| Value::from(escape_word(word)))
+                        .collect::<Vec<Value>>(),
+                )
             } else {
                 value.clone()
             };
@@ -1489,12 +1500,12 @@ fn has_inherited(value: &Value) -> bool {
     }
 }
 
-/// A setting value as words: array items in order, a string split on whitespace
-/// outside quotes, numbers as one token.
+/// A setting value as words: array items in order, a string split as
+/// `setting_words` splits it, numbers as one token.
 fn words(value: &Value) -> Vec<String> {
     match value {
         Value::Array(items) => items.iter().flat_map(words).collect(),
-        Value::String(s) => shell_words(s),
+        Value::String(s) => setting_words(s),
         Value::Boolean(b) => vec![if *b { "YES" } else { "NO" }.to_owned()],
         _ => value
             .as_signed_integer()
@@ -1504,8 +1515,8 @@ fn words(value: &Value) -> Vec<String> {
     }
 }
 
-/// Split on whitespace, honouring `"…"` and `'…'`, the way a build setting
-/// list spells a path with a space in it.
+/// Split on whitespace, honouring `"…"` and `'…'`: a PlistBuddy command's
+/// words, whose backslashes stay for its key path's `\:`.
 pub(crate) fn shell_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
@@ -1538,6 +1549,68 @@ pub(crate) fn shell_words(text: &str) -> Vec<String> {
     }
     if started {
         out.push(word);
+    }
+    out
+}
+
+/// A string-list setting's elements as swift-build parses them: split on
+/// whitespace outside `"…"` and `'…'`, a backslash taking the next character
+/// as written, in quotes or out. MeloNX searches
+/// `$(PROJECT_DIR)/MeloNX/Dependencies/Dynamic\ Libraries`, one directory.
+pub(crate) fn setting_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quote = None::<char>;
+    let mut started = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            // swift-build reports a trailing backslash; it stays as written.
+            word.push(chars.next().unwrap_or('\\'));
+            started = true;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            None => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(word);
+    }
+    out
+}
+
+/// `word` spelled for `setting_words` to read back as that one word.
+fn escape_word(word: &str) -> String {
+    if word.is_empty() {
+        return "\"\"".to_owned();
+    }
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if c.is_whitespace() || matches!(c, '"' | '\'' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
     }
     out
 }
@@ -1786,7 +1859,7 @@ impl Settings {
         let raw = match self.map.get(key) {
             Some(v) => words(v),
             None => match self.var(key) {
-                Some(v) => shell_words(&v),
+                Some(v) => setting_words(&v),
                 None => return Vec::new(),
             },
         };
@@ -3634,6 +3707,42 @@ mod tests {
         assert_eq!(shell_words("a b\tc"), ["a", "b", "c"]);
         assert_eq!(shell_words("\"/a b\" /c"), ["/a b", "/c"]);
         assert_eq!(shell_words("   "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_backslash_keeps_a_settings_space_in_its_word() {
+        assert_eq!(
+            setting_words(r"$(PROJECT_DIR)/Dynamic\ Libraries /b"),
+            ["$(PROJECT_DIR)/Dynamic Libraries", "/b"]
+        );
+        assert_eq!(setting_words(r#"FOO=\"bar\" '\x'"#), [r#"FOO="bar""#, "x"]);
+        for word in ["a b", r#"q"uote"#, r"back\slash", ""] {
+            assert_eq!(setting_words(&escape_word(word)), [word]);
+        }
+    }
+
+    #[test]
+    fn an_inherited_word_with_a_space_stays_one_word() {
+        let project = dict_of(|d| {
+            d.insert(
+                "FRAMEWORK_SEARCH_PATHS".to_owned(),
+                Value::from(vec![Value::from(r"/p/Dynamic\ Libraries")]),
+            );
+        });
+        let target = dict_of(|d| {
+            d.insert(
+                "FRAMEWORK_SEARCH_PATHS".to_owned(),
+                Value::from(vec![
+                    Value::from("$(inherited)"),
+                    Value::from(r#""/q/a b""#),
+                ]),
+            );
+        });
+        let merged = merge_layers([&project, &target]);
+        assert_eq!(
+            words(merged.get("FRAMEWORK_SEARCH_PATHS").unwrap()),
+            ["/p/Dynamic Libraries", "/q/a b"]
+        );
     }
 
     /// A project of Xcode 16's shape: the app compiles its whole `Folder`,
