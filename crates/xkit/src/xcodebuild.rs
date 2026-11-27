@@ -1311,13 +1311,15 @@ struct Context<'a> {
     projects: BTreeMap<PathBuf, Rc<Project>>,
     /// Every target's product file name, so a linked file finds its producer.
     producers: Producers,
-    /// The app icon actool compiled from the target's asset catalog, which
-    /// keys the bundle's `CFBundleIcons`.
-    asset_keys: Dictionary,
-    /// The keys the interface compiles left for the bundle, from each
-    /// tool's partial Info.plist. An iOS interface adds none; a tool that
-    /// names bundle keys has them merged before the plist is completed.
-    interface_keys: Dictionary,
+    /// The app icons actool compiled from a target's asset catalogs, which
+    /// key its bundle's `CFBundleIcons`, by the target's work directory: a
+    /// target built in the middle of another keeps its own.
+    asset_keys: BTreeMap<PathBuf, Dictionary>,
+    /// The keys the interface compiles left for a bundle, from each tool's
+    /// partial Info.plist, by the target's work directory. An iOS
+    /// interface adds none; a tool that names bundle keys has them merged
+    /// before the plist is completed.
+    interface_keys: BTreeMap<PathBuf, Dictionary>,
     /// The program the build spawns its tools as - the xtool
     /// binary. A library user with no program runs the same tool code in
     /// process.
@@ -1440,8 +1442,8 @@ impl<'a> Context<'a> {
             root: request.target.project(),
             projects: BTreeMap::new(),
             producers: Producers::new(),
-            asset_keys: Dictionary::new(),
-            interface_keys: Dictionary::new(),
+            asset_keys: BTreeMap::new(),
+            interface_keys: BTreeMap::new(),
             tool_program: request.tool_program.clone(),
             air: Vec::new(),
             products,
@@ -4608,8 +4610,9 @@ fi
         // The keys the compile leaves join the bundle's plist. An iOS
         // interface adds none - the measured partial is the empty dict -
         // and a tool that names keys has them merged.
+        let keys = self.interface_keys.entry(work.to_path_buf()).or_default();
         for (key, value) in read_plist_file(&partial)? {
-            self.interface_keys.insert(key, value);
+            keys.insert(key, value);
         }
         Ok(())
     }
@@ -4683,11 +4686,10 @@ fi
             vec![&partial]
         };
         self.spawn_tool_cached("actool", &args, files, &outputs)?;
-        // The partial plist carries the icon keys when a catalog carries
-        // the icon the build names.
-        if icon.is_some() {
-            self.asset_keys = read_plist_file(&partial)?;
-        }
+        // The partial plist carries the icon keys of the icons the build
+        // names, and none when it names none.
+        self.asset_keys
+            .insert(work.to_path_buf(), read_plist_file(&partial)?);
         Ok(())
     }
 
@@ -4756,13 +4758,13 @@ fi
         let mut plist = self.read_plist(settings, work)?;
         // The keys the interface compiles left join the bundle: an iOS
         // interface adds none, the measure says, and the merge is a no-op.
-        for (key, value) in &self.interface_keys {
+        for (key, value) in self.interface_keys.get(work).into_iter().flatten() {
             plist.insert(key.clone(), value.clone());
         }
         // The icon actool compiled from the target's asset catalog, when the
         // build named one, keys the bundle's CFBundleIcons.
         finish_plist(&mut plist, settings, None, None, package)?;
-        for (key, value) in &self.asset_keys {
+        for (key, value) in self.asset_keys.get(work).into_iter().flatten() {
             plist.insert(key.clone(), value.clone());
         }
         Ok(plist)
