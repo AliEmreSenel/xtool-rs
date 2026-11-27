@@ -3071,7 +3071,28 @@ impl<'a> Context<'a> {
             return;
         };
         let states = self.pin_states.clone();
+        // Once for a checkout at one revision and one set of the workspace's
+        // pins: SwiftPM resolves the pins the merge dropped afresh, and writes
+        // them back, and a merge that dropped them again on every build took
+        // SwiftPM's state from under it each time - ringrtc's WebRTC was
+        // unpacked again, and everything that reads it compiled again.
+        let marker = scratch.join("xtool-unified-pins");
+        let key = format!(
+            "1\n{}\n{}",
+            self.git(root, &["rev-parse", "HEAD"])
+                .unwrap_or_default()
+                .trim(),
+            serde_json::to_string(&states).unwrap_or_default()
+        );
+        if std::fs::read_to_string(&marker).is_ok_and(|unified| unified == key) {
+            return;
+        }
+        let unified = || {
+            let _ = std::fs::create_dir_all(scratch);
+            let _ = std::fs::write(&marker, &key);
+        };
         if !merge_pin_states(&mut value, &states) {
+            unified();
             return;
         }
         let Ok(text) = serde_json::to_string_pretty(&value) else {
@@ -3081,6 +3102,7 @@ impl<'a> Context<'a> {
             self.warn(format!("{}: {e}", file.display()));
             return;
         }
+        unified();
         // The state carries the resolution the last run made, and SwiftPM
         // keeps a checkout its manifest still answers: the rewritten file
         // reaches the build only with the state dropped from under it.
