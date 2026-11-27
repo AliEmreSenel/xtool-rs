@@ -78,20 +78,23 @@ fn install_links(remove: bool) -> Result<()> {
             }
             continue;
         }
-        if is_link {
-            // Relink in place, so a rebuilt or moved binary re-aims its links.
-            unlink(&link)?;
-        } else if meta.is_ok() {
+        if is_link && std::fs::read_link(&link).is_ok_and(|target| target == exe) {
+            continue;
+        }
+        if !is_link && meta.is_ok() {
             println!("kept {} (not an xtool link)", link.display());
             continue;
         }
-        match std::os::unix::fs::symlink(&exe, &link) {
-            Ok(()) => println!("linked {} -> {}", link.display(), exe.display()),
-            // A parallel installer made the same link first; it aims at this
-            // same binary, so the link is the intended one either way.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("link {}", link.display())),
-        }
+        // The new link is made beside the old and renamed over it, so a
+        // rebuilt or moved binary re-aims its links without a moment in
+        // which one is missing: a tool run, or a parallel installer's
+        // check, reads the old link or the new one.
+        let fresh = dir.join(format!(".{name}.xtool-link-{}", std::process::id()));
+        unlink(&fresh)?;
+        std::os::unix::fs::symlink(&exe, &fresh)
+            .with_context(|| format!("link {}", fresh.display()))?;
+        std::fs::rename(&fresh, &link).with_context(|| format!("link {}", link.display()))?;
+        println!("linked {} -> {}", link.display(), exe.display());
     }
     Ok(())
 }
