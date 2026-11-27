@@ -13,7 +13,7 @@ struct Graph<'a> {
 fn collect<'a>(el: &'a El, out: &mut Vec<&'a El>) {
     if matches!(
         el.name.as_str(),
-        "outlet" | "action" | "segue" | "exit" | "buttonConfiguration"
+        "outlet" | "outletCollection" | "action" | "segue" | "exit" | "buttonConfiguration"
     ) {
         return;
     }
@@ -298,6 +298,8 @@ impl<'a> Graph<'a> {
                 | "tableViewCellContentView"
                 | "collectionView"
                 | "collectionViewCell"
+                | "collectionViewCellContentView"
+                | "stepper"
         );
         if view {
             if let Some(rect) = el
@@ -800,6 +802,46 @@ fn archive_with_scenes(
                     properties,
                 )));
             }
+        }
+        // An outlet collection is one connection per property, whose
+        // destination is the array of the objects the elements name, in
+        // their order: UIKit builds the collection from that array, and one
+        // connection per element would leave only the last. `appends` adds
+        // to what the property already holds - a view's gesture
+        // recognizers - rather than replacing it.
+        let mut collections: Vec<(&str, Vec<u32>, bool, &str)> = Vec::new();
+        for conn in node.items("connections") {
+            if conn.name != "outletCollection" {
+                continue;
+            }
+            let (Some(property), Some(dest)) = (
+                conn.attr("property"),
+                conn.attr("destination").and_then(|id| graph.id(id)),
+            ) else {
+                continue;
+            };
+            let appends = conn.attr("appends") == Some("YES");
+            let class = conn.attr("collectionClass").unwrap_or("NSArray");
+            match collections.iter_mut().find(|(name, ..)| *name == property) {
+                Some(collection) => {
+                    collection.1.push(dest);
+                    collection.2 |= appends;
+                }
+                None => collections.push((property, vec![dest], appends, class)),
+            }
+        }
+        for (property, destinations, appends, class) in collections {
+            let destinations = graph.list(destinations);
+            connections.push(graph.push(object(
+                "UIRuntimeOutletCollectionConnection",
+                vec![
+                    ("UISource", V::Reference(i as u32 + 1)),
+                    ("UIDestination", destinations),
+                    ("UILabel", V::String(property.into())),
+                    ("runtimeCollectionClassName", V::String(class.into())),
+                    ("addsContentToExistingCollection", V::Bool(appends)),
+                ],
+            )));
         }
     }
     if let Some((index, _)) = graph

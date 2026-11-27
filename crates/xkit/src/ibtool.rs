@@ -383,6 +383,8 @@ fn class_of(el: &El) -> String {
         "tableViewController" => "UITableViewController",
         "collectionView" => "UICollectionView",
         "collectionViewCell" => "UICollectionViewCell",
+        // A collection view cell's content view is a plain view.
+        "collectionViewCellContentView" => "UIView",
         "collectionReusableView" => "UICollectionReusableView",
         "collectionViewFlowLayout" => "UICollectionViewFlowLayout",
         "collectionViewController" => "UICollectionViewController",
@@ -396,6 +398,7 @@ fn class_of(el: &El) -> String {
         "activityIndicatorView" => "UIActivityIndicatorView",
         "segment" | "segmentedControl" => "UISegmentedControl",
         "switch" => "UISwitch",
+        "stepper" => "UIStepper",
         "toolbar" => "UIToolbar",
         "navigationBar" => "UINavigationBar",
         "navigationItem" => "UINavigationItem",
@@ -732,6 +735,115 @@ mod tests {
         assert_eq!(archive.string(name), Some("titleLabel"));
         // The partial plist an iOS compile leaves is the empty dict.
         assert_eq!(std::fs::read(&partial).expect("partial"), EMPTY_PLIST);
+    }
+
+    /// iSH's terminal: the controller collects its bar buttons, and a view
+    /// adds a recognizer to its gesture recognizers. Each property is one
+    /// collection connection, its destination the array of every object
+    /// the elements name - not an object of a class `OutletCollection`,
+    /// which no app has and which fails the storyboard's load.
+    #[test]
+    fn an_outlet_collection_is_one_connection_to_an_array() {
+        let dir = dir("collection");
+        let input = dir.join("Bar.xib");
+        std::fs::write(
+            &input,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" customClass="Terminal">
+            <connections>
+                <outletCollection property="barButtons" destination="Tab-00-001" id="c01-00-001"/>
+                <outletCollection property="barButtons" destination="Esc-00-002" id="c02-00-002"/>
+            </connections>
+        </placeholder>
+        <view id="Bar-00-000">
+            <subviews>
+                <button id="Tab-00-001"/>
+                <button id="Esc-00-002"/>
+                <stepper id="Stp-00-004"/>
+                <collectionViewCell id="Cel-00-005">
+                    <collectionViewCellContentView key="contentView" id="Cnt-00-006"/>
+                </collectionViewCell>
+            </subviews>
+            <connections>
+                <outletCollection property="gestureRecognizers" destination="Lp-00-0003" appends="YES" id="c03-00-003"/>
+            </connections>
+        </view>
+        <pongPressGestureRecognizer id="Lp-00-0003"/>
+    </objects>
+</document>
+"#,
+        )
+        .expect("write");
+        let out = dir.join("Bar.nib");
+        run(&s(&[
+            "--compile",
+            out.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ]))
+        .expect("compiles");
+        let archive = nib::Archive::read(&std::fs::read(&out).expect("nib")).expect("reads");
+        let records = archive.records().unwrap();
+        // Every class is one UIKit has: a stepper is a `UIStepper`, a
+        // cell's content view a plain view.
+        for missing in [
+            "OutletCollection",
+            "Stepper",
+            "CollectionViewCellContentView",
+        ] {
+            assert!(!records.iter().any(|r| r.class == missing), "{missing}");
+        }
+        assert!(records.iter().any(|r| r.class == "UIStepper"));
+        let get = |record: &nib::Object, key: &str| {
+            record
+                .properties
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no {key}"))
+        };
+        let collection = |label: &str| {
+            records
+                .iter()
+                .find(|r| {
+                    r.class == "UIRuntimeOutletCollectionConnection"
+                        && archive.string(&get(r, "UILabel")) == Some(label)
+                })
+                .unwrap_or_else(|| panic!("no collection for {label}"))
+        };
+        let classes = |record: &nib::Object| -> Vec<String> {
+            let nib::Value::Reference(array) = get(record, "UIDestination") else {
+                panic!("the destination is not a reference");
+            };
+            let array = &records[array as usize];
+            assert_eq!(array.class, "NSArray");
+            array
+                .properties
+                .iter()
+                .filter_map(|(_, v)| match v {
+                    nib::Value::Reference(id) => Some(records[*id as usize].class.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let buttons = collection("barButtons");
+        assert_eq!(classes(buttons), ["UIButton", "UIButton"]);
+        assert_eq!(
+            archive.string(&get(buttons, "runtimeCollectionClassName")),
+            Some("NSArray")
+        );
+        assert_eq!(
+            get(buttons, "addsContentToExistingCollection"),
+            nib::Value::Bool(false)
+        );
+        let recognizers = collection("gestureRecognizers");
+        assert_eq!(classes(recognizers), ["UILongPressGestureRecognizer"]);
+        assert_eq!(
+            get(recognizers, "addsContentToExistingCollection"),
+            nib::Value::Bool(true)
+        );
     }
 
     #[test]
