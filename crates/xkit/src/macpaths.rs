@@ -26,6 +26,11 @@ use std::process::Command;
 pub struct MacPaths {
     upper: PathBuf,
     work: PathBuf,
+    /// Mount with `userxattr`, and without the index and inode numbers a
+    /// btrfs `/usr` cannot back: an overlay a user namespace mounts keeps
+    /// its bookkeeping in `user.` attributes, and a kernel that has the
+    /// option logs a line for each feature it turns off unasked.
+    userxattr: bool,
 }
 
 /// The directories under `/usr` the overlay adds shims to.
@@ -66,23 +71,34 @@ impl MacPaths {
                 std::os::unix::fs::symlink(&path, link).ok()?;
             }
         }
-        let paths = MacPaths { upper, work };
-        // One probe: the namespace, the overlay, and a shim at its path.
-        let probe = std::fs::read_dir(paths.upper.join("bin"))
+        // One probe: the namespace, the overlay, and a shim at its path -
+        // with `userxattr` first, which a kernel before 5.11 refuses.
+        let probe = std::fs::read_dir(upper.join("bin"))
             .ok()?
             .flatten()
             .next()
             .map(|e| format!("/usr/bin/{}", e.file_name().to_string_lossy()))
             .unwrap_or_else(|| "/usr/bin".to_owned());
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(format!("test -e '{probe}'"));
-        paths.apply(&mut cmd).ok()?;
-        let ok = cmd.status().is_ok_and(|s| s.success());
+        let paths = [true, false].into_iter().find_map(|userxattr| {
+            let paths = MacPaths {
+                upper: upper.clone(),
+                work: work.clone(),
+                userxattr,
+            };
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(format!("test -e '{probe}'"));
+            paths.apply(&mut cmd).ok()?;
+            cmd.status().is_ok_and(|s| s.success()).then_some(paths)
+        });
         tracing::debug!(
             "macOS tool paths for scripts: {}",
-            if ok { "on" } else { "off" }
+            match &paths {
+                Some(p) if p.userxattr => "on",
+                Some(_) => "on, without userxattr",
+                None => "off",
+            }
         );
-        ok.then_some(paths)
+        paths
     }
 
     /// Run `cmd` in a namespace of its own, `/usr` overlaid.
@@ -98,6 +114,9 @@ impl MacPaths {
         options.extend_from_slice(self.upper.as_os_str().as_bytes());
         options.extend_from_slice(b",workdir=");
         options.extend_from_slice(self.work.as_os_str().as_bytes());
+        if self.userxattr {
+            options.extend_from_slice(b",userxattr,index=off,xino=off");
+        }
         let options = CString::new(options).map_err(std::io::Error::other)?;
         let usr = c"/usr";
         let overlay = c"overlay";
