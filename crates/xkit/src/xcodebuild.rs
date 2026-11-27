@@ -2992,7 +2992,7 @@ impl<'a> Context<'a> {
                     .unwrap_or_default()
             })
             .join(" ");
-        let aliases = framework_aliases(
+        let frameworks = package_frameworks(
             &[root.as_path(), &scratch.join("artifacts")],
             &scratch,
             &self.arch,
@@ -3007,7 +3007,7 @@ impl<'a> Context<'a> {
                 &swift_package_args(),
             ));
             cmd.arg("--scratch-path").arg(&scratch).arg(flag).arg(name);
-            if let Some(dir) = &aliases {
+            if let Some(dir) = &frameworks {
                 cmd.args(["-Xcc", "-F", "-Xcc"]).arg(dir);
             }
             // SwiftBuild 6.4 registers one node for a target's objects at
@@ -7102,32 +7102,43 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lowercase aliases of the frameworks the binary targets under `roots`
-/// carry, in a directory of the package's scratch, for its C compiles to
-/// search: a Mac's file system answers `#include <openssl/pem.h>` from
-/// `OpenSSL.framework`, and AltSign's sources include it so. None when no
-/// framework's name differs from its lowercase.
-fn framework_aliases(roots: &[&Path], scratch: &Path, arch: &str) -> Option<PathBuf> {
+/// The frameworks the binary targets under `roots` carry, in a directory
+/// of the package's scratch for its compiles to search, as Xcode's
+/// products directory holds them for every compile of a build: AltSign's
+/// CAltSign includes `<openssl/pem.h>` from the OpenSSL binary target
+/// without depending on it, and SwiftPM searches a binary target's slice
+/// only for the targets that do. Each is there under its own name and,
+/// when that has capitals, in lowercase too: a Mac's case-insensitive disk
+/// answers `openssl/pem.h` from `OpenSSL.framework`. None when no binary
+/// target carries a framework.
+fn package_frameworks(roots: &[&Path], scratch: &Path, arch: &str) -> Option<PathBuf> {
     let mut catalogs = Vec::new();
     for root in roots {
         find_xcframeworks_all(root, &mut catalogs);
     }
-    let dir = scratch.join("xtool-framework-aliases");
+    let dir = scratch.join("xtool-frameworks");
     let mut any = false;
     for catalog in catalogs {
         let Ok((slice, name)) = xcframework_slice(&catalog, arch) else {
             continue;
         };
         let framework = slice.join(format!("{name}.framework"));
-        let lower = name.to_lowercase();
-        if lower == name || !framework.is_dir() {
+        if !framework.is_dir() {
             continue;
         }
         std::fs::create_dir_all(&dir).ok()?;
-        let alias = dir.join(format!("{lower}.framework"));
-        if std::fs::read_link(&alias).ok().as_deref() != Some(framework.as_path()) {
-            std::fs::remove_file(&alias).ok();
-            std::os::unix::fs::symlink(&framework, &alias).ok()?;
+        let lower = name.to_lowercase();
+        let names = if lower == name {
+            vec![name]
+        } else {
+            vec![name, lower]
+        };
+        for name in names {
+            let link = dir.join(format!("{name}.framework"));
+            if std::fs::read_link(&link).ok().as_deref() != Some(framework.as_path()) {
+                std::fs::remove_file(&link).ok();
+                std::os::unix::fs::symlink(&framework, &link).ok()?;
+            }
         }
         any = true;
     }
@@ -8466,7 +8477,7 @@ mod tests {
     }
 
     #[test]
-    fn a_binary_targets_framework_answers_its_lowercase_name() {
+    fn a_binary_targets_framework_answers_its_own_and_lowercase_name() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = dir.path().join("Deps/OpenSSL.xcframework");
         std::fs::create_dir_all(catalog.join("ios-arm64/OpenSSL.framework/Headers")).unwrap();
@@ -8482,10 +8493,13 @@ mod tests {
         )
         .unwrap();
         let scratch = dir.path().join("scratch");
-        let aliases = framework_aliases(&[dir.path()], &scratch, "arm64").unwrap();
-        assert!(aliases.join("openssl.framework/Headers").is_dir());
-        // A framework named in lowercase already needs no alias.
-        assert!(framework_aliases(&[&scratch.join("none")], &scratch, "arm64").is_none());
+        let frameworks = package_frameworks(&[dir.path()], &scratch, "arm64").unwrap();
+        // The umbrella header's `<OpenSSL/ssl.h>` reads the one name, a
+        // source's `<openssl/pem.h>` the other.
+        assert!(frameworks.join("OpenSSL.framework/Headers").is_dir());
+        assert!(frameworks.join("openssl.framework/Headers").is_dir());
+        // A package with no binary framework needs no directory.
+        assert!(package_frameworks(&[&scratch.join("none")], &scratch, "arm64").is_none());
     }
 
     #[test]
