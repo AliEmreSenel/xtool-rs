@@ -3464,6 +3464,7 @@ impl<'a> Context<'a> {
         // source starts.
         let links = target.links(settings);
         self.build_implicit(&links, settings.configuration())?;
+        process_xcframeworks(&links, settings, &self.arch)?;
 
         // A target's dependencies build before its sources, the way Xcode
         // orders the scheme graph: CocoaPods' aggregate Pods-ServiceKit
@@ -4758,6 +4759,19 @@ fi
                 _ => dir.join(&directory),
             };
             std::fs::create_dir_all(&base)?;
+            // An xcframework embeds the framework of its slice for this
+            // build, as Xcode's embed copies the processed slice.
+            let file = if file.extension().is_some_and(|e| e == "xcframework") {
+                match xcframework_slice(&file, &self.arch) {
+                    Ok((slice, name)) if slice.join(format!("{name}.framework")).is_dir() => {
+                        slice.join(format!("{name}.framework"))
+                    }
+                    // A library slice is linked, and carries nothing to embed.
+                    _ => continue,
+                }
+            } else {
+                file
+            };
             if headerless && file.is_dir() {
                 // Xcode's embed copy leaves a framework's build interface
                 // behind: `builtin-copy -exclude Headers -exclude
@@ -7083,16 +7097,44 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Each linked xcframework's slice for this build, its framework copied
+/// into the products directory, as Xcode's ProcessXCFramework copies it: a
+/// compile's `#include <SDL2/SDL.h>` reads it there, through the products
+/// directory every compile searches. A catalog without a slice for the
+/// build is the link's to report.
+fn process_xcframeworks(links: &[Link], settings: &Settings, arch: &str) -> Result<()> {
+    let Some(products) = settings.built_products().map(PathBuf::from) else {
+        return Ok(());
+    };
+    for link in links {
+        let Link::XcFramework(path) = link else {
+            continue;
+        };
+        let Ok((slice, name)) = xcframework_slice(path, arch) else {
+            continue;
+        };
+        let framework = slice.join(format!("{name}.framework"));
+        if framework.is_dir() {
+            std::fs::create_dir_all(&products)?;
+            copy_tree(&framework, &products.join(format!("{name}.framework")))?;
+        }
+    }
+    Ok(())
+}
+
 /// A project links files its own build steps produce. A dependency built by
 /// this build is there by the time the link runs; anything else that is missing
 /// is named exactly.
 fn check_files(links: &[Link]) -> Result<()> {
     let mut missing = Vec::new();
     for link in links {
-        if let Link::StaticLibrary(path) | Link::Dylib(path) | Link::XcFramework(path) = link {
-            if !path.is_file() {
-                missing.push(path.display().to_string());
-            }
+        let present = match link {
+            Link::StaticLibrary(path) | Link::Dylib(path) => Some((path, path.is_file())),
+            Link::XcFramework(path) => Some((path, path.is_dir())),
+            _ => None,
+        };
+        if let Some((path, false)) = present {
+            missing.push(path.display().to_string());
         }
     }
     if missing.is_empty() {

@@ -1078,6 +1078,25 @@ impl<'a> Target<'a> {
                 }
             })
             .collect();
+        // Xcode 16's synchronized folders link the code they hold, as the
+        // frameworks phase would: MeloNX keeps its frameworks, xcframeworks
+        // and dylibs in one, and lists none of them in a phase. A framework
+        // on disk links by its binary's path.
+        for file in self.synchronized_files(settings) {
+            let link = match file.kind {
+                FileType::Framework => {
+                    let stem = file.path.file_stem().unwrap_or_default().to_owned();
+                    Some(Link::Dylib(file.path.join(stem)))
+                }
+                FileType::XcFramework => Some(Link::XcFramework(file.path.clone())),
+                FileType::Dylib => Some(Link::Dylib(file.path.clone())),
+                FileType::StaticLibrary => Some(Link::StaticLibrary(file.path.clone())),
+                _ => None,
+            };
+            if let Some(link) = link.filter(|link| !links.contains(link)) {
+                links.push(link);
+            }
+        }
         // A frameworks entry that carries a `productRef` and no file reference
         // links a product of a Swift package, which comes from the package's
         // build, not from a file the project points at.
@@ -1260,6 +1279,68 @@ impl<'a> Target<'a> {
                                 .any(|v| v.as_string() == Some("RemoveHeadersOnCopy"))
                         });
                     out.push((path, dir.clone(), headerless));
+                }
+            }
+        }
+        // A synchronized folder puts files into one of this target's copy
+        // phases through an exception set naming the phase: MeloNX embeds its
+        // frameworks, xcframeworks and dylibs this way, each with the
+        // attributes the set gives it.
+        let phase_ids = strings(self.dict, "buildPhases");
+        for (id, value) in self.project.objects.iter() {
+            let Some(group) = value.as_dictionary() else {
+                continue;
+            };
+            if group.str("isa") != Some("PBXFileSystemSynchronizedRootGroup") {
+                continue;
+            }
+            let folder = FileReference {
+                id: id.clone(),
+                dict: group,
+                project: self.project,
+            };
+            let Some(root) = folder.resolve(&locator) else {
+                continue;
+            };
+            for ex_id in strings(group, "exceptions") {
+                let Some(exceptions) = self.project.object(&ex_id) else {
+                    continue;
+                };
+                if exceptions.str("isa")
+                    != Some("PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet")
+                {
+                    continue;
+                }
+                let Some(phase_id) = exceptions.str("buildPhase") else {
+                    continue;
+                };
+                if !phase_ids.iter().any(|id| id == phase_id) {
+                    continue;
+                }
+                let Some(Phase::CopyFiles {
+                    dst_path,
+                    dst_subfolder_spec,
+                    ..
+                }) = self
+                    .project
+                    .object(phase_id)
+                    .map(|phase| Phase::new(phase, self.project))
+                else {
+                    continue;
+                };
+                let dir = copy_destination(&settings.expand(&dst_path, 0), dst_subfolder_spec);
+                let attributes = exceptions.dict("attributesByRelativePath");
+                for relative in strings(exceptions, "membershipExceptions") {
+                    let headerless = attributes
+                        .and_then(|a| a.array(&relative))
+                        .is_some_and(|a| {
+                            a.iter()
+                                .any(|v| v.as_string() == Some("RemoveHeadersOnCopy"))
+                        });
+                    let path = normalize(&root.join(&relative));
+                    if !out.iter().any(|(p, _, _)| *p == path) {
+                        out.push((path, dir.clone(), headerless));
+                    }
                 }
             }
         }
@@ -3653,6 +3734,79 @@ mod tests {
 	rootObject = AA01;
 }
 "#;
+
+    #[test]
+    fn a_synchronized_folders_code_links_and_embeds_by_its_exception_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // MeloNX's shape: frameworks, an xcframework and a dylib in the
+        // app's folder, an exception set putting them in its embed phase.
+        let text = SYNCED
+            .replace("buildPhases = (AA30);", "buildPhases = (AA30, AA34);")
+            .replace(
+                "exceptions = (AA61, AA62);",
+                "exceptions = (AA61, AA62, AA63);",
+            )
+            .replace(
+                "\t\tAA70 = {",
+                r#"		AA34 = {
+			isa = PBXCopyFilesBuildPhase;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = ();
+			name = "Embed Libraries";
+		};
+		AA63 = {
+			isa = PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet;
+			attributesByRelativePath = {
+				"Libs/Kit.xcframework" = (CodeSignOnCopy, RemoveHeadersOnCopy, );
+				"Libs/libcore.dylib" = (CodeSignOnCopy, );
+			};
+			buildPhase = AA34;
+			membershipExceptions = (
+				Libs/Kit.xcframework,
+				Libs/libcore.dylib,
+			);
+		};
+		AA70 = {"#,
+            );
+        for file in [
+            "Folder/Here.swift",
+            "Folder/Libs/Kit.xcframework/Info.plist",
+            "Folder/Libs/Kit.xcframework/ios-arm64/Kit.framework/Kit",
+            "Folder/Libs/Plain.framework/Plain",
+            "Folder/Libs/libcore.dylib",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "\n").unwrap();
+        }
+        let project = Project::parse(&text, &root.join("Sync.xcodeproj/project.pbxproj")).unwrap();
+        let app = project.target("App").unwrap();
+        let settings = app.settings(None, None).unwrap();
+        let folder = root.join("Folder/Libs");
+        let links = app.links(&settings);
+        for link in [
+            Link::XcFramework(folder.join("Kit.xcframework")),
+            Link::Dylib(folder.join("Plain.framework/Plain")),
+            Link::Dylib(folder.join("libcore.dylib")),
+        ] {
+            assert!(links.contains(&link), "{link:?} in {links:?}");
+        }
+        let mut copied = app.copied_files(&settings);
+        copied.sort();
+        assert_eq!(
+            copied,
+            [
+                (
+                    folder.join("Kit.xcframework"),
+                    "Frameworks".to_owned(),
+                    true
+                ),
+                (folder.join("libcore.dylib"), "Frameworks".to_owned(), false),
+            ]
+        );
+    }
 
     #[test]
     fn a_synchronized_folder_compiles_as_a_whole_with_exceptions() {
