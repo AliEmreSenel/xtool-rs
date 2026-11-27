@@ -3687,9 +3687,14 @@ impl<'a> Context<'a> {
             }
         }
 
-        // A package product built as a dynamic library rides in the bundle,
-        // where the link's `@executable_path/Frameworks` rpath finds it.
-        self.embed_dylibs(&dir)?;
+        // A package product built as a dynamic library rides in the app,
+        // where the link's `@executable_path/Frameworks` rpath finds it,
+        // and an extension's `@executable_path/../../Frameworks` finds the
+        // app's. Xcode embeds them in the app alone: VLC's resource bundles
+        // and extensions each carried a copy of VLCKit, 300 MB in all.
+        if package == PackageType::App {
+            self.embed_dylibs(&dir)?;
+        }
         let plist = self.bundle_plist(settings, work, package)?;
         write_plist(&dir.join("Info.plist"), plist)?;
 
