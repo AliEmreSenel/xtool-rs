@@ -1630,11 +1630,18 @@ impl<'a> Context<'a> {
             ) else {
                 continue;
             };
-            // A build before this one laid the directory down; take it away.
+            // A build before this one laid the directory down; take its
+            // links away. The framework's generated Swift header, which its
+            // own sources include by the module's name, lives there too and
+            // stays: removed, it is written again, and every source that
+            // includes it compiles again.
             let module = dir.join(module_name(&settings.product_name()));
-            if module.is_dir() {
-                std::fs::remove_dir_all(&module)?;
+            for entry in std::fs::read_dir(&module).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    std::fs::remove_file(entry.path())?;
+                }
             }
+            let _ = std::fs::remove_dir(&module);
         }
         Ok(())
     }
