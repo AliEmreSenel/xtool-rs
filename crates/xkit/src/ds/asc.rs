@@ -204,6 +204,7 @@ impl AscClient {
         body: Option<Json>,
     ) -> Result<Json> {
         let url = format!("{}{}", self.base(), path);
+        let requested = method;
         let (method, override_method, body) = match &self.mode {
             Mode::Key { .. } => (method.to_owned(), None, body),
             Mode::Session { team_id, .. } => {
@@ -251,12 +252,7 @@ impl AscClient {
                 body: text,
             });
         }
-        if method == "DELETE" && text.trim().is_empty() {
-            return Ok(Json::Null);
-        }
-        let value: Json = serde_json::from_str(&text).map_err(|e| {
-            Error::msg(format!("developer services returned non-JSON: {e}\n{text}"))
-        })?;
+        let value = success_body(requested, &text)?;
         if let Some(errors) = value.get("errors").and_then(Json::as_array) {
             let first = errors
                 .first()
@@ -593,6 +589,17 @@ impl AscClient {
     }
 }
 
+/// A successful reply's body. A `DELETE` answers with none - and a session
+/// sends its `DELETE` as a `POST`, so the verb asked for decides, not the
+/// one sent.
+fn success_body(requested: &str, text: &str) -> Result<Json> {
+    if requested == "DELETE" && text.trim().is_empty() {
+        return Ok(Json::Null);
+    }
+    serde_json::from_str(text)
+        .map_err(|e| Error::msg(format!("developer services returned non-JSON: {e}\n{text}")))
+}
+
 /// The session endpoint's request shape — upstream's
 /// `DeveloperAPIXcodeAuthMiddleware`: `GET` and `DELETE` are sent as `POST`
 /// carrying an override header, with the team added to the query and the whole
@@ -814,6 +821,21 @@ mod tests {
         assert_eq!(
             body.unwrap(),
             json!({ "urlEncodedQueryParams": "teamId=TEAM1234" })
+        );
+    }
+
+    /// A session's delete travels as a `POST` and is answered with no body:
+    /// that is the delete succeeding, not a reply xtool cannot read.
+    #[test]
+    fn a_tunnelled_delete_answered_with_nothing_succeeded() {
+        let (sent, _, _) = ds2_shape("DELETE", "", None, "TEAM1234").unwrap();
+        assert_eq!(sent, "POST");
+        assert_eq!(success_body("DELETE", "").unwrap(), Json::Null);
+        // Every other reply carries JSON.
+        assert!(success_body("POST", "").is_err());
+        assert_eq!(
+            success_body("GET", r#"{"data":[]}"#).unwrap(),
+            json!({ "data": [] })
         );
     }
 
