@@ -2,16 +2,24 @@
 //!
 //! xcodebuild compiles a target's `Assets.xcassets` into an `Assets.car`:
 //! a BOMStore the device's CoreUI reads. This module writes that file from
-//! the facts measured in Apple's own CoreUI-1007 catalogs — the `RATC`
-//! header stamp, the `tmfk` key-format list, the FACETKEYS name table, the
+//! the facts measured in Apple's own catalogs — the `RATC` header stamp,
+//! the `tmfk` key-format list, the FACETKEYS name table, the
 //! APPEARANCEKEYS appearance ids, the RENDITIONS tree of fixed u16 slot
 //! keys, the BITMAPKEYS bitmap index, and the payload stamps — on top of
 //! [`crate::car`]'s measured container layout.
 //!
+//! An iOS store is keyed the way UIKit asks, which is not the way a macOS
+//! store is: the key semantics, key format and appearance names below are
+//! those of catalogs Xcode 15 and 26 built for iOS. A store keyed as
+//! Xcode's own macOS catalogs are, with `NSAppearanceName` appearances,
+//! decodes through CoreUI's byte API, but UIKit's lookup finds nothing in
+//! it.
+//!
 //! The rendition key model, measured: KEYFORMAT lists the attribute ids a
-//! store keys with (`[7, 1, 2, 17, 10, 14, 12, 19, 18]`); a rendition key
-//! is one little-endian u16 per attribute, in that slot order. Attribute
-//! 17 is the name identifier, 12 the scale, 7 the appearance. FACETKEYS
+//! store keys with (`[7, 13, 12, 15, 16, 9, 24, 17, 1, 2]`); a rendition
+//! key is one little-endian u16 per attribute, in that slot order.
+//! Attribute 17 is the name identifier, 12 the scale, 15 the idiom, 24
+//! the display gamut, 7 the appearance. FACETKEYS
 //! maps the asset name to the key's attribute/value pairs, APPEARANCEKEYS maps
 //! an appearance's name to its u16 id. BITMAPKEYS maps an asset identifier
 //! to masks describing its available attribute values, including scales.
@@ -36,9 +44,11 @@ mod icons;
 mod raster;
 mod vector;
 
-/// The attribute ids of a 1007 store, in slot order, measured from
-/// Apple's `KEYFORMAT` block.
-pub const KEYFORMAT_ATTRS: [u32; 9] = [7, 1, 2, 17, 10, 14, 12, 19, 18];
+/// The attribute ids of an iOS store, in slot order, measured from the
+/// `KEYFORMAT` block of an Xcode 26 catalog for iOS: appearance,
+/// localization, scale, idiom, subtype, dimension 2, display gamut,
+/// identifier, element and part.
+pub const KEYFORMAT_ATTRS: [u32; 10] = [7, 13, 12, 15, 16, 9, 24, 17, 1, 2];
 /// The slot one attribute occupies in a rendition key.
 pub fn slot_of(attr: u32) -> usize {
     KEYFORMAT_ATTRS
@@ -52,21 +62,26 @@ pub fn slot_of(attr: u32) -> usize {
 pub const ATTR_IDENTIFIER: u32 = 17;
 pub const ATTR_SCALE: u32 = 12;
 pub const ATTR_APPEARANCE: u32 = 7;
+pub const ATTR_IDIOM: u32 = 15;
+pub const ATTR_GAMUT: u32 = 24;
 pub const TYPE_ATTRS: [(u32, u16); 2] = [(1, 85), (2, 181)];
 
-/// The appearances a 1007 store names, with the ids measured from Apple's
-/// APPEARANCEKEYS tree, in tree order.
-pub const APPEARANCES: [(&str, u16); 4] = [
-    ("NSAppearanceNameAccessibilityDarkAqua", 6),
-    ("NSAppearanceNameAccessibilitySystem", 3),
-    ("NSAppearanceNameDarkAqua", 1),
-    ("NSAppearanceNameSystem", 0),
+/// The appearances an iOS store names, with the ids measured from Apple's
+/// APPEARANCEKEYS tree, in tree order: the names of UIKit's traits.
+pub const APPEARANCES: [(&str, u16); 3] = [
+    ("UIAppearanceAny", 0),
+    ("UIAppearanceDark", 1),
+    ("UIAppearanceLight", 4),
 ];
 
 /// One rendition: a key's attribute values and its payload bytes.
 pub struct Rendition {
-    pub appearance: u16,
+    /// The appearance id, or `None` for an appearance the store does not
+    /// key (high contrast): such a rendition stays out of the store.
+    pub appearance: Option<u16>,
     pub scale: u16,
+    /// The display gamut: 0 for sRGB, 1 for Display P3.
+    pub gamut: u16,
     pub payload: Vec<u8>,
     /// Original image for standalone app-icon generation.
     pub source_png: Option<Vec<u8>>,
@@ -90,15 +105,41 @@ pub struct Compiled {
 }
 
 /// A rendition key: the slot array as measured, little-endian u16 per slot.
-pub fn rendition_key(appearance: u16, scale: u16, identifier: u16) -> Vec<u8> {
+pub fn rendition_key(
+    appearance: u16,
+    scale: u16,
+    idiom: u16,
+    gamut: u16,
+    identifier: u16,
+) -> Vec<u8> {
     let mut slots = [0u16; KEYFORMAT_ATTRS.len()];
     for (attr, value) in TYPE_ATTRS {
         slots[slot_of(attr)] = value;
     }
     slots[slot_of(ATTR_APPEARANCE)] = appearance;
     slots[slot_of(ATTR_SCALE)] = scale;
+    slots[slot_of(ATTR_IDIOM)] = idiom;
+    slots[slot_of(ATTR_GAMUT)] = gamut;
     slots[slot_of(ATTR_IDENTIFIER)] = identifier;
     slots.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// The identifier a rendition key carries.
+fn key_identifier(key: &[u8]) -> u16 {
+    let at = slot_of(ATTR_IDENTIFIER) * 2;
+    u16::from_le_bytes([key[at], key[at + 1]])
+}
+
+/// CoreUI's id of a Contents.json idiom, for the idioms an iOS device
+/// reads; another platform's image stays out of the store.
+pub fn idiom_id(idiom: &str) -> Option<u16> {
+    match idiom {
+        "universal" => Some(0),
+        "iphone" => Some(1),
+        "ipad" => Some(2),
+        "ios-marketing" => Some(6),
+        _ => None,
+    }
 }
 
 /// BITMAPKEYS is keyed by the asset identifier, in BOM's big-endian order.
@@ -107,7 +148,9 @@ pub fn bitmap_key(identifier: u16) -> u32 {
 }
 
 /// The `RATC` header, stamped as measured: version 1007, the CoreUI banner
-/// at 0x14, the writer's banner at 148, and the tail fields 2, 1, 1.
+/// at 0x14, the writer's banner at 148, and the tail fields: schema 2,
+/// color space 1, and key semantics 2, the value of every iOS catalog
+/// measured (Xcode's macOS catalogs carry 1).
 pub fn car_header() -> Vec<u8> {
     let mut h = vec![0u8; 436];
     h[..4].copy_from_slice(b"RATC");
@@ -120,7 +163,7 @@ pub fn car_header() -> Vec<u8> {
         148,
         "Xcode 27.1 (27A9272) via AssetCatalogAgent-AssetRuntime",
     );
-    for (at, v) in [(424, 2u32), (428, 1), (432, 1)] {
+    for (at, v) in [(424, 2u32), (428, 1), (432, 2)] {
         h[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
     h
@@ -157,40 +200,89 @@ pub fn keyformat() -> Vec<u8> {
     k
 }
 
-/// The ISTC payload of a color rendition: the 260-byte layout measured —
-/// the schema at 36, the asset name at 40, the metric fields from 168,
-/// the `RLOC` stamp at 212, and the tail bytes of Apple's own payload.
-pub fn istc_color(name: &str) -> Vec<u8> {
-    let mut p = vec![0u8; 260];
+/// The ISTC payload of a color rendition, its layout measured from an
+/// Xcode 26 catalog: layout 1009, blend and orientation metadata, then an
+/// `RLOC` record of the color space's id and the components as doubles.
+/// The color space ids, measured with Icon Composer's defaults: 1 sRGB,
+/// 2 gray gamma 2.2, 3 Display P3, 4 extended sRGB, 5 extended linear
+/// sRGB, 6 extended gray.
+pub fn istc_color(name: &str, space: u32, components: &[f64]) -> Vec<u8> {
+    let mut p = vec![0u8; 212];
     p[..4].copy_from_slice(b"ISTC");
     p[4..8].copy_from_slice(&1u32.to_le_bytes());
     p[36..40].copy_from_slice(&1009u32.to_le_bytes());
     copy_str(&mut p, 40, name);
+    let body = 16 + 8 * components.len() as u32;
     for (at, v) in [
         (168, 28u32),
         (172, 1),
         (176, 0),
-        (180, 48),
+        (180, body),
         (184, 1004),
         (188, 8),
         (192, 0),
         (196, 0),
         (200, 1006),
         (204, 4),
+        (208, 1),
     ] {
         p[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
-    p[212..216].copy_from_slice(b"RLOC");
-    for (at, v) in [(216, 1u32), (220, 4), (224, 4)] {
-        p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    p.extend(b"RLOC");
+    for v in [1, space, components.len() as u32] {
+        p.extend(v.to_le_bytes());
     }
-    p[255] = 0xa0;
-    p[256..260].copy_from_slice(&[0x99, 0x99, 0xb9, 0x3f]);
+    for c in components {
+        p.extend(c.to_le_bytes());
+    }
     p
 }
 
-/// Encode a PNG as a CoreUI bitmap rendition. Pixels are premultiplied BGRA;
-/// CELM compression 0 stores them losslessly without a platform codec.
+/// A colorset entry's color: CoreUI's id of its color space and its
+/// components, red, green, blue and alpha, or white and alpha. A system
+/// color the entry only names has no components here.
+fn color_of(item: &serde_json::Value) -> Option<(u32, Vec<f64>)> {
+    let color = item.get("color")?;
+    let components = color.get("components")?;
+    let space = match color.get("color-space").and_then(|v| v.as_str()) {
+        Some("gray-gamma-22") => 2,
+        Some("display-p3") => 3,
+        Some("extended-srgb") => 4,
+        Some("extended-linear-srgb") => 5,
+        Some("extended-gray") => 6,
+        _ => 1,
+    };
+    let get = |key: &str| components.get(key).and_then(component);
+    let alpha = get("alpha").unwrap_or(1.0);
+    let values = match get("white") {
+        Some(white) => vec![white, alpha],
+        None => vec![get("red")?, get("green")?, get("blue")?, alpha],
+    };
+    Some((space, values))
+}
+
+/// One Contents.json color component: a fraction ("0.500"), a byte
+/// ("128"), or a hexadecimal byte ("0x80").
+fn component(value: &serde_json::Value) -> Option<f64> {
+    if let Some(n) = value.as_f64() {
+        return Some(n);
+    }
+    let text = value.as_str()?.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u8::from_str_radix(hex, 16)
+            .ok()
+            .map(|b| f64::from(b) / 255.0);
+    }
+    let n: f64 = text.parse().ok()?;
+    Some(if text.contains('.') || n <= 1.0 {
+        n
+    } else {
+        n / 255.0
+    })
+}
+
+/// Encode a PNG as a CoreUI bitmap rendition. Pixels are premultiplied BGRA,
+/// stored by [`celm`].
 pub fn image_csi(name: &str, scale: u16, source: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(source));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -314,8 +406,9 @@ fn bitmap_list(keys: &[&[u8]]) -> Vec<u8> {
             mask |= 1u32.checked_shl(u32::from(value)).unwrap_or(u32::MAX);
         }
         // Appearance fallback is resolved by CoreUI, rather than rejected by
-        // this prefilter when only a default appearance is authored.
-        if matches!(token, 1 | 2 | 7 | 17 | 18) {
+        // this prefilter when only a default appearance is authored; the
+        // name and type slots are open, as measured.
+        if matches!(token, 1 | 2 | 7 | 17) {
             mask = u32::MAX;
         }
         data.extend(mask.to_le_bytes());
@@ -353,25 +446,42 @@ pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec
     names.dedup();
     let id_of = |name: &str| -> u16 { names.binary_search(&name).unwrap_or(0) as u16 + 1 };
 
-    // RENDITIONS: every rendition, keyed and sorted by its key bytes.
-    let mut renditions: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // RENDITIONS: every rendition, keyed and sorted by its key bytes. A
+    // key names one rendition: of the images one key would name - an app
+    // icon's sizes, which only the icon files tell apart - the largest
+    // stays.
+    let mut renditions: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
     for asset in assets {
         let id = id_of(&asset.name);
         for r in &asset.renditions {
-            renditions.push((
-                {
-                    let mut key = rendition_key(r.appearance, r.scale, id);
-                    if r.source_png.is_none() {
-                        let at = slot_of(2) * 2;
-                        key[at..at + 2].copy_from_slice(&217u16.to_le_bytes());
-                    }
-                    key
-                },
-                r.payload.clone(),
-            ));
+            let (Some(appearance), Some(idiom)) = (r.appearance, idiom_id(&r.idiom)) else {
+                continue;
+            };
+            let mut key = rendition_key(appearance, r.scale, idiom, r.gamut, id);
+            if r.source_png.is_none() {
+                let at = slot_of(2) * 2;
+                key[at..at + 2].copy_from_slice(&217u16.to_le_bytes());
+            }
+            let area = r
+                .source_png
+                .as_deref()
+                .filter(|png| png.len() >= 24)
+                .map(|png| {
+                    let side = |at: usize| {
+                        u64::from(u32::from_be_bytes(png[at..at + 4].try_into().unwrap()))
+                    };
+                    side(16) * side(20)
+                })
+                .unwrap_or(0);
+            renditions.push((key, r.payload.clone(), area));
         }
     }
-    renditions.sort_by(|a, b| a.0.cmp(&b.0));
+    renditions.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
+    renditions.dedup_by(|later, kept| later.0 == kept.0);
+    let renditions: Vec<(Vec<u8>, Vec<u8>)> = renditions
+        .into_iter()
+        .map(|(key, payload, _)| (key, payload))
+        .collect();
 
     let mut sb = StoreBuilder::new();
     let mut header = car_header();
@@ -440,7 +550,7 @@ pub fn build_store(assets: &[Asset], platform: &str, min_os: &str) -> Result<Vec
         let id = id_of(name);
         let keys: Vec<_> = renditions
             .iter()
-            .filter(|(key, _)| u16::from_le_bytes([key[6], key[7]]) == id)
+            .filter(|(key, _)| key_identifier(key) == id)
             .map(|(key, _)| key.as_slice())
             .collect();
         bitmaps.push((bitmap_key(id), bitmap_list(&keys)));
@@ -526,23 +636,11 @@ fn walk_group(dir: &Path, namespace: &str) -> Result<Vec<Asset>> {
         for item in list {
             let appearances = item.get("appearances").and_then(|v| v.as_array());
             let default_appearance = appearances.is_none_or(Vec::is_empty);
-            let appearance = appearances
-                .and_then(|list| {
-                    list.iter().find_map(|entry| {
-                        match (
-                            entry.get("appearance").and_then(|v| v.as_str()),
-                            entry.get("value").and_then(|v| v.as_str()),
-                        ) {
-                            (Some("luminosity"), Some("dark")) => Some(1),
-                            (Some("luminosity"), Some("light")) => Some(0),
-                            _ => entry
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .map(appearance_id),
-                        }
-                    })
-                })
-                .unwrap_or(0);
+            let appearance = appearance_of(appearances.map(Vec::as_slice).unwrap_or_default());
+            let gamut = match item.get("display-gamut").and_then(|v| v.as_str()) {
+                Some("display-P3") => 1,
+                _ => 0,
+            };
             let declared_scale = item.get("scale").and_then(|v| v.as_str()).map(parse_scale);
             let idiom = item
                 .get("idiom")
@@ -553,7 +651,16 @@ fn walk_group(dir: &Path, namespace: &str) -> Result<Vec<Asset>> {
             // payload, and the PNG it was built from.
             let mut images: Vec<(u16, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
             if is_color {
-                images.push((declared_scale.unwrap_or(1), istc_color(&name), None));
+                // A system color the entry names by reference has no
+                // components to store.
+                let Some((space, components)) = color_of(&item) else {
+                    continue;
+                };
+                images.push((
+                    declared_scale.unwrap_or(1),
+                    istc_color(&name, space, &components),
+                    None,
+                ));
             } else {
                 let Some(file) = item.get("filename").and_then(|v| v.as_str()) else {
                     continue;
@@ -591,6 +698,7 @@ fn walk_group(dir: &Path, namespace: &str) -> Result<Vec<Asset>> {
                 renditions.push(Rendition {
                     appearance,
                     scale,
+                    gamut,
                     payload,
                     source_png,
                     default_appearance,
@@ -610,27 +718,24 @@ fn walk_group(dir: &Path, namespace: &str) -> Result<Vec<Asset>> {
     Ok(assets)
 }
 
-/// The id of one appearance name, from the measured table; a name the
-/// table does not carry rides the default appearance.
-pub fn appearance_id(name: &str) -> u16 {
-    let want = format!("NSAppearanceName{}", cap(name));
-    APPEARANCES
-        .iter()
-        .find(|(n, _)| *n == want)
-        .map(|(_, id)| *id)
-        .unwrap_or(0)
-}
-
-fn cap(name: &str) -> String {
-    let mut out = String::new();
-    for word in name.split('-') {
-        let mut chars = word.chars();
-        if let Some(c) = chars.next() {
-            out.extend(c.to_uppercase());
-            out.push_str(chars.as_str());
-        }
+/// The appearance id a Contents.json entry's `appearances` key it with:
+/// the default with none, a luminosity's measured id, and `None` for a
+/// trait the store does not key, such as high contrast.
+pub fn appearance_of(appearances: &[serde_json::Value]) -> Option<u16> {
+    let mut id = 0;
+    for entry in appearances {
+        let name = match (
+            entry.get("appearance").and_then(|v| v.as_str()),
+            entry.get("value").and_then(|v| v.as_str()),
+        ) {
+            (Some("luminosity"), Some("any")) => "UIAppearanceAny",
+            (Some("luminosity"), Some("dark")) => "UIAppearanceDark",
+            (Some("luminosity"), Some("light")) => "UIAppearanceLight",
+            _ => return None,
+        };
+        id = APPEARANCES.iter().find(|(n, _)| *n == name)?.1;
     }
-    out
+    Some(id)
 }
 
 /// A Contents.json scale: "2x" is 2; a missing scale is 1.
@@ -702,7 +807,12 @@ pub fn run(args: &[String]) -> Result<()> {
         std::fs::write(&file, &car)
             .map_err(|e| Error::msg(format!("cannot write {}: {e}", file.display())))?;
     }
-    emit_bundle_images(bundle, &assets)?;
+    // `XTOOL_ACTOOL_LOOSE_IMAGES=0` leaves the images to the store alone,
+    // the way Xcode's bundle carries them: what checks UIKit finds them
+    // there.
+    if std::env::var_os("XTOOL_ACTOOL_LOOSE_IMAGES").is_none_or(|v| v != "0") {
+        emit_bundle_images(bundle, &assets)?;
+    }
 
     // The app icons: an icon set of a catalog, or an Icon Composer icon,
     // named for its folder. A catalog's set wins a name both carry: its
@@ -1500,7 +1610,7 @@ mod tests {
         let renditions = bom.records("RENDITIONS", true).unwrap();
         let shared = renditions
             .iter()
-            .find(|(key, _)| u16::from_le_bytes([key[6], key[7]]) == 3)
+            .find(|(key, _)| key_identifier(key) == 3)
             .expect("the shared name's rendition");
         assert!(
             csi_pixels(shared.1).ends_with(&[0, 0, b'A', 255]),
@@ -1627,7 +1737,7 @@ mod tests {
         // The rendition: the slot array's identifier, scale and type slots.
         let rends = bom.records("RENDITIONS", true).unwrap();
         assert_eq!(rends.len(), 1);
-        assert_eq!(rends[0].0, rendition_key(0, 1, 1));
+        assert_eq!(rends[0].0, rendition_key(0, 1, 0, 0, 1));
         assert_eq!(&rends[0].1[..4], b"ISTC");
         // The header stamp: the measured first bytes.
         assert_eq!(&bom.block("CARHEADER").unwrap().unwrap()[..4], b"RATC");
@@ -1635,7 +1745,7 @@ mod tests {
         assert_eq!(header.rendition_count as usize, rends.len());
         assert_eq!(header.schema_version, 2);
         assert_eq!(header.color_space_id, 1);
-        assert_eq!(header.key_semantics, 1);
+        assert_eq!(header.key_semantics, 2);
         assert!(header.version_string.starts_with("Xcode 27.1"));
         assert_eq!(bom.block("KEYFORMAT").unwrap().unwrap(), keyformat());
         // The store retiles byte for byte.
@@ -1649,33 +1759,57 @@ mod tests {
 
     #[test]
     fn the_istc_color_payload_matches_apples_measured_bytes() {
-        // The vibrantDividerColor payload, measured from a CoreUI-1007 store.
-        let want: Vec<u8> = {
-            let mut p = vec![0u8; 260];
+        // Two color renditions of an Xcode 26 catalog for iOS, byte for byte:
+        // a Display P3 color and an extended gray.
+        let measured = |name: &str, tail: &str| {
+            let mut p = vec![0u8; 168];
             p[..4].copy_from_slice(b"ISTC");
             p[4..8].copy_from_slice(&1u32.to_le_bytes());
             p[36..40].copy_from_slice(&1009u32.to_le_bytes());
-            p[40..59].copy_from_slice(b"vibrantDividerColor");
-            for (at, v) in [
-                (168, 28u32),
-                (172, 1),
-                (180, 48),
-                (184, 1004),
-                (188, 8),
-                (200, 1006),
-                (204, 4),
-            ] {
-                p[at..at + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            p[212..216].copy_from_slice(b"RLOC");
-            for (at, v) in [(216, 1u32), (220, 4), (224, 4)] {
-                p[at..at + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            p[255] = 0xa0;
-            p[256..260].copy_from_slice(&[0x99, 0x99, 0xb9, 0x3f]);
+            p[40..40 + name.len()].copy_from_slice(name.as_bytes());
+            p.extend(hex::decode(tail).unwrap());
             p
         };
-        assert_eq!(istc_color("vibrantDividerColor"), want);
+        let narrow = |v: f32| f64::from(v);
+        assert_eq!(
+            istc_color(
+                "AppIcon_Assets/Color-3",
+                3,
+                &[narrow(0.651), narrow(0.242), narrow(0.441), 1.0]
+            ),
+            measured(
+                "AppIcon_Assets/Color-3",
+                "1c000000010000000000000030000000ec030000080000000000000000000000ee0300000400000001000000524c4f4301000000030000000400000000000000fed4e43f00000020dbf9ce3f000000205839dc3f000000000000f03f"
+            )
+        );
+        assert_eq!(
+            istc_color("AppIcon_Assets/Color-1", 6, &[1.0, 1.0]),
+            measured(
+                "AppIcon_Assets/Color-1",
+                "1c000000010000000000000020000000ec030000080000000000000000000000ee0300000400000001000000524c4f43010000000600000002000000000000000000f03f000000000000f03f"
+            )
+        );
+    }
+
+    #[test]
+    fn a_colorset_entry_reads_its_space_and_components() {
+        let entry = |json: &str| color_of(&serde_json::from_str(json).unwrap());
+        assert_eq!(
+            entry(
+                r#"{"color":{"color-space":"display-p3","components":{"red":"0x33","green":"0.500","blue":"255","alpha":"1.000"}},"idiom":"universal"}"#
+            ),
+            Some((3, vec![0.2, 0.5, 1.0, 1.0]))
+        );
+        assert_eq!(
+            entry(
+                r#"{"color":{"color-space":"gray-gamma-22","components":{"white":"0.25","alpha":"0.5"}}}"#
+            ),
+            Some((2, vec![0.25, 0.5]))
+        );
+        assert_eq!(
+            entry(r#"{"color":{"platform":"ios","reference":"systemBlueColor"}}"#),
+            None
+        );
     }
 
     #[test]
@@ -1896,8 +2030,22 @@ mod tests {
     fn scales_and_appearances_parse_as_measured() {
         assert_eq!(parse_scale("2x"), 2);
         assert_eq!(parse_scale("3x"), 3);
-        assert_eq!(appearance_id("dark-aqua"), 1);
-        assert_eq!(appearance_id("light-aqua"), 0);
+        let traits = |json: &str| appearance_of(&serde_json::from_str::<Vec<_>>(json).unwrap());
+        assert_eq!(traits("[]"), Some(0));
+        assert_eq!(
+            traits(r#"[{"appearance":"luminosity","value":"dark"}]"#),
+            Some(1)
+        );
+        assert_eq!(
+            traits(r#"[{"appearance":"luminosity","value":"light"}]"#),
+            Some(4)
+        );
+        assert_eq!(
+            traits(r#"[{"appearance":"contrast","value":"high"}]"#),
+            None
+        );
+        assert_eq!(idiom_id("ipad"), Some(2));
+        assert_eq!(idiom_id("watch"), None);
         assert_eq!(bitmap_key(8180), 8180);
     }
 
@@ -2012,8 +2160,9 @@ mod tests {
             let expected_id = word as u16;
             assert_eq!(u32::from_le_bytes(list[..4].try_into().unwrap()), 1);
             assert!((1..=2).contains(&expected_id));
-            assert_eq!(u32::from_le_bytes(list[8..12].try_into().unwrap()), 40);
-            assert_eq!(u32::from_le_bytes(list[12..16].try_into().unwrap()), 9);
+            // Apple's iOS header: 44 bytes of masks, one per key attribute.
+            assert_eq!(u32::from_le_bytes(list[8..12].try_into().unwrap()), 44);
+            assert_eq!(u32::from_le_bytes(list[12..16].try_into().unwrap()), 10);
             let appearance = 16 + slot_of(7) * 4;
             assert_eq!(
                 u32::from_le_bytes(list[appearance..appearance + 4].try_into().unwrap()),
