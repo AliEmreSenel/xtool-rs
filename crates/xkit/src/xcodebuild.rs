@@ -3476,11 +3476,13 @@ impl<'a> Context<'a> {
             }
         }
 
-        // Signing reads the entitlements from the bundle, under the name Xcode uses.
-        if let Some(path) = settings.entitlements() {
-            std::fs::copy(&path, dir.join(format!("{executable}.entitlements"))).map_err(|e| {
-                Error::msg(format!("cannot read entitlements {}: {e}", path.display()))
-            })?;
+        // Signing reads the entitlements from the bundle, under the name Xcode
+        // uses. Xcode expands the build settings the file names - an app
+        // group spelled `$(PRODUCT_APP_GROUP_IDENTIFIER)` - as it does an
+        // Info.plist's.
+        if let Some(entitlements) = target_entitlements(settings)? {
+            Value::Dictionary(entitlements)
+                .to_file_xml(dir.join(format!("{executable}.entitlements")))?;
         }
 
         let app = AppBundle {
@@ -6204,6 +6206,18 @@ pub fn app_info_plist(
     };
     finish_plist(&mut plist, settings, icon, icon_file, PackageType::App)?;
     Ok(plist)
+}
+
+/// The entitlements a target's `CODE_SIGN_ENTITLEMENTS` file declares, its
+/// `$(VAR)` settings expanded as Xcode's entitlements processing expands
+/// them. `None` for a target that names no file.
+pub fn target_entitlements(settings: &Settings) -> Result<Option<Dictionary>> {
+    let Some(path) = settings.entitlements() else {
+        return Ok(None);
+    };
+    let mut entitlements = read_plist_file(&path)?;
+    expand_values(&mut entitlements, &|text| settings.expand(text, 0));
+    Ok(Some(entitlements))
 }
 
 fn read_plist_file(path: &Path) -> Result<Dictionary> {

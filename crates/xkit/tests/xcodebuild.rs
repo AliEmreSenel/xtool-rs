@@ -58,6 +58,63 @@ fn the_bundle_plist_is_the_projects_own_expanded() {
     assert!(plist.contains_key("UILaunchScreen"));
 }
 
+/// An entitlements file that names its app group by a build setting, as
+/// iSH's `$(PRODUCT_APP_GROUP_IDENTIFIER)` - itself
+/// `group.$(ROOT_BUNDLE_IDENTIFIER)` - does, is signed with the group the
+/// settings spell, as Xcode signs it: the portal refuses a group named
+/// `$(...)`.
+#[test]
+fn the_entitlements_are_the_projects_own_expanded() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("App")).unwrap();
+    std::fs::copy(
+        fixture().parent().unwrap().join("App/Info.plist"),
+        root.join("App/Info.plist"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("App/BuildTest.entitlements"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(PRODUCT_APP_GROUP_IDENTIFIER)</string>
+	</array>
+</dict>
+</plist>
+"#,
+    )
+    .unwrap();
+    let project_dir = root.join("BuildTest.xcodeproj");
+    std::fs::create_dir(&project_dir).unwrap();
+    let text = std::fs::read_to_string(fixture().join("project.pbxproj"))
+        .unwrap()
+        .replace(
+            "PRODUCT_NAME = BuildTest;",
+            "PRODUCT_NAME = BuildTest; CODE_SIGN_ENTITLEMENTS = App/BuildTest.entitlements; \
+             ROOT_BUNDLE_IDENTIFIER = dev.xtool; \
+             PRODUCT_APP_GROUP_IDENTIFIER = \"group.$(ROOT_BUNDLE_IDENTIFIER)\";",
+        );
+    std::fs::write(project_dir.join("project.pbxproj"), text).unwrap();
+    let project = pbxproj::Project::open(&project_dir).unwrap();
+    let settings = project
+        .app_target()
+        .unwrap()
+        .settings(Some("Debug"), None)
+        .unwrap();
+
+    let entitlements = xcodebuild::target_entitlements(&settings)
+        .unwrap()
+        .expect("the target names an entitlements file");
+    assert_eq!(
+        entitlements["com.apple.security.application-groups"],
+        plist::Value::Array(vec!["group.dev.xtool".into()])
+    );
+}
+
 /// The pipeline end to end: compile, link and bundle a Swift app for arm64 iOS
 /// with the toolchain and Darwin SDK `xtool setup` reports. Cold, this builds
 /// the SDK's Swift interfaces first, which takes minutes. It runs on every
