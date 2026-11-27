@@ -344,12 +344,30 @@ fn parse_xml(path: &Path) -> Result<El> {
             _ => {}
         }
     }
-    root.ok_or_else(|| {
+    let mut root = root.ok_or_else(|| {
         Error::msg(format!(
             "{} is not an interface document: it has no element",
             path.display()
         ))
-    })
+    })?;
+    name_content_views(&mut root, &mut 0);
+    Ok(root)
+}
+
+/// An id for each cell content view the document left without one. A xib
+/// saved by Xcode 9 writes a collection view cell's content view as
+/// `<view key="contentView">` with no id, as VLC's `VLCLabelCell.xib` does;
+/// without one it is no object of the nib, and the label inside it hangs
+/// from nothing, freed once the nib loads, its weak outlet nil.
+fn name_content_views(el: &mut El, count: &mut usize) {
+    if el.attr("key") == Some("contentView") && el.id().is_none() {
+        el.attrs
+            .push(("id".into(), format!("xtool-contentView-{count}")));
+        *count += 1;
+    }
+    for child in &mut el.children {
+        name_content_views(child, count);
+    }
 }
 
 fn name(e: &quick_xml::events::BytesStart) -> String {
@@ -856,6 +874,89 @@ mod tests {
         assert_eq!(
             get(recognizers, "addsContentToExistingCollection"),
             nib::Value::Bool(true)
+        );
+    }
+
+    /// VLC's `VLCLabelCell.xib`, saved by Xcode 9: the cell's content view
+    /// carries no id. The content view is the cell's first subview and its
+    /// `UIContentView`, and the label is the content view's subview, held
+    /// there when the nib has loaded and its weak outlet reads it.
+    #[test]
+    fn a_cells_content_view_holds_its_subviews() {
+        let dir = dir("cell-content");
+        let input = dir.join("LabelCell.xib");
+        std::fs::write(
+            &input,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1"/>
+        <collectionViewCell reuseIdentifier="LabelCell" id="2CI-9N-dP3">
+            <rect key="frame" x="0.0" y="0.0" width="74" height="70"/>
+            <view key="contentView" opaque="NO" clipsSubviews="YES">
+                <rect key="frame" x="0.0" y="0.0" width="74" height="70"/>
+                <subviews>
+                    <label text="Label" id="rwk-fy-4KB">
+                        <rect key="frame" x="0.0" y="25" width="74" height="20"/>
+                    </label>
+                </subviews>
+            </view>
+            <connections>
+                <outlet property="iconLabel" destination="rwk-fy-4KB" id="76s-nG-weE"/>
+            </connections>
+        </collectionViewCell>
+    </objects>
+</document>
+"#,
+        )
+        .expect("write");
+        let out = dir.join("LabelCell.nib");
+        run(&s(&[
+            "--compile",
+            out.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ]))
+        .expect("compiles");
+        let archive = nib::Archive::read(&std::fs::read(&out).expect("nib")).expect("reads");
+        let records = archive.records().unwrap();
+        let get = |record: &nib::Object, key: &str| {
+            record
+                .properties
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("{} has no {key}", record.class))
+        };
+        let subviews = |record: &nib::Object| -> Vec<u32> {
+            let nib::Value::Reference(array) = get(record, "UISubviews") else {
+                panic!("the subviews are not a reference");
+            };
+            records[array as usize]
+                .properties
+                .iter()
+                .filter_map(|(_, v)| match v {
+                    nib::Value::Reference(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let cell = records
+            .iter()
+            .find(|r| r.class == "UICollectionViewCell")
+            .expect("the cell");
+        let nib::Value::Reference(content) = get(cell, "UIContentView") else {
+            panic!("the content view is not a reference");
+        };
+        assert_eq!(subviews(cell), [content]);
+        let content = &records[content as usize];
+        assert_eq!(content.class, "UIView");
+        let [label] = subviews(content)[..] else {
+            panic!("the content view holds one subview");
+        };
+        assert_eq!(records[label as usize].class, "UILabel");
+        assert_eq!(
+            archive.string(&get(cell, "UIReuseIdentifier")),
+            Some("LabelCell")
         );
     }
 

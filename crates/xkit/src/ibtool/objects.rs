@@ -324,10 +324,21 @@ impl<'a> Graph<'a> {
                 put!("UIBounds", data(&[0., 0., w, h]));
                 put!("UICenter", data(&[x + w / 2., y + h / 2.]));
             }
-            let subviews = el
-                .items("subviews")
-                .filter_map(|c| c.id().and_then(|id| self.id(id)))
-                .collect::<Vec<_>>();
+            // A cell's content view is a keyed child, not one of its
+            // `<subviews>`: it is the cell's first subview, the one the
+            // cell's own views hang from, and the cell's `UIContentView`.
+            let content = match el.name.as_str() {
+                "tableViewCell" | "collectionViewCell" => self.child_ref(el, "contentView"),
+                _ => None,
+            };
+            let mut subviews = Vec::new();
+            if let Some(V::Reference(id)) = &content {
+                subviews.push(*id);
+            }
+            subviews.extend(
+                el.items("subviews")
+                    .filter_map(|c| c.id().and_then(|id| self.id(id))),
+            );
             if !subviews.is_empty() {
                 let mut array = array(subviews.clone());
                 array.class = "NSMutableArray".into();
@@ -335,6 +346,12 @@ impl<'a> Graph<'a> {
                 if el.name == "stackView" {
                     put!("UIStackViewArrangedSubviews", self.list(subviews));
                 }
+            }
+            if let Some(content) = content {
+                put!("UIContentView", content);
+            }
+            if let Some(identifier) = el.attr("reuseIdentifier") {
+                put!("UIReuseIdentifier", V::String(identifier.into()));
             }
             let constraints = el
                 .items("constraints")
