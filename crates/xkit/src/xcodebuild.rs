@@ -1286,6 +1286,8 @@ struct Context<'a> {
     /// The `/usr` overlay scripts see macOS's tool paths through, made the
     /// first time a script runs; `None` inside on a host that cannot.
     mac_paths: Option<Option<crate::macpaths::MacPaths>>,
+    /// Each package reference's root, once it is checked out at its pin.
+    package_roots: BTreeMap<String, PathBuf>,
 }
 
 impl<'a> Context<'a> {
@@ -1376,6 +1378,7 @@ impl<'a> Context<'a> {
             built: Built::new(),
             scripts: 0,
             mac_paths: None,
+            package_roots: BTreeMap::new(),
             configuration: request.configuration.clone(),
         };
         context.register(request.target.project());
@@ -2990,6 +2993,17 @@ impl<'a> Context<'a> {
     /// SourcePackages and checked out to the commit its pins and requirement
     /// name. A local reference is the directory it names.
     fn package_root(&mut self, id: &str) -> Result<PathBuf> {
+        // A package is checked out at its pin once a build: every target
+        // that links one of its products asks for the same root.
+        if let Some(root) = self.package_roots.get(id) {
+            return Ok(root.clone());
+        }
+        let root = self.check_out_package(id)?;
+        self.package_roots.insert(id.to_owned(), root.clone());
+        Ok(root)
+    }
+
+    fn check_out_package(&mut self, id: &str) -> Result<PathBuf> {
         let Some(package) = self.root.package_reference(id) else {
             return Err(Error::msg(format!("package reference {id} is missing")));
         };
