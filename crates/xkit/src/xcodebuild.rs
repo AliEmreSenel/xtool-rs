@@ -4176,7 +4176,13 @@ fi
         work: &Path,
     ) -> Result<()> {
         let mut catalogs: Vec<PathBuf> = Vec::new();
+        // The target's own Info.plist is processed into the bundle, never
+        // copied: Xcode warns of one in the resources phase and leaves it out.
+        let info_plist = settings.info_plist();
         for resource in target.resources(settings) {
+            if info_plist.as_ref() == Some(&resource.path) {
+                continue;
+            }
             match resource.kind {
                 FileType::AssetCatalog => catalogs.push(resource.path.clone()),
                 // An interface is compiled by ibtool: a xib becomes a
