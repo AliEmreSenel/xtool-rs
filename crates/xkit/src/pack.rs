@@ -135,6 +135,10 @@ pub struct AppInfo<'a> {
     pub build: &'a str,
     pub min_os: &'a str,
     pub icon: Option<&'a str>,
+    /// The project's own Info.plist (`infoPath`), which Xcode treats as the
+    /// source: its keys win, after build settings like
+    /// `$(PRODUCT_BUNDLE_IDENTIFIER)` are expanded.
+    pub info_path: Option<&'a str>,
 }
 
 /// Generate the Info.plist for an iOS app bundle.
@@ -177,6 +181,75 @@ pub fn info_plist(info: &AppInfo) -> Value {
             icon_keys(d, icon, icon);
         }
     })
+}
+
+/// The app's Info.plist as Xcode builds it: the generated keys, overlaid
+/// with the project's own plist (if any) after build-setting expansion.
+pub fn app_info_plist(info: &AppInfo) -> Result<Value> {
+    let mut plist = info_plist(info);
+    let Some(path) = info.info_path else { return Ok(plist) };
+    let user = plist::Value::from_file(path)
+        .map_err(|e| Error::msg(format!("cannot read Info.plist {path}: {e}")))?
+        .into_dictionary()
+        .ok_or_else(|| Error::msg(format!("{path} is not a plist dictionary")))?;
+    let settings = [
+        ("PRODUCT_BUNDLE_IDENTIFIER", info.bundle_id),
+        ("PRODUCT_NAME", info.name),
+        ("PRODUCT_MODULE_NAME", info.name),
+        ("TARGET_NAME", info.name),
+        ("EXECUTABLE_NAME", info.executable),
+        ("DEVELOPMENT_LANGUAGE", "en"),
+        ("MARKETING_VERSION", info.version),
+        ("CURRENT_PROJECT_VERSION", info.build),
+        ("IPHONEOS_DEPLOYMENT_TARGET", info.min_os),
+        ("PRODUCT_BUNDLE_PACKAGE_TYPE", "APPL"),
+    ];
+    let generated = plist.as_dictionary_mut().expect("generated plist is a dictionary");
+    for (key, value) in user {
+        generated.insert(key, expand_settings(value, &settings));
+    }
+    Ok(plist)
+}
+
+/// Replace `$(NAME)` and `${NAME}` (also `$(NAME:modifier)`, modifier
+/// ignored) in every string of `value`; unknown settings become empty, as
+/// in Xcode.
+fn expand_settings(value: Value, settings: &[(&str, &str)]) -> Value {
+    match value {
+        Value::String(s) => Value::String(expand_str(&s, settings)),
+        Value::Array(a) => Value::Array(a.into_iter().map(|v| expand_settings(v, settings)).collect()),
+        Value::Dictionary(d) => {
+            Value::Dictionary(d.into_iter().map(|(k, v)| (k, expand_settings(v, settings))).collect())
+        }
+        other => other,
+    }
+}
+
+fn expand_str(s: &str, settings: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        let close = match tail.chars().next() {
+            Some('(') => ')',
+            Some('{') => '}',
+            _ => {
+                out.push('$');
+                rest = tail;
+                continue;
+            }
+        };
+        let Some(end) = tail.find(close) else {
+            out.push_str(&rest[i..]);
+            return out;
+        };
+        let name = tail[1..end].split(':').next().unwrap_or("");
+        out.push_str(settings.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap_or(""));
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn insert(d: &mut Dictionary, key: &str, value: impl Into<Value>) {
@@ -231,7 +304,7 @@ pub fn assemble_app(
     std::fs::copy(binary, &executable)?;
     set_executable(&executable)?;
 
-    info_plist(info).to_file_xml(dir.join("Info.plist"))?;
+    app_info_plist(info)?.to_file_xml(dir.join("Info.plist"))?;
 
     // The icon is written from the resource list once, by name, and must not be
     // copied a second time as a plain resource.

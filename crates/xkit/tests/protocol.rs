@@ -186,6 +186,7 @@ fn info_plist_carries_what_ios_needs_to_launch_the_app() {
         build: "7",
         min_os: "16.0",
         icon: Some("AppIcon"),
+        info_path: None,
     });
     let dict = plist.as_dictionary().unwrap();
     assert_eq!(dict.str("CFBundleIdentifier"), Some("com.example.Hello"));
@@ -206,6 +207,52 @@ fn info_plist_carries_what_ios_needs_to_launch_the_app() {
 }
 
 #[test]
+fn app_info_path_is_the_source_like_in_xcode() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = root.join("Hello");
+    std::fs::write(&binary, b"\xcf\xfa\xed\xfe fake mach-o").unwrap();
+    let user = root.join("Info.plist");
+    std::fs::write(
+        &user,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>NSCameraUsageDescription</key><string>Scan codes in $(PRODUCT_NAME).</string>
+<key>NSBonjourServices</key><array><string>_hello._udp</string></array>
+<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+<key>CFBundleShortVersionString</key><string>2.5</string>
+<key>Unknown</key><string>a${NOT_A_SETTING}b</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    let info = AppInfo {
+        bundle_id: "com.example.Hello",
+        name: "Hello",
+        executable: "Hello",
+        version: "1.0",
+        build: "7",
+        min_os: "16.0",
+        icon: None,
+        info_path: Some(user.to_str().unwrap()),
+    };
+    let app = pack::assemble_app(&root.join("out"), "Hello", &binary, &info, &[], &[], &[]).unwrap();
+    let plist = Value::from_file(app.dir.join("Info.plist")).unwrap().into_dictionary().unwrap();
+    let get = |k: &str| plist.get(k).and_then(|v| v.as_string()).map(str::to_owned);
+    // The project's keys are there, with build settings expanded...
+    assert_eq!(get("NSCameraUsageDescription").as_deref(), Some("Scan codes in Hello."));
+    assert!(plist.get("NSBonjourServices").and_then(|v| v.as_array()).is_some());
+    assert_eq!(get("CFBundleIdentifier").as_deref(), Some("com.example.Hello"));
+    assert_eq!(get("Unknown").as_deref(), Some("ab"));
+    // ...its values win over generated ones...
+    assert_eq!(get("CFBundleShortVersionString").as_deref(), Some("2.5"));
+    // ...and what it leaves out is still generated.
+    assert_eq!(get("CFBundleExecutable").as_deref(), Some("Hello"));
+    assert_eq!(get("CFBundleVersion").as_deref(), Some("7"));
+    assert!(plist.get("UILaunchScreen").is_some());
+}
+
+#[test]
 fn app_bundle_is_assembled_and_zipped_like_an_ipa() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -222,6 +269,7 @@ fn app_bundle_is_assembled_and_zipped_like_an_ipa() {
         build: "1",
         min_os: "16.0",
         icon: Some("AppIcon60x60"),
+        info_path: None,
     };
     let app = pack::assemble_app(
         &root.join("out"),
@@ -838,6 +886,7 @@ fn frameworks_are_packaged_into_the_frameworks_directory() {
         build: "1",
         min_os: "16.0",
         icon: None,
+        info_path: None,
     };
     let app = pack::assemble_app(
         &root.join("out"),
@@ -1464,6 +1513,7 @@ fn an_app_extension_becomes_a_plug_in_under_the_app_id() {
         build: "7",
         min_os: "17.0",
         icon: None,
+        info_path: None,
     };
     let app = pack::assemble_app(
         &root.join("out"),

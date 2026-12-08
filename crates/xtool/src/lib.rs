@@ -1493,6 +1493,7 @@ async fn build_app(
         build: &build,
         min_os: &target.min_os,
         icon: target.schema.icon_path.as_deref(),
+        info_path: target.schema.info_path.as_deref(),
     };
     // App extensions are built the same way and land in PlugIns/, each with its
     // own bundle ID, Info.plist and entitlements.
