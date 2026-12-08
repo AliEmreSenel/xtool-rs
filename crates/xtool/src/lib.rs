@@ -1561,8 +1561,51 @@ fn stage_ipa(app_dir: &Path) -> Result<PathBuf> {
 
 /// Sign a built bundle with the profile and identity that cover it, pulling the
 /// profiles from the developer account the caller signed in to.
+/// Profiles downloaded before, kept like Xcode keeps them, so signing again
+/// needs no round trip to Apple while one still fits and has time left.
+fn profile_cache() -> Option<std::path::PathBuf> {
+    xkit::paths::cache().ok().map(|d| d.join("profiles"))
+}
+
+fn cached_profiles(min_left_secs: i64) -> Vec<model::Mobileprovision> {
+    let Some(dir) = profile_cache() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "mobileprovision"))
+        .filter_map(|e| model::Mobileprovision::from_path(&e.path()).ok())
+        .filter(|p| !p.is_expired(now + min_left_secs))
+        .collect()
+}
+
+fn remember_profiles(profiles: &[model::Mobileprovision]) {
+    let Some(dir) = profile_cache() else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for profile in profiles {
+        let _ = std::fs::write(dir.join(format!("{}.mobileprovision", profile.uuid())), profile.der());
+    }
+}
+
 async fn sign_the_app(app_dir: &Path, _bundle_id: &str, udid: Option<&str>) -> Result<()> {
     let token = ds::AuthToken::require()?;
+    let identities = sign::load_identities();
+    // A cached profile that still covers this app, device and identity (with
+    // an hour to spare) signs it without asking Apple again.
+    let cached = cached_profiles(3600);
+    if !cached.is_empty() {
+        if let Ok(selection) = sign::select_bundle_tree(app_dir, &token.identity_id(), udid, &cached, &identities) {
+            sign::sign_app(app_dir, &selection, true)?;
+            print_signed(app_dir, &selection);
+            println!("(reused a cached profile; no request to Apple)");
+            return Ok(());
+        }
+    }
     let client = ds::AscClient::from_token(&token)?;
     let mut profiles = Vec::new();
     for profile in client.profiles().await? {
@@ -1572,7 +1615,7 @@ async fn sign_the_app(app_dir: &Path, _bundle_id: &str, udid: Option<&str>) -> R
             Err(e) => println!("note: skipping profile `{}`: {e}", profile.name),
         }
     }
-    let identities = sign::load_identities();
+    remember_profiles(&profiles);
     // Debug signing, because a signed app that a debugger cannot attach to is
     // useless for `dev run`; distribution signing is a release-build concern.
     let selection =
