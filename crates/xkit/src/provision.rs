@@ -626,6 +626,30 @@ pub async fn provision_app(
     Ok((identity, app.expect("the app bundle is always provisioned")))
 }
 
+/// Give a bundle's Info.plist the id it is signed under. Identifiers iOS
+/// checks against the bundle id move with it: background task ids must
+/// start with the bundle id, so `com.example.app.refresh` becomes
+/// `XTL-<team>.com.example.app.refresh` and iOS still accepts them.
+pub fn rename_bundle(info: &mut plist::Dictionary, bundle_id: &str) {
+    let old = info.get("CFBundleIdentifier").and_then(Value::as_string).map(str::to_owned);
+    info.insert("CFBundleIdentifier".to_owned(), Value::from(bundle_id));
+    let Some(old) = old.filter(|old| old != bundle_id) else {
+        return;
+    };
+    if let Some(Value::Array(ids)) = info.get_mut("BGTaskSchedulerPermittedIdentifiers") {
+        for id in ids.iter_mut() {
+            let renamed = id
+                .as_string()
+                .and_then(|text| text.strip_prefix(old.as_str()))
+                .filter(|rest| rest.starts_with('.'))
+                .map(|rest| format!("{bundle_id}{rest}"));
+            if let Some(renamed) = renamed {
+                *id = Value::from(renamed);
+            }
+        }
+    }
+}
+
 /// Point a bundle at the id it was issued and carry its profile inside it, the way
 /// Xcode's bundles do.
 pub fn retarget_bundle(dir: &Path, provisioned: &Provisioned) -> Result<()> {
@@ -635,10 +659,7 @@ pub fn retarget_bundle(dir: &Path, provisioned: &Provisioned) -> Result<()> {
     let dict = value
         .as_dictionary_mut()
         .ok_or_else(|| Error::msg(format!("{} is not a plist dictionary", path.display())))?;
-    dict.insert(
-        "CFBundleIdentifier".to_owned(),
-        Value::from(provisioned.bundle_id.as_str()),
-    );
+    rename_bundle(dict, &provisioned.bundle_id);
     value.to_file_xml(&path)?;
     std::fs::write(
         dir.join("embedded.mobileprovision"),

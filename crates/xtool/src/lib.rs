@@ -333,6 +333,17 @@ enum Command {
         #[arg(long)]
         grep: Option<String>,
     },
+    /// List or read files in an app's data container (development builds)
+    Container {
+        #[command(flatten)]
+        conn: Connection,
+        /// The app's bundle id, as `xtool apps` prints it
+        bundle_id: String,
+        /// A path inside the container: a directory is listed recursively,
+        /// a file is printed
+        #[arg(default_value = "/")]
+        path: String,
+    },
     /// Ask the device for its developer tunnel and print its parameters
     Tunnel {
         #[command(flatten)]
@@ -785,6 +796,11 @@ pub async fn run() -> Result<()> {
         } => launch(bundle_id, args, conn, console).await,
         Command::Apps { conn } => apps(conn).await,
         Command::Logs { conn, grep } => logs(conn, grep).await,
+        Command::Container {
+            conn,
+            bundle_id,
+            path,
+        } => container(conn, bundle_id, path).await,
         Command::Tunnel { conn } => tunnel(conn).await,
         Command::Rsd { conn } => rsd(conn).await,
         Command::Crash { cmd } => crash(cmd).await,
@@ -2774,6 +2790,44 @@ async fn logs(conn: Connection, grep: Option<String>) -> Result<()> {
                     pending.push(byte);
                 }
             }
+        }
+    })
+    .await
+}
+
+/// Walk an app's data container: list a directory tree with sizes, or print
+/// one file to stdout.
+async fn container(conn: Connection, bundle_id: String, path: String) -> Result<()> {
+    on_device(move || {
+        use std::io::Write;
+        let mut client = mobdev::Lockdown::connect(conn.udid.as_deref())?;
+        let mut arrest = mobdev::services::HouseArrest::start(&mut client)?;
+        let mut afc = arrest.vend_container(&bundle_id)?;
+        fn walk<S: std::io::Read + std::io::Write>(
+            afc: &mut mobdev::afc::Afc<S>,
+            dir: &str,
+        ) -> XResult<()> {
+            for name in afc.list_dir(dir)? {
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let path = format!("{}/{name}", dir.trim_end_matches('/'));
+                match afc.list_dir(&path) {
+                    Ok(_) => {
+                        println!("{path}/");
+                        walk(afc, &path)?;
+                    }
+                    Err(_) => println!("{path}  {}", afc.file_size(&path).unwrap_or(0)),
+                }
+            }
+            Ok(())
+        }
+        if afc.list_dir(&path).is_ok() {
+            walk(&mut afc, &path)
+        } else {
+            let bytes = afc.read_file(&path)?;
+            std::io::stdout().write_all(&bytes)?;
+            Ok(())
         }
     })
     .await

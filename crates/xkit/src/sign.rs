@@ -93,6 +93,14 @@ pub fn select_bundle_tree(
             Ok(selection) => (original, selection),
             Err(_) => (issued.clone(), select(&issued, udid, profiles, identities)?),
         };
+        // A profile cached before the bundle asked for an app group would sign
+        // it without one, and the app would find no shared container. Only
+        // provisioning can register the group, so do not reuse such a profile.
+        if let Some(missing) = ungranted_group(dir, &selection.profile)? {
+            return Err(Error::NoIdentity(format!(
+                "the profile for {id} does not grant app group `{missing}`"
+            )));
+        }
         planned.push((dir.to_owned(), id, selection));
         for subdir in CODE_DIRS {
             let path = dir.join(subdir);
@@ -123,9 +131,11 @@ pub fn select_bundle_tree(
     )?;
     for (dir, id, selection) in &planned {
         let mut info = Value::from_file(dir.join("Info.plist"))?;
-        info.as_dictionary_mut()
-            .ok_or_else(|| Error::msg("bundle Info.plist is not a dictionary"))?
-            .insert("CFBundleIdentifier".into(), Value::from(id.as_str()));
+        crate::provision::rename_bundle(
+            info.as_dictionary_mut()
+                .ok_or_else(|| Error::msg("bundle Info.plist is not a dictionary"))?,
+            id,
+        );
         info.to_file_xml(dir.join("Info.plist"))?;
         std::fs::write(
             dir.join("embedded.mobileprovision"),
@@ -324,6 +334,20 @@ fn granted(mut wanted: Dictionary, profile: &Dictionary, bundle_id: &str) -> Dic
         });
     }
     wanted
+}
+
+/// An app group the bundle's entitlements file asks for that `profile` does
+/// not grant, under its own id or the one provisioning issued for it.
+fn ungranted_group(dir: &Path, profile: &Mobileprovision) -> Result<Option<String>> {
+    let Some(wanted) = declared_entitlements(dir)? else {
+        return Ok(None);
+    };
+    let entitlements = profile.entitlements();
+    let issued = string_array(entitlements.get(crate::provision::APP_GROUPS));
+    Ok(string_array(wanted.get(crate::provision::APP_GROUPS))
+        .into_iter()
+        .find(|id| issued_group(&issued, id).is_none())
+        .map(str::to_owned))
 }
 
 /// The group of `issued` that `id` stands for: itself, or the group

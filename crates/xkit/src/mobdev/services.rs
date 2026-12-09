@@ -856,9 +856,19 @@ impl HouseArrest {
 
     /// `VendDocuments` for one app: the device hands back an AFC stream.
     pub fn vend_documents(&mut self, bundle_id: &str) -> Result<super::afc::Afc<Stream>> {
+        self.vend("VendDocuments", bundle_id)
+    }
+
+    /// `VendContainer`: the app's whole data container (Documents, Library,
+    /// tmp). The device grants it only for apps signed for development.
+    pub fn vend_container(&mut self, bundle_id: &str) -> Result<super::afc::Afc<Stream>> {
+        self.vend("VendContainer", bundle_id)
+    }
+
+    fn vend(&mut self, command: &str, bundle_id: &str) -> Result<super::afc::Afc<Stream>> {
         self.stream
             .send_plist(&Value::Dictionary(plistx::dict_of(|d| {
-                d.insert("Command".into(), Value::from("VendDocuments"));
+                d.insert("Command".into(), Value::from(command));
                 d.insert("Identifier".into(), Value::from(bundle_id));
             })))?;
         let reply = self.stream.recv_plist()?;

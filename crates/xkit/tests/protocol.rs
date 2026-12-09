@@ -2107,3 +2107,75 @@ fn a_32_bit_images_cms_signs_its_directory_with_sha1() {
         )
         .expect("the SHA-1 code directory verifies against the signing certificate");
 }
+
+/// A cached profile is reused only when it grants the app groups the bundle
+/// asks for; otherwise selection fails, so signing provisions the group
+/// instead of signing the app without its shared container.
+#[test]
+fn a_cached_profile_without_the_bundles_app_group_is_not_reused() {
+    let (cert_pem, key_pem) = self_signed_identity();
+    let certificate = Certificate::from_pem(&cert_pem).unwrap();
+    let der = test_profile(certificate.der(), &key_pem);
+    let identities = [sign::Identity {
+        team_id: "TEAMID1234".into(),
+        certificate,
+        key_pem,
+    }];
+    let bundle = |group: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("App.app");
+        write_bundle(&app, "com.example.app", "App");
+        std::fs::write(
+            app.join("App.entitlements"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.application-groups</key>
+<array><string>{group}</string></array>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+        (dir, app)
+    };
+    let profiles = || vec![Mobileprovision::from_der(&der).unwrap()];
+
+    let (_keep, granted) = bundle("group.com.example.shared");
+    assert!(sign::select_bundle_tree(&granted, "TEAMID1234", Some(UDID), &profiles(), &identities).is_ok());
+
+    let (_keep, missing) = bundle("group.com.example.other");
+    let err = sign::select_bundle_tree(&missing, "TEAMID1234", Some(UDID), &profiles(), &identities)
+        .err()
+        .expect("a profile without the group is not reused");
+    assert!(err.to_string().contains("group.com.example.other"), "{err}");
+}
+
+/// iOS accepts a background task id only under the bundle's own id, so the
+/// ids move with a bundle renamed for a personal team.
+#[test]
+fn background_task_ids_follow_a_renamed_bundle() {
+    let mut info = plistx::dict_with(|d| {
+        d.insert("CFBundleIdentifier".into(), Value::from("com.example.app"));
+        d.insert(
+            "BGTaskSchedulerPermittedIdentifiers".into(),
+            Value::Array(vec![
+                Value::from("com.example.app.transfer.*"),
+                Value::from("com.example.appendix.refresh"),
+                Value::from("com.other.task"),
+            ]),
+        );
+    })
+    .into_dictionary()
+    .unwrap();
+    xkit::provision::rename_bundle(&mut info, "XTL-TEAMID1234.com.example.app");
+    assert_eq!(info.str("CFBundleIdentifier"), Some("XTL-TEAMID1234.com.example.app"));
+    assert_eq!(
+        info["BGTaskSchedulerPermittedIdentifiers"],
+        Value::Array(vec![
+            Value::from("XTL-TEAMID1234.com.example.app.transfer.*"),
+            Value::from("com.example.appendix.refresh"),
+            Value::from("com.other.task"),
+        ])
+    );
+}
