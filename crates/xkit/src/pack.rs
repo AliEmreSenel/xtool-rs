@@ -29,7 +29,7 @@ pub struct PackSchema {
     pub bundle_id: Option<String>,
     /// SwiftPM product to package. Defaults to the package's only executable.
     pub product: Option<String>,
-    /// Use this Info.plist instead of generating one.
+    /// The app's Info.plist: its keys win over the generated ones.
     pub info_path: Option<String>,
     pub entitlements_path: Option<String>,
     /// 60x60 PNG written as `AppIcon.png`.
