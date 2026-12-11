@@ -187,7 +187,9 @@ pub fn info_plist(info: &AppInfo) -> Value {
 /// with the project's own plist (if any) after build-setting expansion.
 pub fn app_info_plist(info: &AppInfo) -> Result<Value> {
     let mut plist = info_plist(info);
-    let Some(path) = info.info_path else { return Ok(plist) };
+    let Some(path) = info.info_path else {
+        return Ok(plist);
+    };
     let user = plist::Value::from_file(path)
         .map_err(|e| Error::msg(format!("cannot read Info.plist {path}: {e}")))?
         .into_dictionary()
@@ -204,7 +206,9 @@ pub fn app_info_plist(info: &AppInfo) -> Result<Value> {
         ("IPHONEOS_DEPLOYMENT_TARGET", info.min_os),
         ("PRODUCT_BUNDLE_PACKAGE_TYPE", "APPL"),
     ];
-    let generated = plist.as_dictionary_mut().expect("generated plist is a dictionary");
+    let generated = plist
+        .as_dictionary_mut()
+        .expect("generated plist is a dictionary");
     for (key, value) in user {
         generated.insert(key, expand_settings(value, &settings));
     }
@@ -217,10 +221,16 @@ pub fn app_info_plist(info: &AppInfo) -> Result<Value> {
 fn expand_settings(value: Value, settings: &[(&str, &str)]) -> Value {
     match value {
         Value::String(s) => Value::String(expand_str(&s, settings)),
-        Value::Array(a) => Value::Array(a.into_iter().map(|v| expand_settings(v, settings)).collect()),
-        Value::Dictionary(d) => {
-            Value::Dictionary(d.into_iter().map(|(k, v)| (k, expand_settings(v, settings))).collect())
-        }
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .map(|v| expand_settings(v, settings))
+                .collect(),
+        ),
+        Value::Dictionary(d) => Value::Dictionary(
+            d.into_iter()
+                .map(|(k, v)| (k, expand_settings(v, settings)))
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -245,7 +255,13 @@ fn expand_str(s: &str, settings: &[(&str, &str)]) -> String {
             return out;
         };
         let name = tail[1..end].split(':').next().unwrap_or("");
-        out.push_str(settings.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap_or(""));
+        out.push_str(
+            settings
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| *v)
+                .unwrap_or(""),
+        );
         rest = &tail[end + 1..];
     }
     out.push_str(rest);

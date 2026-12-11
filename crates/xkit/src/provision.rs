@@ -631,7 +631,10 @@ pub async fn provision_app(
 /// start with the bundle id, so `com.example.app.refresh` becomes
 /// `XTL-<team>.com.example.app.refresh` and iOS still accepts them.
 pub fn rename_bundle(info: &mut plist::Dictionary, bundle_id: &str) {
-    let old = info.get("CFBundleIdentifier").and_then(Value::as_string).map(str::to_owned);
+    let old = info
+        .get("CFBundleIdentifier")
+        .and_then(Value::as_string)
+        .map(str::to_owned);
     info.insert("CFBundleIdentifier".to_owned(), Value::from(bundle_id));
     let Some(old) = old.filter(|old| old != bundle_id) else {
         return;

@@ -236,13 +236,26 @@ fn app_info_path_is_the_source_like_in_xcode() {
         icon: None,
         info_path: Some(user.to_str().unwrap()),
     };
-    let app = pack::assemble_app(&root.join("out"), "Hello", &binary, &info, &[], &[], &[]).unwrap();
-    let plist = Value::from_file(app.dir.join("Info.plist")).unwrap().into_dictionary().unwrap();
+    let app =
+        pack::assemble_app(&root.join("out"), "Hello", &binary, &info, &[], &[], &[]).unwrap();
+    let plist = Value::from_file(app.dir.join("Info.plist"))
+        .unwrap()
+        .into_dictionary()
+        .unwrap();
     let get = |k: &str| plist.get(k).and_then(|v| v.as_string()).map(str::to_owned);
     // The project's keys are there, with build settings expanded...
-    assert_eq!(get("NSCameraUsageDescription").as_deref(), Some("Scan codes in Hello."));
-    assert!(plist.get("NSBonjourServices").and_then(|v| v.as_array()).is_some());
-    assert_eq!(get("CFBundleIdentifier").as_deref(), Some("com.example.Hello"));
+    assert_eq!(
+        get("NSCameraUsageDescription").as_deref(),
+        Some("Scan codes in Hello.")
+    );
+    assert!(plist
+        .get("NSBonjourServices")
+        .and_then(|v| v.as_array())
+        .is_some());
+    assert_eq!(
+        get("CFBundleIdentifier").as_deref(),
+        Some("com.example.Hello")
+    );
     assert_eq!(get("Unknown").as_deref(), Some("ab"));
     // ...its values win over generated ones...
     assert_eq!(get("CFBundleShortVersionString").as_deref(), Some("2.5"));
@@ -2142,12 +2155,16 @@ fn a_cached_profile_without_the_bundles_app_group_is_not_reused() {
     let profiles = || vec![Mobileprovision::from_der(&der).unwrap()];
 
     let (_keep, granted) = bundle("group.com.example.shared");
-    assert!(sign::select_bundle_tree(&granted, "TEAMID1234", Some(UDID), &profiles(), &identities).is_ok());
+    assert!(
+        sign::select_bundle_tree(&granted, "TEAMID1234", Some(UDID), &profiles(), &identities)
+            .is_ok()
+    );
 
     let (_keep, missing) = bundle("group.com.example.other");
-    let err = sign::select_bundle_tree(&missing, "TEAMID1234", Some(UDID), &profiles(), &identities)
-        .err()
-        .expect("a profile without the group is not reused");
+    let err =
+        sign::select_bundle_tree(&missing, "TEAMID1234", Some(UDID), &profiles(), &identities)
+            .err()
+            .expect("a profile without the group is not reused");
     assert!(err.to_string().contains("group.com.example.other"), "{err}");
 }
 
@@ -2169,7 +2186,10 @@ fn background_task_ids_follow_a_renamed_bundle() {
     .into_dictionary()
     .unwrap();
     xkit::provision::rename_bundle(&mut info, "XTL-TEAMID1234.com.example.app");
-    assert_eq!(info.str("CFBundleIdentifier"), Some("XTL-TEAMID1234.com.example.app"));
+    assert_eq!(
+        info.str("CFBundleIdentifier"),
+        Some("XTL-TEAMID1234.com.example.app")
+    );
     assert_eq!(
         info["BGTaskSchedulerPermittedIdentifiers"],
         Value::Array(vec![

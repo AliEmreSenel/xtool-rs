@@ -1584,8 +1584,12 @@ fn profile_cache() -> Option<std::path::PathBuf> {
 }
 
 fn cached_profiles(min_left_secs: i64) -> Vec<model::Mobileprovision> {
-    let Some(dir) = profile_cache() else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let Some(dir) = profile_cache() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1604,7 +1608,10 @@ fn remember_profiles(profiles: &[model::Mobileprovision]) {
         return;
     }
     for profile in profiles {
-        let _ = std::fs::write(dir.join(format!("{}.mobileprovision", profile.uuid())), profile.der());
+        let _ = std::fs::write(
+            dir.join(format!("{}.mobileprovision", profile.uuid())),
+            profile.der(),
+        );
     }
 }
 
@@ -1615,7 +1622,9 @@ async fn sign_the_app(app_dir: &Path, _bundle_id: &str, udid: Option<&str>) -> R
     // an hour to spare) signs it without asking Apple again.
     let cached = cached_profiles(3600);
     if !cached.is_empty() {
-        if let Ok(selection) = sign::select_bundle_tree(app_dir, &token.identity_id(), udid, &cached, &identities) {
+        if let Ok(selection) =
+            sign::select_bundle_tree(app_dir, &token.identity_id(), udid, &cached, &identities)
+        {
             sign::sign_app(app_dir, &selection, true)?;
             print_signed(app_dir, &selection);
             println!("(reused a cached profile; no request to Apple)");
